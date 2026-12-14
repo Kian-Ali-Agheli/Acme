@@ -570,6 +570,8 @@ colwhich(Column *c, Point p)
 		if(ptinrect(p, w->r)){
 			if(ptinrect(p, w->tagtop) || ptinrect(p, w->tag.all))
 				return &w->tag;
+			if(w->kind != WBText)
+				return &w->body;
 			/* exclude partial line at bottom */
 			if(p.x >= w->body.scrollr.max.x && p.y >= w->body.fr.r.max.y)
 				return nil;

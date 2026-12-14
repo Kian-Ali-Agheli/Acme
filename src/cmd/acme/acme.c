@@ -417,6 +417,13 @@ readfile(Column *c, char *s)
 	nr = runestrlen(rb);
 	rs = cleanrname(runestr(rb, nr));
 	winsetname(w, rs.r, rs.nr);
+	if(isimagefile(s)){
+		graphicload(w, s);
+		winsettag(w);
+		textsetselect(&w->tag, w->tag.file->b.nc, w->tag.file->b.nc);
+		xfidlog(w, "new");
+		return;
+	}
 	textload(&w->body, 0, s, 1);
 	w->body.file->mod = FALSE;
 	w->dirty = FALSE;
@@ -751,13 +758,17 @@ mousethread(void *v)
 			}
 			/* scroll buttons, wheels, etc. */
 			if(w != nil && (m.buttons & (8|16))){
-				if(m.buttons & 8)
-					but = Kscrolloneup;
-				else
-					but = Kscrollonedown;
 				winlock(w, 'M');
 				t->eq0 = ~0;
-				texttype(t, but);
+				if(w->kind == WBGraphic && t->what == Body)
+					graphicmouse(w, m);
+				else{
+					if(m.buttons & 8)
+						but = Kscrolloneup;
+					else
+						but = Kscrollonedown;
+					texttype(t, but);
+				}
 				winunlock(w);
 				goto Continue;
 			}
@@ -778,6 +789,16 @@ mousethread(void *v)
 			if(m.buttons){
 				if(w)
 					winlock(w, 'M');
+				if(w != nil && w->kind == WBGraphic && t->what == Body){
+					if(t->col)
+						activecol = t->col;
+					activewin = w;
+					argtext = t;
+					seltext = t;
+					graphicmouse(w, m);
+					winunlock(w);
+					goto Continue;
+				}
 				t->eq0 = ~0;
 				if(w)
 					wincommit(w, t);
