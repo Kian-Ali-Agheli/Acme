@@ -45,6 +45,8 @@ textredraw(Text *t, Rectangle r, Font *f, Image *b, int odx)
 	int maxt, wasrtl;
 	Rectangle rr;
 
+	if(!textisvisible(t))
+		return;
 	wasrtl = t->fr.rtl;
 	if(t->what == Body && t->w != nil)
 		wasrtl = t->w->rtl;
@@ -89,6 +91,8 @@ textresize(Text *t, Rectangle r, int keepextra)
 	t->scrollr = r;
 	t->scrollr.max.x = r.min.x+Scrollwid;
 	t->lastsr = nullrect;
+	if(!textisvisible(t))
+		return t->all.max.y;
 	r.min.x += Scrollwid+Scrollgap;
 	frclear(&t->fr, 0);
 	textredraw(t, r, t->fr.font, t->fr.b, odx);
@@ -288,20 +292,25 @@ textload(Text *t, uint q0, char *file, int setqid)
 		t->file->qidpath = d->qid.path;
 	}
 	close(fd);
-	rp = fbufalloc();
-	for(q=q0; q<q1; q+=n){
-		n = q1-q;
-		if(n > RBUFSIZE)
-			n = RBUFSIZE;
-		bufread(&t->file->b, q, rp, n);
-		if(q < t->org)
-			t->org += n;
-		else if(q <= t->org+t->fr.nchars)
-			frinsert(&t->fr, rp, rp+n, q-t->org);
-		if(t->fr.lastlinefull)
-			break;
+	if(!textisvisible(t)){
+		if(q0 < t->org)
+			t->org += q1-q0;
+	}else{
+		rp = fbufalloc();
+		for(q=q0; q<q1; q+=n){
+			n = q1-q;
+			if(n > RBUFSIZE)
+				n = RBUFSIZE;
+			bufread(&t->file->b, q, rp, n);
+			if(q < t->org)
+				t->org += n;
+			else if(q <= t->org+t->fr.nchars)
+				frinsert(&t->fr, rp, rp+n, q-t->org);
+			if(t->fr.lastlinefull)
+				break;
+		}
+		fbuffree(rp);
 	}
-	fbuffree(rp);
 	for(i=0; i<t->file->ntext; i++){
 		u = t->file->text[i];
 		if(u != t){
@@ -403,7 +412,7 @@ textinsert(Text *t, uint q0, Rune *r, uint n, int tofile)
 		t->q0 += n;
 	if(q0 < t->org)
 		t->org += n;
-	else if(q0 <= t->org+t->fr.nchars){
+	else if(textisvisible(t) && q0 <= t->org+t->fr.nchars){
 		frinsert(&t->fr, r, r+n, q0-t->org);
 	}
 	if(t->w){
@@ -432,7 +441,7 @@ textfill(Text *t)
 	Rune *rp;
 	int i, n, m, nl;
 
-	if(t->fr.lastlinefull || t->nofill)
+	if(!textisvisible(t) || t->fr.lastlinefull || t->nofill)
 		return;
 	if(t->ncache > 0)
 		typecommit(t);
@@ -499,15 +508,21 @@ textdelete(Text *t, uint q0, uint q1, int tofile)
 		t->q1 -= min(n, t->q1-q0);
 	if(q1 <= t->org)
 		t->org -= n;
-	else if(q0 < t->org+t->fr.nchars){
+	else if(q0 < t->org){
+		if(textisvisible(t)){
+			p1 = q1 - t->org;
+			if(p1 > t->fr.nchars)
+				p1 = t->fr.nchars;
+			t->org = q0;
+			frdelete(&t->fr, 0, p1);
+			textfill(t);
+		}else
+			t->org = q0;
+	}else if(textisvisible(t) && q0 < t->org+t->fr.nchars){
 		p1 = q1 - t->org;
 		if(p1 > t->fr.nchars)
 			p1 = t->fr.nchars;
-		if(q0 < t->org){
-			t->org = q0;
-			p0 = 0;
-		}else
-			p0 = q0 - t->org;
+		p0 = q0 - t->org;
 		frdelete(&t->fr, p0, p1);
 		textfill(t);
 	}
@@ -1199,6 +1214,19 @@ textshow(Text *t, uint q0, uint q1, int doselect)
 			textsetselect(t, q0, q1);
 		return;
 	}
+	if(!textisvisible(t)){
+		if(doselect)
+			textsetselect(t, q0, q1);
+		nl = t->fr.maxlines;
+		if(nl <= 0)
+			nl = 20;
+		if(t->w != nil && (t->w->nopen[QWevent] > 0 || t->w->ptyfd >= 0))
+			nl = 3*nl/4;
+		else
+			nl = nl/4;
+		t->org = textbacknl(t, q0, nl);
+		return;
+	}
 	if(t->w!=nil && t->fr.maxlines==0)
 		colgrow(t->col, t->w, 1);
 	if(doselect)
@@ -1283,6 +1311,8 @@ textsetselect(Text *t, uint q0, uint q1)
 	/* t->fr.p0 and t->fr.p1 are always right; t->q0 and t->q1 may be off */
 	t->q0 = q0;
 	t->q1 = q1;
+	if(!textisvisible(t))
+		return;
 	/* compute desired p0,p1 from q0,q1 */
 	p0 = q0-t->org;
 	p1 = q1-t->org;
@@ -1720,6 +1750,10 @@ textsetorigin(Text *t, uint org, int exact)
 	}
 	a = org-t->org;
 	fixup = 0;
+	if(!textisvisible(t)){
+		t->org = org;
+		return;
+	}
 	if(a>=0 && a<t->fr.nchars){
 		frdelete(&t->fr, 0, a);
 		fixup = 1;	/* frdelete can leave end of last line in wrong selection mode; it doesn't know what follows */
@@ -1747,7 +1781,8 @@ textreset(Text *t)
 	t->eq0 = ~0;
 	/* do t->delete(0, t->nc, TRUE) without building backup stuff */
 	textsetselect(t, t->org, t->org);
-	frdelete(&t->fr, 0, t->fr.nchars);
+	if(textisvisible(t))
+		frdelete(&t->fr, 0, t->fr.nchars);
 	t->org = 0;
 	t->q0 = 0;
 	t->q1 = 0;

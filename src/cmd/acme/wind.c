@@ -107,6 +107,8 @@ windrawbutton(Window *w)
 	Image *b;
 	Rectangle br;
 
+	if(!winisvisible(w))
+		return;
 	b = button;
 	if(!w->isdir && !w->isscratch && (w->body.file->mod || w->body.ncache))
 		b = modbutton;
@@ -192,6 +194,11 @@ winresize(Window *w, Rectangle r, int safe, int keepextra)
 	Point p;
 	Rectangle r1;
 
+	if(!winisvisible(w)){
+		w->r = r;
+		w->tagsafe = FALSE;
+		return w->r.max.y;
+	}
 	mouseintag = ptinrect(mouse->xy, w->tag.all);
 	mouseinbody = ptinrect(mouse->xy, w->body.all);
 
@@ -236,23 +243,46 @@ winresize(Window *w, Rectangle r, int safe, int keepextra)
 	r1.min.y = y;
 	if(!safe || !eqrect(w->body.all, r1)){
 		oy = y;
-		if(y+1+w->body.fr.font->height <= r.max.y){	/* room for one line */
-			r1.min.y = y;
-			r1.max.y = y+1;
-			draw(screen, r1, tagcols[BORD], nil, ZP);
-			y++;
-			r1.min.y = min(y, r.max.y);
-			r1.max.y = r.max.y;
+		if(w->kind == WBGraphic){
+			if(y+1 <= r.max.y){
+				r1.min.y = y;
+				r1.max.y = y+1;
+				draw(screen, r1, tagcols[BORD], nil, ZP);
+				y++;
+				r1.min.y = min(y, r.max.y);
+				r1.max.y = r.max.y;
+			}else{
+				r1.min.y = y;
+				r1.max.y = y;
+			}
+			w->body.all = r1;
+			w->body.scrollr = ZR;
+			w->body.fr.r = r1;
+			w->body.fr.maxlines = max(0, Dy(r1)/font->height);
+			w->body.fr.nlines = w->body.fr.maxlines;
+			w->r = r;
+			w->r.max.y = r.max.y;
+			graphicdraw(w);
+			w->body.all.min.y = oy;
 		}else{
-			draw(screen, r1, textcols[BACK], nil, ZP);
-			r1.min.y = y;
-			r1.max.y = y;
+			if(y+1+w->body.fr.font->height <= r.max.y){	/* room for one line */
+				r1.min.y = y;
+				r1.max.y = y+1;
+				draw(screen, r1, tagcols[BORD], nil, ZP);
+				y++;
+				r1.min.y = min(y, r.max.y);
+				r1.max.y = r.max.y;
+			}else{
+				draw(screen, r1, textcols[BACK], nil, ZP);
+				r1.min.y = y;
+				r1.max.y = y;
+			}
+			y = textresize(&w->body, r1, keepextra);
+			w->r = r;
+			w->r.max.y = y;
+			textscrdraw(&w->body);
+			w->body.all.min.y = oy;
 		}
-		y = textresize(&w->body, r1, keepextra);
-		w->r = r;
-		w->r.max.y = y;
-		textscrdraw(&w->body);
-		w->body.all.min.y = oy;
 	}
 	w->maxlines = min(w->body.fr.nlines, max(w->maxlines, w->body.fr.maxlines));
 	return w->r.max.y;
@@ -332,6 +362,7 @@ winclose(Window *w)
 		xfidlog(w, "del");
 		windirfree(w);
 		bookclose(w);
+		graphicclose(w);
 		textclose(&w->tag);
 		textclose(&w->body);
 		if(activewin == w)
@@ -375,7 +406,7 @@ winundo(Window *w, int isundo)
 	for(i=0; i<f->ntext; i++){
 		v = f->text[i]->w;
 		v->dirty = (f->seq != v->putseq);
-		if(v != w){
+		if(v != w && winisvisible(v)){
 			v->body.q0 = v->body.fr.p0+v->body.org;
 			v->body.q1 = v->body.fr.p1+v->body.org;
 		}
@@ -413,6 +444,10 @@ wintype(Window *w, Text *t, Rune r)
 {
 	int i;
 
+	if(w->kind == WBGraphic && t->what == Body){
+		graphictype(w, r);
+		return;
+	}
 	if(w->ptyfd >= 0 && t->what == Body){
 		winptytype(w, t, r);
 		return;
@@ -499,6 +534,11 @@ winsettag1(Window *w)
 		's', 'c', 'r', 'o', 'l', 'l', 0 };
 	static Rune Lscroll[]   = { ' ', 'S', 'c', 'r', 'o', 'l', 'l', 0 };
 	static Rune Lkill[]     = { ' ', 'K', 'i', 'l', 'l', 0 };
+	static Rune Lgfxtag[]   = { ' ', 'F', 'i', 't', ' ',
+		'A', 'c', 't', 'u', 'a', 'l', ' ',
+		'Z', 'o', 'o', 'm', '+', ' ',
+		'Z', 'o', 'o', 'm', '-', ' ',
+		'G', 'e', 't', 0 };
 
 	/* there are races that get us here with stuff in the tag cache, so we take extra care to sync it */
 	if(w->tag.ncache!=0 || w->tag.file->mod)
@@ -521,41 +561,46 @@ winsettag1(Window *w)
 	i += w->body.file->nname;
 	runemove(new+i, Ldelsnarf, 10);
 	i += 10;
-	if(w->filemenu){
-		if(w->body.needundo || w->body.file->delta.nc>0 || w->body.ncache){
-			runemove(new+i, Lundo, 5);
-			i += 5;
+	if(w->kind == WBGraphic){
+		runemove(new+i, Lgfxtag, runestrlen(Lgfxtag));
+		i += runestrlen(Lgfxtag);
+	}else{
+		if(w->filemenu){
+			if(w->body.needundo || w->body.file->delta.nc>0 || w->body.ncache){
+				runemove(new+i, Lundo, 5);
+				i += 5;
+			}
+			if(w->body.file->epsilon.nc > 0){
+				runemove(new+i, Lredo, 5);
+				i += 5;
+			}
+			dirty = w->body.file->nname && (w->body.ncache || w->body.file->seq!=w->putseq);
+			if(!w->isdir && dirty){
+				runemove(new+i, Lput, 4);
+				i += 4;
+			}
 		}
-		if(w->body.file->epsilon.nc > 0){
-			runemove(new+i, Lredo, 5);
-			i += 5;
-		}
-		dirty = w->body.file->nname && (w->body.ncache || w->body.file->seq!=w->putseq);
-		if(!w->isdir && dirty){
-			runemove(new+i, Lput, 4);
+		if(w->isdir){
+			runemove(new+i, Lget, 4);
 			i += 4;
 		}
-	}
-	if(w->isdir){
-		runemove(new+i, Lget, 4);
-		i += 4;
-	}
-	if(w->ptyfd >= 0){
-		if(w->ptyscroll){
-			runemove(new+i, Lnoscroll, 9);
-			i += 9;
-		}else{
-			runemove(new+i, Lscroll, 7);
-			i += 7;
+		if(w->ptyfd >= 0){
+			if(w->ptyscroll){
+				runemove(new+i, Lnoscroll, 9);
+				i += 9;
+			}else{
+				runemove(new+i, Lscroll, 7);
+				i += 7;
+			}
+			runemove(new+i, Lkill, 5);
+			i += 5;
 		}
-		runemove(new+i, Lkill, 5);
-		i += 5;
-	}
-	{
-		static Rune Lrtl[] = { ' ', 'R', 't', 'l', 0 };
-		static Rune Lltr[] = { ' ', 'L', 't', 'r', 0 };
-		runemove(new+i, w->rtl ? Lltr : Lrtl, 4);
-		i += 4;
+		{
+			static Rune Lrtl[] = { ' ', 'R', 't', 'l', 0 };
+			static Rune Lltr[] = { ' ', 'L', 't', 'r', 0 };
+			runemove(new+i, w->rtl ? Lltr : Lrtl, 4);
+			i += 4;
+		}
 	}
 	runemove(new+i, Lpipe, 2);
 	i += 2;

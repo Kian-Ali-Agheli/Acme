@@ -108,6 +108,10 @@ look3(Text *t, uint q0, uint q1, int external, int reverse)
 		free(r);
 		goto Return;
 	}
+	if(expanded && e.bname != nil && isimagefile(e.bname)){
+		openfile(t, &e);
+		goto Return;
+	}
 	if(plumbing_ready){
 		/* send whitespace-delimited word to embedded plumber */
 		m = emalloc(sizeof(Plumbmsg));
@@ -714,25 +718,30 @@ expand(Text *t, uint q0, uint q1, Expand *e, int reverse)
 Window*
 lookfile(Rune *s, int n)
 {
-	int i, j, k;
+	int d, i, j, k;
 	Window *w;
 	Column *c;
+	Desk *dk;
 	Text *t;
 
 	if(n>1 && s[n-1] == '/')
 		--n;
-	for(j=0; j<row.ncol; j++){
-		c = row.col[j];
-		for(i=0; i<c->nw; i++){
-			w = c->w[i];
-			t = &w->body;
-			k = t->file->nname;
-			if(k>1 && t->file->name[k-1] == '/')
-				k--;
-			if(runeeq(t->file->name, k, s, n)){
-				w = w->body.file->curtext->w;
-				if(w->col != nil)
-					return w;
+	desksync(&row);
+	for(d=0; d<ndesk; d++){
+		dk = desks[d];
+		for(i=0; i<dk->ncol; i++){
+			c = dk->col[i];
+			for(j=0; j<c->nw; j++){
+				w = c->w[j];
+				t = &w->body;
+				k = t->file->nname;
+				if(k>1 && t->file->name[k-1] == '/')
+					k--;
+				if(runeeq(t->file->name, k, s, n)){
+					w = w->body.file->curtext->w;
+					if(w->col != nil)
+						return w;
+				}
 			}
 		}
 	}
@@ -742,21 +751,7 @@ lookfile(Rune *s, int n)
 Window*
 lookid(int id, int dump)
 {
-	int i, j;
-	Window *w;
-	Column *c;
-
-	for(j=0; j<row.ncol; j++){
-		c = row.col[j];
-		for(i=0; i<c->nw; i++){
-			w = c->w[i];
-			if(dump && w->dumpid == id)
-				return w;
-			if(!dump && w->id == id)
-				return w;
-		}
-	}
-	return nil;
+	return desklookid(id, dump);
 }
 
 
@@ -790,6 +785,8 @@ openfile(Text *t, Expand *e)
 		}
 	}
 	if(w){
+		if(w->col != nil && w->col->desk != nil && w->col->desk != curdesk)
+			deskswitch(&row, w->col->desk);
 		t = &w->body;
 		if(!t->col->safe && t->fr.maxlines==0)
 			colgrow(t->col, t->col->w[0], 1);
@@ -800,7 +797,10 @@ openfile(Text *t, Expand *e)
 		w = makenewwindow(t);
 		t = &w->body;
 		winsetname(w, e->name, e->nname);
-		if(textload(t, 0, e->bname, 1) >= 0)
+		if(e->bname != nil && isimagefile(e->bname)){
+			if(graphicload(w, e->bname) >= 0)
+				t->file->unread = FALSE;
+		}else if(textload(t, 0, e->bname, 1) >= 0)
 			t->file->unread = FALSE;
 		t->file->mod = FALSE;
 		t->w->dirty = FALSE;
@@ -817,6 +817,13 @@ openfile(Text *t, Expand *e)
 		}else
 			w->autoindent = globalautoindent;
 		xfidlog(w, "new");
+	}
+	if(w->kind == WBGraphic){
+		winsettag(w);
+		seltext = t;
+		if(e->jump && winisvisible(w))
+			moveto(mousectl, addpt(w->tag.scrollr.max, Pt(4, 4)));
+		return w;
 	}
 	if(e->a1 == e->a0)
 		eval = FALSE;

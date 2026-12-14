@@ -160,18 +160,7 @@ flushptyout(void)
 
 	for(; po; po = next){
 		next = po->next;
-		w = nil;
-		for(int i = 0; i < row.ncol; i++){
-			Column *c = row.col[i];
-			for(int j = 0; j < c->nw; j++){
-				if(c->w[j]->id == po->winid){
-					w = c->w[j];
-					break;
-				}
-			}
-			if(w)
-				break;
-		}
+		w = lookid(po->winid, 0);
 		if(w != nil){
 			uint oldnc = w->body.file->b.nc;
 			int atend = (w->body.q0 == oldnc && w->body.q1 == oldnc);

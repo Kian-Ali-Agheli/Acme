@@ -58,7 +58,7 @@ textscrdraw(Text *t)
 	Rectangle r, r1, r2;
 	Image *b;
 
-	if(t->w==nil || t!=&t->w->body)
+	if(t->w==nil || t!=&t->w->body || t->w->kind!=WBText || !winisvisible(t->w))
 		return;
 	if(scrtmp == nil)
 		scrlresize();
