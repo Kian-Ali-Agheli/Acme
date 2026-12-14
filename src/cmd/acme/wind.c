@@ -243,7 +243,7 @@ winresize(Window *w, Rectangle r, int safe, int keepextra)
 	r1.min.y = y;
 	if(!safe || !eqrect(w->body.all, r1)){
 		oy = y;
-		if(w->kind == WBGraphic){
+		if(w->kind == WBGraphic || w->kind == WBForeign){
 			if(y+1 <= r.max.y){
 				r1.min.y = y;
 				r1.max.y = y+1;
@@ -262,7 +262,12 @@ winresize(Window *w, Rectangle r, int safe, int keepextra)
 			w->body.fr.nlines = w->body.fr.maxlines;
 			w->r = r;
 			w->r.max.y = r.max.y;
-			graphicdraw(w);
+			if(w->kind == WBGraphic)
+				graphicdraw(w);
+			else{
+				draw(screen, r1, display->black, nil, ZP);
+				foreignresize(w, r1);
+			}
 			w->body.all.min.y = oy;
 		}else{
 			if(y+1+w->body.fr.font->height <= r.max.y){	/* room for one line */
@@ -363,6 +368,7 @@ winclose(Window *w)
 		windirfree(w);
 		bookclose(w);
 		graphicclose(w);
+		foreignclose(w);
 		textclose(&w->tag);
 		textclose(&w->body);
 		if(activewin == w)
@@ -448,6 +454,8 @@ wintype(Window *w, Text *t, Rune r)
 		graphictype(w, r);
 		return;
 	}
+	if(w->kind == WBForeign && t->what == Body)
+		return;
 	if(w->ptyfd >= 0 && t->what == Body){
 		winptytype(w, t, r);
 		return;
@@ -539,6 +547,9 @@ winsettag1(Window *w)
 		'Z', 'o', 'o', 'm', '+', ' ',
 		'Z', 'o', 'o', 'm', '-', ' ',
 		'G', 'e', 't', 0 };
+	static Rune Lfrgntag[]  = { ' ', 'F', 'o', 'c', 'u', 's', ' ',
+		'U', 'n', 'd', 'o', 'c', 'k', ' ',
+		'K', 'i', 'l', 'l', 0 };
 
 	/* there are races that get us here with stuff in the tag cache, so we take extra care to sync it */
 	if(w->tag.ncache!=0 || w->tag.file->mod)
@@ -564,6 +575,9 @@ winsettag1(Window *w)
 	if(w->kind == WBGraphic){
 		runemove(new+i, Lgfxtag, runestrlen(Lgfxtag));
 		i += runestrlen(Lgfxtag);
+	}else if(w->kind == WBForeign){
+		runemove(new+i, Lfrgntag, runestrlen(Lfrgntag));
+		i += runestrlen(Lfrgntag);
 	}else{
 		if(w->filemenu){
 			if(w->body.needundo || w->body.file->delta.nc>0 || w->body.ncache){

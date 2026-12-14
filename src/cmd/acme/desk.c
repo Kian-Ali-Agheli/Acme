@@ -335,6 +335,25 @@ cleartransients(Row *r)
 	clearmouse();
 }
 
+static void
+deskhideforeign(Desk *d)
+{
+	int i, j;
+	Column *c;
+	Window *w;
+
+	if(d == nil)
+		return;
+	for(i = 0; i < d->ncol; i++){
+		c = d->col[i];
+		for(j = 0; j < c->nw; j++){
+			w = c->w[j];
+			if(w->kind == WBForeign)
+				foreignhide(w);
+		}
+	}
+}
+
 void
 deskswitch(Row *r, Desk *dst)
 {
@@ -346,6 +365,7 @@ deskswitch(Row *r, Desk *dst)
 	curdesk->barttext = barttext;
 
 	cleartransients(r);
+	deskhideforeign(curdesk);
 
 	curdesk = dst;
 	r->col = curdesk->col;
@@ -661,4 +681,6 @@ movewin(Text *et, Text *_0, Text *argt, int _1, int _2, Rune *arg, int narg)
 	row.ncol = src->ncol;
 	restorefocus(src, &row);
 	deskredraw(&row);
+	if(w->kind == WBForeign)
+		foreignhide(w);
 }

@@ -361,8 +361,11 @@ colgrow(Column *c, Window *w, int but)
 		}
 		draw(screen, cr, textcols[BACK], nil, ZP);
 		winresize(w, cr, FALSE, TRUE);
-		for(i=1; i<c->nw; i++)
+		for(i=1; i<c->nw; i++){
 			c->w[i]->body.fr.maxlines = 0;
+			if(c->w[i]->kind == WBForeign)
+				foreignhide(c->w[i]);
+		}
 		c->safe = FALSE;
 		return;
 	}

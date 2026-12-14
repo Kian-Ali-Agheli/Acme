@@ -787,6 +787,8 @@ mousethread(void *v)
 				goto Continue;
 			}
 			if(m.buttons){
+				if(w == nil || w->kind != WBForeign || t->what != Body)
+					foreignunfocus();
 				if(w)
 					winlock(w, 'M');
 				if(w != nil && w->kind == WBGraphic && t->what == Body){
@@ -796,6 +798,14 @@ mousethread(void *v)
 					argtext = t;
 					seltext = t;
 					graphicmouse(w, m);
+					winunlock(w);
+					goto Continue;
+				}
+				if(w != nil && w->kind == WBForeign && t->what == Body){
+					if(t->col)
+						activecol = t->col;
+					activewin = w;
+					foreignfocus(w);
 					winunlock(w);
 					goto Continue;
 				}

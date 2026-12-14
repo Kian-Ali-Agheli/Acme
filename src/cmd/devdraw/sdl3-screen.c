@@ -1360,3 +1360,73 @@ void
 rpc_gfxdrawunlock(void)
 {
 }
+
+typedef struct NativeWinInfo NativeWinInfo;
+struct NativeWinInfo
+{
+	char	driver[32];
+	uvlong	x11_window;
+	void	*wl_display;
+	void	*wl_surface;
+	double	scalex;
+	double	scaley;
+	int	ok;
+};
+
+static void
+getnativeinfocall(void *v)
+{
+	NativeWinInfo *info = v;
+	Sdlwin *w;
+	const char *drv;
+	SDL_PropertiesID props;
+	int lw, lh, pw, ph;
+
+	memset(info, 0, sizeof *info);
+	info->scalex = 1.0;
+	info->scaley = 1.0;
+	w = windows;
+	if(w == nil || w->win == nil)
+		return;
+	drv = SDL_GetCurrentVideoDriver();
+	if(drv != nil)
+		strecpy(info->driver, info->driver + sizeof info->driver, (char*)drv);
+	props = SDL_GetWindowProperties(w->win);
+	if(props != 0){
+		info->x11_window = (uvlong)SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+		info->wl_display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nil);
+		info->wl_surface = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nil);
+	}
+	lw = lh = pw = ph = 0;
+	SDL_GetWindowSize(w->win, &lw, &lh);
+	SDL_GetWindowSizeInPixels(w->win, &pw, &ph);
+	if(lw > 0 && pw > 0)
+		info->scalex = (double)pw / (double)lw;
+	if(lh > 0 && ph > 0)
+		info->scaley = (double)ph / (double)lh;
+	info->ok = 1;
+}
+
+int
+sdl3_get_native_window(char *driver, int drvsz, unsigned long long *x11win,
+	void **wldpy, void **wlsurf, double *scalex, double *scaley)
+{
+	NativeWinInfo info;
+
+	gfxcall(getnativeinfocall, &info);
+	if(!info.ok)
+		return -1;
+	if(driver != nil && drvsz > 0)
+		strecpy(driver, driver + drvsz, info.driver);
+	if(x11win != nil)
+		*x11win = (unsigned long long)info.x11_window;
+	if(wldpy != nil)
+		*wldpy = info.wl_display;
+	if(wlsurf != nil)
+		*wlsurf = info.wl_surface;
+	if(scalex != nil)
+		*scalex = info.scalex;
+	if(scaley != nil)
+		*scaley = info.scaley;
+	return 0;
+}

@@ -24,6 +24,7 @@ PKG_CONFIG ?= pkg-config
 endif
 
 USE_HARFBUZZ ?= $(shell $(PKG_CONFIG) --exists harfbuzz && echo 1 || echo 0)
+USE_X11 ?= $(shell $(PKG_CONFIG) --exists x11 && echo 1 || echo 0)
 
 # GCC-only warning flags (clang does not support these)
 GCC_WARN_FLAGS = \
@@ -75,6 +76,10 @@ FONTCONFIG_CFLAGS =
 FONTCONFIG_LDFLAGS = -lfontconfig
 SDL3_IMAGE_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl3-image 2>/dev/null)
 SDL3_IMAGE_LDFLAGS := $(shell $(PKG_CONFIG) --libs sdl3-image 2>/dev/null || echo "-lSDL3_image")
+ifeq ($(USE_X11),1)
+X11_CFLAGS := -DHAVE_X11 $(shell $(PKG_CONFIG) --cflags x11 2>/dev/null)
+X11_LDFLAGS := $(shell $(PKG_CONFIG) --libs x11 2>/dev/null || echo "-lX11")
+endif
 ifeq ($(USE_HARFBUZZ),1)
 HARFBUZZ_CFLAGS := -DHAVE_HARFBUZZ $(shell $(PKG_CONFIG) --cflags harfbuzz 2>/dev/null || echo "-I/usr/include/harfbuzz")
 HARFBUZZ_LDFLAGS := $(shell $(PKG_CONFIG) --libs harfbuzz 2>/dev/null || echo "-lharfbuzz")
@@ -89,6 +94,7 @@ CFLAGS = -O2 -c \
 	$(HARFBUZZ_CFLAGS) \
 	$(SDL3_CFLAGS) \
 	$(SDL3_IMAGE_CFLAGS) \
+	$(X11_CFLAGS) \
 	$(FONTCONFIG_CFLAGS) \
 	-Wall \
 	$(PLATFORM_WARN_FLAGS) \
@@ -132,6 +138,7 @@ SDL3_LDFLAGS_FIXED := $(SDL3_LDFLAGS)
 # archive references from libdraw/hbshape.o resolve cleanly on GNU ld.
 LDFLAGS = -L$(PLAN9)/lib \
 	$(SDL3_LDFLAGS_FIXED) $(SDL3_IMAGE_LDFLAGS) $(FONTCONFIG_LDFLAGS) $(FREETYPE_LDFLAGS) -lz \
+	$(X11_LDFLAGS) \
 	-lsec -lauth -lauthsrv -lmemdraw -lndb -lplumb \
 	-lmemlayer -lframe -ldraw -l9pclient -lip -lmp -lmux \
 	-lthread -lregexp9 -lcomplete -lbio -l9 -lthread -l9 -lsec -l9 \
@@ -151,7 +158,7 @@ LIBDRAW = ../../libdraw
 LOCAL_SRC = drawbridge.c srv-direct.c look.c fsys.c \
 	fontpipe.c openfont.c getsubfont.c \
 	plumb-glue.c plumb-rules.c plumb-match.c win.c pipecmd.c \
-	graphic.c sdlimg.c
+	graphic.c sdlimg.c foreign.c foreign-x11.c
 
 # Acme sources (from ../acme/)
 ACME_SRC = acme.c addr.c buff.c cols.c dat.c desk.c disk.c ecmd.c edit.c \
@@ -245,6 +252,12 @@ graphic.o: graphic.c
 
 sdlimg.o: sdlimg.c
 	$(CC) $(CFLAGS) sdlimg.c
+
+foreign.o: foreign.c foreign-backend.h
+	$(CC) $(CFLAGS) -I$(ACME) foreign.c
+
+foreign-x11.o: foreign-x11.c foreign-backend.h
+	$(CC) $(CFLAGS) foreign-x11.c
 
 # Acme sources
 $(ACME_OBJ): %.o: $(ACME)/%.c

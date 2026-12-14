@@ -46,6 +46,7 @@ typedef	struct	Expand Expand;
 typedef	struct	Fid Fid;
 typedef	struct	File File;
 typedef	struct	Graphic Graphic;
+typedef	struct	Foreign Foreign;
 typedef	struct	Elog Elog;
 typedef	struct	Mntdir Mntdir;
 typedef	struct	Range Range;
@@ -291,6 +292,7 @@ struct Window
 	int		rtl;		/* right-to-left base direction */
 	int		kind;		/* WBText, WBGraphic, WBForeign */
 	Graphic		*gfx;		/* non-nil when kind == WBGraphic */
+	Foreign		*frgn;		/* non-nil when kind == WBForeign */
 };
 
 void	wininit(Window*, Window*, Rectangle);

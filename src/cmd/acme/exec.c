@@ -120,6 +120,9 @@ static Rune LFit[] = { 'F', 'i', 't', 0 };
 static Rune LZoom[] = { 'Z', 'o', 'o', 'm', 0 };
 static Rune LZoomplus[] = { 'Z', 'o', 'o', 'm', '+', 0 };
 static Rune LZoomminus[] = { 'Z', 'o', 'o', 'm', '-', 0 };
+static Rune LEmbed[] = { 'E', 'm', 'b', 'e', 'd', 0 };
+static Rune LFocus[] = { 'F', 'o', 'c', 'u', 's', 0 };
+static Rune LUndock[] = { 'U', 'n', 'd', 'o', 'c', 'k', 0 };
 static Rune LDeldesk[] = { 'D', 'e', 'l', 'd', 'e', 's', 'k', 0 };
 static Rune LDesk[] = { 'D', 'e', 's', 'k', 0 };
 static Rune LMove[] = { 'M', 'o', 'v', 'e', 0 };
@@ -133,6 +136,9 @@ Exectab exectab[] = {
 	{ LZoom,		graphiccmd,	FALSE,	4,		XXX		},
 	{ LZoomplus,	graphiccmd,	FALSE,	2,		XXX		},
 	{ LZoomminus,	graphiccmd,	FALSE,	3,		XXX		},
+	{ LEmbed,	embedcmd,	FALSE,	XXX,		XXX		},
+	{ LFocus,	foreigncmd,	FALSE,	0,		XXX		},
+	{ LUndock,	foreigncmd,	FALSE,	1,		XXX		},
 	{ LCh,	booknav,	FALSE,	6,	XXX },
 	{ LCut,		cut,		TRUE,	TRUE,	TRUE	},
 	{ LDelcol,		delcol,	FALSE,	XXX,		XXX		},
@@ -695,6 +701,8 @@ get(Text *et, Text *t, Text *argt, int flag1, int _0, Rune *arg, int narg)
 
 	USED(_0);
 
+	if(et->w->kind == WBForeign)
+		return;
 	if(flag1)
 		if(et==nil || et->w==nil)
 			return;
@@ -1410,6 +1418,11 @@ xkill(Text *et, Text *_1, Text *argt, int _2, int _3, Rune *arg, int narg)
 	USED(_2);
 	USED(_3);
 
+	if(et != nil && et->w != nil && et->w->kind == WBForeign){
+		foreignkill(et->w);
+		colclose(et->w->col, et->w, TRUE);
+		return;
+	}
 	getarg(argt, FALSE, FALSE, &r, &na);
 	if(r)
 		xkill(nil, nil, nil, 0, 0, r, na);
