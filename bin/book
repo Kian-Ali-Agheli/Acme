@@ -2,11 +2,13 @@
 """book - EPUB reader backend and Win-mode reader for blakemcbride's standalone Acme."""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
 import posixpath
 import re
+import shutil
 import stat
 import sys
 import textwrap
@@ -14,14 +16,29 @@ import zipfile
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Callable
 from urllib.parse import unquote
 import xml.etree.ElementTree as ET
 
 
+CACHE_VERSION = 2
 STATE_FILENAME = ".book.json"
 VIEW_FILENAME = "view.txt"
 WHOLE_FILENAME = "whole.txt"
 TOC_FILENAME = "toc.txt"
+IMAGES_DIRNAME = "images"
+
+MIME_EXTS = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/svg+xml": ".svg",
+    "image/bmp": ".bmp",
+    "image/tiff": ".tif",
+    "image/avif": ".avif",
+}
 
 
 def _strip_ns(tag: str) -> str:
@@ -56,6 +73,12 @@ def _atomic_write(path: Path, content: str):
     os.replace(tmp, path)
 
 
+def _atomic_write_bytes(path: Path, content: bytes):
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_bytes(content)
+    os.replace(tmp, path)
+
+
 class EpubTextRenderer(HTMLParser):
     """Convert EPUB XHTML/HTML into clean, wrapped plain text for Acme."""
 
@@ -66,9 +89,14 @@ class EpubTextRenderer(HTMLParser):
     }
     HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
 
-    def __init__(self, width: int = 76):
+    def __init__(
+        self,
+        width: int = 76,
+        image_resolver: Callable[[str], str | None] | None = None,
+    ):
         super().__init__(convert_charrefs=True)
         self.width = max(20, width)
+        self.image_resolver = image_resolver
         self.blocks: list[str] = []
         self.buf: list[str] = []
         self.skip_depth = 0
@@ -131,9 +159,39 @@ class EpubTextRenderer(HTMLParser):
         if blank_after:
             self.blocks.append("")
 
+    def _emit_image(self, src: str | None, alt: str):
+        extracted = self.image_resolver(src) if (src and self.image_resolver) else None
+        if not extracted:
+            if alt:
+                if self.in_cell:
+                    self.cell_buf.append(f"[Image: {alt}]")
+                else:
+                    self.buf.append(f"[Image: {alt}]")
+            return
+
+        if self.in_cell:
+            label = f"[Image: {alt}] " if alt else ""
+            self.cell_buf.append(f"{label}{extracted}")
+            return
+
+        self._flush_buf(blank_after=True)
+        indent = self._current_indent()
+        if alt:
+            self.blocks.append(
+                textwrap.fill(
+                    f"[Image: {alt}]",
+                    width=self.width,
+                    initial_indent=indent,
+                    subsequent_indent=indent,
+                )
+            )
+        # Keep the extracted path unwrapped on its own line so B3 right-click plumbs the full path.
+        self.blocks.append(f"{indent}{extracted}")
+        self.blocks.append("")
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
         tag = tag.lower()
-        attr_map = dict(attrs)
+        attr_map = {k.lower(): v for k, v in attrs}
 
         if tag in self.SKIP_TAGS:
             self.skip_depth += 1
@@ -192,9 +250,18 @@ class EpubTextRenderer(HTMLParser):
         elif tag == "code" and self.pre_depth == 0:
             self.buf.append("`")
         elif tag == "img":
-            alt = (attr_map.get("alt") or "").strip()
-            if alt:
-                self.buf.append(f"[Image: {alt}]")
+            src = (attr_map.get("src") or "").strip()
+            alt = re.sub(r"\s+", " ", (attr_map.get("alt") or "")).strip()
+            self._emit_image(src, alt)
+        elif tag == "image":
+            # SVG <image xlink:href="..."> or <image href="..."> (common on EPUB cover pages)
+            src = (
+                attr_map.get("xlink:href")
+                or attr_map.get("href")
+                or ""
+            ).strip()
+            alt = re.sub(r"\s+", " ", (attr_map.get("alt") or attr_map.get("aria-label") or "")).strip()
+            self._emit_image(src, alt)
 
     def handle_endtag(self, tag: str):
         tag = tag.lower()
@@ -289,24 +356,112 @@ class Page:
 
 
 class EpubBook:
-    """Parse an EPUB 2/3 archive into chapters, pages, TOC, and whole-book text."""
+    """Parse an EPUB 2/3 archive into chapters, pages, TOC, whole-book text, and extracted images."""
 
-    def __init__(self, path: str | Path, width: int = 76, lines_per_page: int = 44):
+    def __init__(
+        self,
+        path: str | Path,
+        width: int = 76,
+        lines_per_page: int = 44,
+        images_dir: Path | None = None,
+    ):
         self.path = Path(path).resolve()
         self.width = max(20, width)
         self.lines_per_page = max(10, lines_per_page)
+        self.images_dir = images_dir.resolve() if images_dir is not None else None
         self.title = self.path.name
         self.authors: list[str] = []
         self.chapters: list[Chapter] = []
         self.pages: list[Page] = []
         self.whole_text = ""
+        self.extracted_images: dict[str, Path] = {}
+        self._used_image_names: set[str] = set()
         self._load()
 
     def _resolve_zip_path(self, base_dir: str, href: str) -> str:
-        clean_href = unquote(href.split("#", 1)[0])
+        clean_href = unquote(href.split("#", 1)[0].split("?", 1)[0])
         if not base_dir or base_dir == ".":
-            return posixpath.normpath(clean_href)
-        return posixpath.normpath(posixpath.join(base_dir, clean_href))
+            return posixpath.normpath(clean_href).lstrip("/")
+        return posixpath.normpath(posixpath.join(base_dir, clean_href)).lstrip("/")
+
+    def _unique_image_path(self, stem: str, ext: str) -> Path:
+        assert self.images_dir is not None
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-") or "image"
+        safe_ext = re.sub(r"[^A-Za-z0-9.]+", "", ext.lower())
+        if safe_ext and not safe_ext.startswith("."):
+            safe_ext = "." + safe_ext
+        candidate = f"{safe_stem}{safe_ext}"
+        idx = 2
+        while candidate.lower() in self._used_image_names:
+            candidate = f"{safe_stem}_{idx}{safe_ext}"
+            idx += 1
+        self._used_image_names.add(candidate.lower())
+        return self.images_dir / candidate
+
+    def _make_image_resolver(
+        self,
+        zf: zipfile.ZipFile,
+        names: set[str],
+        names_lower: dict[str, str],
+        media_by_path: dict[str, str],
+        chapter_dir: str,
+    ) -> Callable[[str], str | None]:
+        def resolve(src: str) -> str | None:
+            if not src or self.images_dir is None:
+                return None
+
+            if src.startswith("data:"):
+                if src in self.extracted_images:
+                    return str(self.extracted_images[src])
+                m = re.match(
+                    r"^data:([^;,]+)?(?:;charset=[^;,]+)?(;base64)?,(.*)$",
+                    src,
+                    re.DOTALL | re.IGNORECASE,
+                )
+                if not m:
+                    return None
+                mime = (m.group(1) or "application/octet-stream").lower().strip()
+                is_b64 = bool(m.group(2))
+                payload = m.group(3)
+                try:
+                    raw = base64.b64decode(payload) if is_b64 else unquote(payload).encode("utf-8")
+                except Exception:
+                    return None
+                ext = MIME_EXTS.get(mime, ".bin")
+                digest = hashlib.sha256(raw).hexdigest()[:10]
+                dest = self._unique_image_path(f"inline_{digest}", ext)
+                self.images_dir.mkdir(parents=True, exist_ok=True)
+                _atomic_write_bytes(dest, raw)
+                self.extracted_images[src] = dest
+                return str(dest)
+
+            if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", src):
+                return None
+
+            zip_path = self._resolve_zip_path(chapter_dir, src)
+            actual = zip_path if zip_path in names else names_lower.get(zip_path.lower())
+            if not actual:
+                return None
+
+            if actual in self.extracted_images:
+                return str(self.extracted_images[actual])
+
+            try:
+                raw = zf.read(actual)
+            except Exception:
+                return None
+
+            base = posixpath.basename(actual)
+            stem, ext = posixpath.splitext(base)
+            if not ext:
+                ext = MIME_EXTS.get(media_by_path.get(actual, "").lower(), ".img")
+            dest = self._unique_image_path(stem, ext)
+            self.images_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write_bytes(dest, raw)
+            self.extracted_images[actual] = dest
+            return str(dest)
+
+        return resolve
 
     def _parse_ncx_titles(self, zf: zipfile.ZipFile, ncx_path: str, ncx_dir: str) -> dict[str, str]:
         titles: dict[str, str] = {}
@@ -359,6 +514,7 @@ class EpubBook:
     def _load(self):
         with zipfile.ZipFile(self.path, "r") as zf:
             names = set(zf.namelist())
+            names_lower = {n.lower(): n for n in names}
             if "META-INF/container.xml" not in names:
                 raise ValueError("Invalid EPUB: missing META-INF/container.xml")
 
@@ -389,6 +545,7 @@ class EpubBook:
                 self.title = titles_meta[0]
 
             manifest: dict[str, tuple[str, str, str]] = {}
+            media_by_path: dict[str, str] = {}
             nav_path = None
             ncx_path = None
             for item in opf_root.iter():
@@ -401,6 +558,7 @@ class EpubBook:
                 if iid and href:
                     full = self._resolve_zip_path(opf_dir, href)
                     manifest[iid] = (full, mtype, props)
+                    media_by_path[full] = mtype
                     if "nav" in props.split():
                         nav_path = full
                     if mtype == "application/x-dtbncx+xml":
@@ -443,7 +601,10 @@ class EpubBook:
 
             for full_path in spine_paths:
                 raw_bytes = zf.read(full_path)
-                parser = EpubTextRenderer(width=self.width)
+                resolver = self._make_image_resolver(
+                    zf, names, names_lower, media_by_path, posixpath.dirname(full_path)
+                )
+                parser = EpubTextRenderer(width=self.width, image_resolver=resolver)
                 parser.feed(raw_bytes.decode("utf-8", errors="replace"))
                 parser.close()
                 rendered = parser.get_text()
@@ -548,7 +709,7 @@ class EpubBook:
 
 
 class BookWorkspace:
-    """Manages cached text files and persisted reading state for one EPUB."""
+    """Manages cached text files, extracted images, and persisted reading state for one EPUB."""
 
     def __init__(self, workdir: Path, state: dict):
         self.dir = workdir
@@ -569,6 +730,10 @@ class BookWorkspace:
     @property
     def toc_path(self) -> Path:
         return self.dir / TOC_FILENAME
+
+    @property
+    def images_dir(self) -> Path:
+        return self.dir / IMAGES_DIRNAME
 
     @classmethod
     def open_or_build(
@@ -600,6 +765,7 @@ class BookWorkspace:
         needs_build = (
             force_rebuild
             or existing is None
+            or existing.get("cache_version") != CACHE_VERSION
             or existing.get("mtime") != mtime
             or existing.get("width") != width
             or existing.get("lines_per_page") != lines_per_page
@@ -607,7 +773,15 @@ class BookWorkspace:
         )
 
         if needs_build:
-            book = EpubBook(epub, width=width, lines_per_page=lines_per_page)
+            images_dir = workdir / IMAGES_DIRNAME
+            if images_dir.exists():
+                shutil.rmtree(images_dir)
+            book = EpubBook(
+                epub,
+                width=width,
+                lines_per_page=lines_per_page,
+                images_dir=images_dir,
+            )
             _atomic_write(workdir / WHOLE_FILENAME, book.whole_text)
             for p in book.pages:
                 _atomic_write(workdir / _page_filename(p.index), book.render_page_body(p.index))
@@ -618,6 +792,7 @@ class BookWorkspace:
             cur_page = existing.get("page", 1) if existing else 1
             cur_mode = existing.get("mode", "paged") if existing else "paged"
             state = {
+                "cache_version": CACHE_VERSION,
                 "epub": str(epub),
                 "mtime": mtime,
                 "title": book.title,
@@ -627,6 +802,7 @@ class BookWorkspace:
                 "total_pages": len(book.pages),
                 "page": max(1, min(len(book.pages), cur_page)),
                 "mode": cur_mode,
+                "images": [str(p) for p in book.extracted_images.values()],
                 "chapters": [
                     {
                         "index": ch.index,
@@ -858,6 +1034,8 @@ def run_win_repl(ws: BookWorkspace):
                 show_current()
         elif cmd == "files":
             sys.stdout.write(f"{ws.view_path}\n{ws.whole_path}\n{ws.toc_path}\n")
+            if ws.images_dir.is_dir():
+                sys.stdout.write(f"{ws.images_dir}\n")
         elif cmd in ("h", "help", "?"):
             sys.stdout.write(
                 "Commands: Next [N], Prev [N], Whole, Paged, Toc, Page N, Ch N, /text, Files, Quit\n"
@@ -895,7 +1073,7 @@ def install_tag_commands(target_dir: Path, book_bin: str) -> list[Path]:
 TOP_FLAGS = {"-h", "--help", "--install-tags"}
 SUBCOMMANDS = {
     "open", "next", "prev", "whole", "paged", "toc",
-    "page", "ch", "search", "status", "files",
+    "page", "ch", "search", "status", "files", "images",
 }
 
 
@@ -962,6 +1140,9 @@ def main(argv: list[str] | None = None):
 
     p_files = sub.add_parser("files", help="Print clickable file paths")
     p_files.add_argument("--book", default=None, help="Target .epub or workspace path")
+
+    p_images = sub.add_parser("images", help="Print extracted image file paths")
+    p_images.add_argument("--book", default=None, help="Target .epub or workspace path")
 
     args = ap.parse_args(raw_args)
 
@@ -1053,6 +1234,11 @@ def main(argv: list[str] | None = None):
             print(ws.view_path)
             print(ws.whole_path)
             print(ws.toc_path)
+            if ws.images_dir.is_dir():
+                print(ws.images_dir)
+        elif args.cmd == "images":
+            for img in ws.state.get("images", []):
+                print(img)
     except Exception as exc:
         sys.exit(f"book: {exc}")
 
