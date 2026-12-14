@@ -1,0 +1,1061 @@
+#!/usr/bin/env python3
+"""book - EPUB reader backend and Win-mode reader for blakemcbride's standalone Acme."""
+
+import argparse
+import hashlib
+import json
+import os
+import posixpath
+import re
+import stat
+import sys
+import textwrap
+import zipfile
+from dataclasses import dataclass
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import unquote
+import xml.etree.ElementTree as ET
+
+
+STATE_FILENAME = ".book.json"
+VIEW_FILENAME = "view.txt"
+WHOLE_FILENAME = "whole.txt"
+TOC_FILENAME = "toc.txt"
+
+
+def _strip_ns(tag: str) -> str:
+    return tag.split("}", 1)[1] if "}" in tag else tag
+
+
+def _cache_root() -> Path:
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        return Path(xdg) / "book"
+    return Path.home() / ".cache" / "book"
+
+
+def _slugify(name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._-")
+    return slug[:48] or "book"
+
+
+def _workspace_dir_for_epub(epub_path: Path) -> Path:
+    resolved = str(epub_path.resolve())
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:10]
+    return _cache_root() / f"{_slugify(epub_path.stem)}-{digest}"
+
+
+def _page_filename(page_num: int) -> str:
+    return f"p{page_num:04d}.txt"
+
+
+def _atomic_write(path: Path, content: str):
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class EpubTextRenderer(HTMLParser):
+    """Convert EPUB XHTML/HTML into clean, wrapped plain text for Acme."""
+
+    SKIP_TAGS = {"head", "style", "script", "noscript", "title", "meta", "link"}
+    BLOCK_TAGS = {
+        "p", "div", "section", "article", "aside", "header", "footer", "main",
+        "nav", "figure", "figcaption", "address", "details", "summary",
+    }
+    HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+
+    def __init__(self, width: int = 76):
+        super().__init__(convert_charrefs=True)
+        self.width = max(20, width)
+        self.blocks: list[str] = []
+        self.buf: list[str] = []
+        self.skip_depth = 0
+        self.pre_depth = 0
+        self.quote_depth = 0
+        self.list_stack: list[tuple[str, int]] = []
+        self.in_heading: str | None = None
+        self.in_table_row = False
+        self.row_cells: list[str] = []
+        self.cell_buf: list[str] = []
+        self.in_cell = False
+        self.extracted_title: str | None = None
+
+    def _current_indent(self) -> str:
+        indent = "    " * self.quote_depth
+        if self.list_stack:
+            indent += "  " * len(self.list_stack)
+        return indent
+
+    def _flush_buf(self, blank_after: bool = True):
+        raw = "".join(self.buf)
+        self.buf.clear()
+
+        if self.pre_depth > 0:
+            lines = raw.splitlines()
+            if not lines:
+                return
+            indent = self._current_indent() + "    "
+            self.blocks.append("\n".join(indent + line.rstrip() for line in lines))
+            if blank_after:
+                self.blocks.append("")
+            return
+
+        text = re.sub(r"[ \t\r\n\f\v]+", " ", raw).strip()
+        if not text:
+            return
+
+        indent = self._current_indent()
+        wrapped = textwrap.fill(
+            text,
+            width=self.width,
+            initial_indent=indent,
+            subsequent_indent=indent,
+        )
+
+        if self.in_heading:
+            if not self.extracted_title:
+                self.extracted_title = text
+            level = int(self.in_heading[1])
+            self.blocks.append(wrapped)
+            if level in (1, 2):
+                rule_char = "=" if level == 1 else "-"
+                rule_len = min(self.width, max(len(line) for line in wrapped.splitlines()))
+                self.blocks.append(indent + (rule_char * rule_len))
+            if blank_after:
+                self.blocks.append("")
+            return
+
+        self.blocks.append(wrapped)
+        if blank_after:
+            self.blocks.append("")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
+        tag = tag.lower()
+        attr_map = dict(attrs)
+
+        if tag in self.SKIP_TAGS:
+            self.skip_depth += 1
+            return
+        if self.skip_depth > 0:
+            return
+
+        if tag in self.HEADING_TAGS:
+            self._flush_buf()
+            self.in_heading = tag
+        elif tag == "pre":
+            self._flush_buf()
+            self.pre_depth += 1
+        elif tag == "blockquote":
+            self._flush_buf()
+            self.quote_depth += 1
+        elif tag in ("ul", "ol"):
+            self._flush_buf(blank_after=False)
+            self.list_stack.append((tag, 0))
+        elif tag == "li":
+            self._flush_buf(blank_after=False)
+            if self.list_stack:
+                ltype, count = self.list_stack[-1]
+                count += 1
+                self.list_stack[-1] = (ltype, count)
+                self.buf.append(f"{count}. " if ltype == "ol" else "* ")
+            else:
+                self.buf.append("* ")
+        elif tag == "dt":
+            self._flush_buf(blank_after=False)
+        elif tag == "dd":
+            self._flush_buf(blank_after=False)
+            self.buf.append("    ")
+        elif tag == "tr":
+            self._flush_buf(blank_after=False)
+            self.in_table_row = True
+            self.row_cells = []
+        elif tag in ("td", "th"):
+            self.in_cell = True
+            self.cell_buf = []
+        elif tag in self.BLOCK_TAGS:
+            self._flush_buf()
+        elif tag == "br":
+            if self.pre_depth > 0:
+                self.buf.append("\n")
+            else:
+                self._flush_buf(blank_after=False)
+        elif tag == "hr":
+            self._flush_buf()
+            self.blocks.append("-" * min(40, self.width))
+            self.blocks.append("")
+        elif tag in ("em", "i"):
+            self.buf.append("_")
+        elif tag in ("strong", "b"):
+            self.buf.append("*")
+        elif tag == "code" and self.pre_depth == 0:
+            self.buf.append("`")
+        elif tag == "img":
+            alt = (attr_map.get("alt") or "").strip()
+            if alt:
+                self.buf.append(f"[Image: {alt}]")
+
+    def handle_endtag(self, tag: str):
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS:
+            if self.skip_depth > 0:
+                self.skip_depth -= 1
+            return
+        if self.skip_depth > 0:
+            return
+
+        if tag in self.HEADING_TAGS:
+            self._flush_buf()
+            self.in_heading = None
+        elif tag == "pre":
+            self._flush_buf()
+            if self.pre_depth > 0:
+                self.pre_depth -= 1
+        elif tag == "blockquote":
+            self._flush_buf()
+            if self.quote_depth > 0:
+                self.quote_depth -= 1
+        elif tag in ("ul", "ol"):
+            self._flush_buf(blank_after=True)
+            if self.list_stack:
+                self.list_stack.pop()
+        elif tag == "li":
+            self._flush_buf(blank_after=False)
+        elif tag in ("td", "th"):
+            if self.in_cell:
+                cell_text = re.sub(r"\s+", " ", "".join(self.cell_buf)).strip()
+                self.row_cells.append(cell_text)
+                self.in_cell = False
+        elif tag == "tr":
+            if self.in_table_row and any(self.row_cells):
+                self.blocks.append(self._current_indent() + " | ".join(self.row_cells))
+            self.in_table_row = False
+            self.row_cells = []
+        elif tag == "table":
+            self.blocks.append("")
+        elif tag in self.BLOCK_TAGS:
+            self._flush_buf()
+        elif tag in ("em", "i"):
+            self.buf.append("_")
+        elif tag in ("strong", "b"):
+            self.buf.append("*")
+        elif tag == "code" and self.pre_depth == 0:
+            self.buf.append("`")
+
+    def handle_data(self, data: str):
+        if self.skip_depth > 0:
+            return
+        cleaned = data.replace("\u00ad", "").replace("\xa0", " ")
+        if self.in_cell:
+            self.cell_buf.append(cleaned)
+        else:
+            self.buf.append(cleaned)
+
+    def get_text(self) -> str:
+        self._flush_buf(blank_after=False)
+        out: list[str] = []
+        blank_run = 0
+        for line in self.blocks:
+            if line.strip() == "":
+                blank_run += 1
+                if blank_run <= 1 and out:
+                    out.append("")
+            else:
+                blank_run = 0
+                out.append(line)
+        while out and out[-1] == "":
+            out.pop()
+        return "\n".join(out)
+
+
+@dataclass
+class Chapter:
+    index: int
+    title: str
+    href: str
+    lines: list[str]
+    start_page: int = 1
+    whole_line: int = 1
+
+
+@dataclass
+class Page:
+    index: int
+    chapter_index: int
+    chapter_title: str
+    lines: list[str]
+    whole_line: int = 1
+
+
+class EpubBook:
+    """Parse an EPUB 2/3 archive into chapters, pages, TOC, and whole-book text."""
+
+    def __init__(self, path: str | Path, width: int = 76, lines_per_page: int = 44):
+        self.path = Path(path).resolve()
+        self.width = max(20, width)
+        self.lines_per_page = max(10, lines_per_page)
+        self.title = self.path.name
+        self.authors: list[str] = []
+        self.chapters: list[Chapter] = []
+        self.pages: list[Page] = []
+        self.whole_text = ""
+        self._load()
+
+    def _resolve_zip_path(self, base_dir: str, href: str) -> str:
+        clean_href = unquote(href.split("#", 1)[0])
+        if not base_dir or base_dir == ".":
+            return posixpath.normpath(clean_href)
+        return posixpath.normpath(posixpath.join(base_dir, clean_href))
+
+    def _parse_ncx_titles(self, zf: zipfile.ZipFile, ncx_path: str, ncx_dir: str) -> dict[str, str]:
+        titles: dict[str, str] = {}
+        try:
+            root = ET.fromstring(zf.read(ncx_path))
+        except Exception:
+            return titles
+        for np in root.iter():
+            if _strip_ns(np.tag) != "navPoint":
+                continue
+            label_text = ""
+            src = ""
+            for child in np:
+                ctag = _strip_ns(child.tag)
+                if ctag == "navLabel":
+                    label_text = "".join(child.itertext()).strip()
+                elif ctag == "content":
+                    src = child.attrib.get("src", "")
+            if label_text and src:
+                full = self._resolve_zip_path(ncx_dir, src)
+                titles.setdefault(full, re.sub(r"\s+", " ", label_text))
+        return titles
+
+    def _parse_nav_titles(self, zf: zipfile.ZipFile, nav_path: str, nav_dir: str) -> dict[str, str]:
+        titles: dict[str, str] = {}
+        try:
+            root = ET.fromstring(zf.read(nav_path))
+        except Exception:
+            return titles
+        for nav in root.iter():
+            if _strip_ns(nav.tag) != "nav":
+                continue
+            nav_type = ""
+            for k, v in nav.attrib.items():
+                if _strip_ns(k) == "type":
+                    nav_type = v
+            if nav_type and nav_type != "toc":
+                continue
+            for a in nav.iter():
+                if _strip_ns(a.tag) == "a":
+                    href = a.attrib.get("href", "")
+                    text = re.sub(r"\s+", " ", "".join(a.itertext())).strip()
+                    if href and text:
+                        full = self._resolve_zip_path(nav_dir, href)
+                        titles.setdefault(full, text)
+            if titles:
+                break
+        return titles
+
+    def _load(self):
+        with zipfile.ZipFile(self.path, "r") as zf:
+            names = set(zf.namelist())
+            if "META-INF/container.xml" not in names:
+                raise ValueError("Invalid EPUB: missing META-INF/container.xml")
+
+            container_root = ET.fromstring(zf.read("META-INF/container.xml"))
+            opf_path = None
+            for rf in container_root.iter():
+                if _strip_ns(rf.tag) == "rootfile":
+                    opf_path = rf.attrib.get("full-path")
+                    if opf_path:
+                        break
+            if not opf_path or opf_path not in names:
+                raise ValueError("Invalid EPUB: missing OPF package document")
+
+            opf_dir = posixpath.dirname(opf_path)
+            opf_root = ET.fromstring(zf.read(opf_path))
+
+            titles_meta: list[str] = []
+            for elem in opf_root.iter():
+                tag = _strip_ns(elem.tag)
+                text = (elem.text or "").strip()
+                if not text:
+                    continue
+                if tag == "title":
+                    titles_meta.append(text)
+                elif tag == "creator":
+                    self.authors.append(text)
+            if titles_meta:
+                self.title = titles_meta[0]
+
+            manifest: dict[str, tuple[str, str, str]] = {}
+            nav_path = None
+            ncx_path = None
+            for item in opf_root.iter():
+                if _strip_ns(item.tag) != "item":
+                    continue
+                iid = item.attrib.get("id", "")
+                href = item.attrib.get("href", "")
+                mtype = item.attrib.get("media-type", "")
+                props = item.attrib.get("properties", "")
+                if iid and href:
+                    full = self._resolve_zip_path(opf_dir, href)
+                    manifest[iid] = (full, mtype, props)
+                    if "nav" in props.split():
+                        nav_path = full
+                    if mtype == "application/x-dtbncx+xml":
+                        ncx_path = full
+
+            spine_elem = None
+            for elem in opf_root.iter():
+                if _strip_ns(elem.tag) == "spine":
+                    spine_elem = elem
+                    break
+            if spine_elem is None:
+                raise ValueError("Invalid EPUB: missing spine")
+
+            toc_id = spine_elem.attrib.get("toc", "")
+            if toc_id and toc_id in manifest:
+                ncx_path = manifest[toc_id][0]
+
+            toc_titles: dict[str, str] = {}
+            if nav_path and nav_path in names:
+                toc_titles.update(self._parse_nav_titles(zf, nav_path, posixpath.dirname(nav_path)))
+            if ncx_path and ncx_path in names:
+                for k, v in self._parse_ncx_titles(zf, ncx_path, posixpath.dirname(ncx_path)).items():
+                    toc_titles.setdefault(k, v)
+
+            spine_paths: list[str] = []
+            for itemref in spine_elem.iter():
+                if _strip_ns(itemref.tag) != "itemref":
+                    continue
+                if itemref.attrib.get("linear", "yes").lower() == "no":
+                    continue
+                idref = itemref.attrib.get("idref", "")
+                if idref in manifest:
+                    full, mtype, _ = manifest[idref]
+                    if full in names and (
+                        "html" in mtype
+                        or "xml" in mtype
+                        or full.lower().endswith((".xhtml", ".html", ".htm"))
+                    ):
+                        spine_paths.append(full)
+
+            for full_path in spine_paths:
+                raw_bytes = zf.read(full_path)
+                parser = EpubTextRenderer(width=self.width)
+                parser.feed(raw_bytes.decode("utf-8", errors="replace"))
+                parser.close()
+                rendered = parser.get_text()
+                if not rendered.strip():
+                    continue
+                ch_title = (
+                    toc_titles.get(full_path)
+                    or parser.extracted_title
+                    or f"Section {len(self.chapters) + 1}"
+                )
+                self.chapters.append(
+                    Chapter(
+                        index=len(self.chapters) + 1,
+                        title=ch_title,
+                        href=full_path,
+                        lines=rendered.splitlines(),
+                    )
+                )
+
+        if not self.chapters:
+            raise ValueError("No readable text chapters found in EPUB")
+
+        self._paginate()
+        self._build_whole_text()
+
+    def _paginate(self):
+        self.pages.clear()
+        for ch in self.chapters:
+            ch.start_page = len(self.pages) + 1
+            lines = ch.lines
+            if not lines:
+                self.pages.append(Page(len(self.pages) + 1, ch.index, ch.title, []))
+                continue
+            pos = 0
+            n = len(lines)
+            while pos < n:
+                end = min(n, pos + self.lines_per_page)
+                if end < n:
+                    min_pos = pos + max(5, self.lines_per_page // 2)
+                    for probe in range(end, min_pos - 1, -1):
+                        if probe < n and lines[probe].strip() == "":
+                            end = probe
+                            break
+                chunk = list(lines[pos:end])
+                while chunk and chunk[0].strip() == "":
+                    chunk.pop(0)
+                while chunk and chunk[-1].strip() == "":
+                    chunk.pop()
+                if chunk:
+                    self.pages.append(Page(len(self.pages) + 1, ch.index, ch.title, chunk))
+                pos = end
+                while pos < n and lines[pos].strip() == "":
+                    pos += 1
+
+    def _build_whole_text(self):
+        header_top = [self.title]
+        if self.authors:
+            header_top.append(f"by {', '.join(self.authors)}")
+        header_top.append("=" * min(self.width, max(len(x) for x in header_top)))
+        header_top.append("B3 right-click :LINE to jump to chapter")
+        header_top.append("")
+        header_top.append("Contents:")
+        body_start_line = len(header_top) + len(self.chapters) + 4
+
+        cur_line = body_start_line
+        body_lines: list[str] = []
+        for i, ch in enumerate(self.chapters):
+            if i > 0:
+                body_lines.extend(["", "-" * min(self.width, 60), ""])
+                cur_line += 3
+            ch.whole_line = cur_line
+            body_lines.extend(ch.lines)
+            cur_line += len(ch.lines)
+
+        ch_by_idx = {ch.index: ch for ch in self.chapters}
+        for p in self.pages:
+            p.whole_line = ch_by_idx[p.chapter_index].whole_line
+
+        toc_lines = [
+            f"  {ch.index:>2}. {ch.title}  :{ch.whole_line}"
+            for ch in self.chapters
+        ]
+        all_lines = (
+            header_top
+            + toc_lines
+            + ["", "=" * min(self.width, 60), ""]
+            + body_lines
+        )
+        self.whole_text = "\n".join(all_lines) + "\n"
+
+    def render_page_body(self, page_num: int) -> str:
+        total = len(self.pages)
+        page_num = max(1, min(total, page_num))
+        page = self.pages[page_num - 1]
+        status = (
+            f"[{self.title} — Page {page.index}/{total} "
+            f"· Ch {page.chapter_index}/{len(self.chapters)}: {page.chapter_title}]"
+        )
+        rule = "-" * min(self.width, max(len(status), 40))
+        body = "\n".join(page.lines)
+        return f"{status}\n{rule}\n\n{body}\n"
+
+
+class BookWorkspace:
+    """Manages cached text files and persisted reading state for one EPUB."""
+
+    def __init__(self, workdir: Path, state: dict):
+        self.dir = workdir
+        self.state = state
+
+    @property
+    def state_path(self) -> Path:
+        return self.dir / STATE_FILENAME
+
+    @property
+    def view_path(self) -> Path:
+        return self.dir / VIEW_FILENAME
+
+    @property
+    def whole_path(self) -> Path:
+        return self.dir / WHOLE_FILENAME
+
+    @property
+    def toc_path(self) -> Path:
+        return self.dir / TOC_FILENAME
+
+    @classmethod
+    def open_or_build(
+        cls,
+        epub_path: str | Path,
+        width: int = 76,
+        lines_per_page: int = 44,
+        mode: str | None = None,
+        page: int | None = None,
+        chapter: int | None = None,
+        force_rebuild: bool = False,
+    ) -> "BookWorkspace":
+        epub = Path(epub_path).resolve()
+        if not epub.is_file():
+            raise FileNotFoundError(f"EPUB not found: {epub}")
+
+        workdir = _workspace_dir_for_epub(epub)
+        workdir.mkdir(parents=True, exist_ok=True)
+        state_file = workdir / STATE_FILENAME
+        mtime = epub.stat().st_mtime
+
+        existing = None
+        if state_file.is_file():
+            try:
+                existing = json.loads(state_file.read_text(encoding="utf-8"))
+            except Exception:
+                existing = None
+
+        needs_build = (
+            force_rebuild
+            or existing is None
+            or existing.get("mtime") != mtime
+            or existing.get("width") != width
+            or existing.get("lines_per_page") != lines_per_page
+            or not (workdir / WHOLE_FILENAME).is_file()
+        )
+
+        if needs_build:
+            book = EpubBook(epub, width=width, lines_per_page=lines_per_page)
+            _atomic_write(workdir / WHOLE_FILENAME, book.whole_text)
+            for p in book.pages:
+                _atomic_write(workdir / _page_filename(p.index), book.render_page_body(p.index))
+            for stale in workdir.glob("p[0-9][0-9][0-9][0-9].txt"):
+                if int(stale.stem[1:]) > len(book.pages):
+                    stale.unlink(missing_ok=True)
+
+            cur_page = existing.get("page", 1) if existing else 1
+            cur_mode = existing.get("mode", "paged") if existing else "paged"
+            state = {
+                "epub": str(epub),
+                "mtime": mtime,
+                "title": book.title,
+                "authors": book.authors,
+                "width": width,
+                "lines_per_page": lines_per_page,
+                "total_pages": len(book.pages),
+                "page": max(1, min(len(book.pages), cur_page)),
+                "mode": cur_mode,
+                "chapters": [
+                    {
+                        "index": ch.index,
+                        "title": ch.title,
+                        "start_page": ch.start_page,
+                        "whole_line": ch.whole_line,
+                    }
+                    for ch in book.chapters
+                ],
+                "page_chapters": [p.chapter_index for p in book.pages],
+            }
+            ws = cls(workdir, state)
+        else:
+            ws = cls(workdir, existing)
+
+        if mode is not None:
+            ws.state["mode"] = mode
+        if chapter is not None:
+            ws.set_chapter(chapter, switch_to_paged=(mode is None))
+        elif page is not None:
+            ws.set_page(page, switch_to_paged=(mode is None))
+
+        ws.sync_files()
+        ws._record_last()
+        return ws
+
+    @classmethod
+    def load_from_context(cls, explicit_target: str | None = None) -> "BookWorkspace":
+        candidates: list[Path] = []
+        if explicit_target:
+            p = Path(explicit_target).expanduser()
+            if p.suffix.lower() == ".epub" and p.is_file():
+                return cls.open_or_build(p)
+            candidates.append(p)
+
+        for env_key in ("%", "samfile"):
+            val = os.environ.get(env_key)
+            if val:
+                if val.endswith("-book"):
+                    ep = Path(val[:-5])
+                    if ep.is_file():
+                        return cls.open_or_build(ep)
+                candidates.append(Path(val))
+
+        candidates.append(Path.cwd())
+
+        for cand in candidates:
+            cur = cand if cand.is_dir() else cand.parent
+            for _ in range(3):
+                sf = cur / STATE_FILENAME
+                if sf.is_file():
+                    state = json.loads(sf.read_text(encoding="utf-8"))
+                    ws = cls(cur, state)
+                    m = re.fullmatch(r"p(\d{4})\.txt", cand.name)
+                    if m:
+                        ws.state["page"] = max(1, min(ws.total_pages, int(m.group(1))))
+                    return ws
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
+
+        last_file = _cache_root() / ".last"
+        if last_file.is_file():
+            last_dir = Path(last_file.read_text(encoding="utf-8").strip())
+            sf = last_dir / STATE_FILENAME
+            if sf.is_file():
+                return cls(last_dir, json.loads(sf.read_text(encoding="utf-8")))
+
+        raise RuntimeError("No active book found. Run: book file.epub")
+
+    @property
+    def total_pages(self) -> int:
+        return int(self.state["total_pages"])
+
+    @property
+    def page(self) -> int:
+        return int(self.state["page"])
+
+    @property
+    def mode(self) -> str:
+        return str(self.state["mode"])
+
+    def _record_last(self):
+        root = _cache_root()
+        root.mkdir(parents=True, exist_ok=True)
+        _atomic_write(root / ".last", str(self.dir) + "\n")
+
+    def render_toc(self, embedded: bool = False) -> str:
+        cur_ch = self.state["page_chapters"][self.page - 1]
+        out = [self.state["title"]]
+        if self.state.get("authors"):
+            out.append(f"by {', '.join(self.state['authors'])}")
+        out.append("=" * min(self.state["width"], 60))
+        out.append(
+            f"Table of Contents ({len(self.state['chapters'])} chapters, {self.total_pages} pages)"
+        )
+        if embedded:
+            out.append("2-1 chord Ch + chapter number (or Page + page number) to jump.")
+        else:
+            out.append("B3 right-click a page or whole.txt:LINE.")
+        out.append("")
+        for ch in self.state["chapters"]:
+            marker = "*" if ch["index"] == cur_ch else " "
+            if embedded:
+                out.append(f"{marker} Ch {ch['index']:>2}  (p.{ch['start_page']:>3})  {ch['title']}")
+            else:
+                out.append(
+                    f"{marker} Ch {ch['index']:>2}: {ch['title']}  "
+                    f"{_page_filename(ch['start_page'])}  {WHOLE_FILENAME}:{ch['whole_line']}"
+                )
+        out.append("")
+        return "\n".join(out)
+
+    def current_view_text(self, embedded: bool = False) -> str:
+        if self.mode == "whole":
+            return self.whole_path.read_text(encoding="utf-8")
+        if self.mode == "toc":
+            return self.render_toc(embedded=embedded)
+        return (self.dir / _page_filename(self.page)).read_text(encoding="utf-8")
+
+    def sync_files(self):
+        _atomic_write(self.toc_path, self.render_toc(embedded=False))
+        _atomic_write(self.view_path, self.current_view_text(embedded=False))
+        _atomic_write(self.state_path, json.dumps(self.state, indent=2) + "\n")
+
+    def set_page(self, page_num: int, switch_to_paged: bool = True):
+        self.state["page"] = max(1, min(self.total_pages, page_num))
+        if switch_to_paged:
+            self.state["mode"] = "paged"
+
+    def step_page(self, delta: int):
+        self.set_page(self.page + delta, switch_to_paged=True)
+
+    def set_chapter(self, ch_num: int, switch_to_paged: bool = True):
+        chapters = self.state["chapters"]
+        idx = max(1, min(len(chapters), ch_num))
+        self.state["page"] = chapters[idx - 1]["start_page"]
+        if switch_to_paged:
+            self.state["mode"] = "paged"
+
+    def search_next(self, query: str) -> int | None:
+        q = query.strip().lower()
+        if not q:
+            return None
+        total = self.total_pages
+        for offset in range(1, total + 1):
+            pnum = ((self.page - 1 + offset) % total) + 1
+            text = (self.dir / _page_filename(pnum)).read_text(encoding="utf-8").lower()
+            if q in text:
+                self.set_page(pnum, switch_to_paged=True)
+                return pnum
+        return None
+
+
+def run_win_repl(ws: BookWorkspace):
+    """Interactive plain-text reader for Acme's built-in Win window."""
+    def show_current():
+        sys.stdout.write(ws.current_view_text(embedded=True))
+        sys.stdout.flush()
+
+    sys.stdout.write(
+        f"book: {ws.state['title']} ({len(ws.state['chapters'])} chapters, {ws.total_pages} pages)\n"
+        f"Commands: Next [n], Prev [n], Whole, Paged, Toc, Page N, Ch N, /term, Files, Help, Quit\n\n"
+    )
+    show_current()
+
+    while True:
+        cur_ch = ws.state["page_chapters"][ws.page - 1]
+        sys.stdout.write(f"[book {ws.mode} p.{ws.page}/{ws.total_pages} ch.{cur_ch}]> ")
+        sys.stdout.flush()
+        line = sys.stdin.readline()
+        if not line:
+            break
+        raw = line.strip()
+        if not raw:
+            ws.step_page(1)
+            ws.sync_files()
+            show_current()
+            continue
+
+        if raw.startswith("/"):
+            term = raw[1:].strip()
+            if ws.search_next(term) is None:
+                sys.stdout.write(f"Not found: {term}\n")
+            else:
+                ws.sync_files()
+                show_current()
+            continue
+
+        parts = raw.split(None, 1)
+        cmd = parts[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        if cmd in ("q", "quit", "exit"):
+            break
+        elif cmd in ("n", "next"):
+            ws.step_page(int(arg) if arg.isdigit() else 1)
+            ws.sync_files()
+            show_current()
+        elif cmd in ("p", "prev", "previous", "b", "back"):
+            ws.step_page(-(int(arg) if arg.isdigit() else 1))
+            ws.sync_files()
+            show_current()
+        elif cmd in ("w", "whole", "all"):
+            ws.state["mode"] = "whole"
+            ws.sync_files()
+            show_current()
+        elif cmd in ("paged", "page") and not arg:
+            ws.state["mode"] = "paged"
+            ws.sync_files()
+            show_current()
+        elif cmd in ("page", "g", "goto") and arg.isdigit():
+            ws.set_page(int(arg), switch_to_paged=True)
+            ws.sync_files()
+            show_current()
+        elif cmd in ("c", "ch", "chapter") and arg.isdigit():
+            ws.set_chapter(int(arg), switch_to_paged=True)
+            ws.sync_files()
+            show_current()
+        elif cmd in ("t", "toc"):
+            ws.state["mode"] = "toc"
+            ws.sync_files()
+            show_current()
+        elif cmd in ("s", "search") and arg:
+            if ws.search_next(arg) is None:
+                sys.stdout.write(f"Not found: {arg}\n")
+            else:
+                ws.sync_files()
+                show_current()
+        elif cmd == "files":
+            sys.stdout.write(f"{ws.view_path}\n{ws.whole_path}\n{ws.toc_path}\n")
+        elif cmd in ("h", "help", "?"):
+            sys.stdout.write(
+                "Commands: Next [N], Prev [N], Whole, Paged, Toc, Page N, Ch N, /text, Files, Quit\n"
+            )
+        else:
+            sys.stdout.write(f"Unknown command: {raw} (type 'Help' for commands)\n")
+
+
+def install_tag_commands(target_dir: Path, book_bin: str) -> list[Path]:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    commands = {
+        "Next": "next",
+        "Prev": "prev",
+        "Whole": "whole",
+        "Paged": "paged",
+        "Toc": "toc",
+        "Page": "page",
+        "Ch": "ch",
+    }
+    created: list[Path] = []
+    is_windows = os.name == "nt"
+    for name, subcmd in commands.items():
+        if is_windows:
+            wrapper = target_dir / f"{name}.cmd"
+            wrapper.write_text(f'@echo off\r\npython "{book_bin}" {subcmd} %*\r\n', encoding="utf-8")
+        else:
+            wrapper = target_dir / name
+            wrapper.write_text(f'#!/bin/sh\nexec "{book_bin}" {subcmd} "$@"\n', encoding="utf-8")
+            mode = wrapper.stat().st_mode
+            wrapper.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        created.append(wrapper)
+    return created
+
+
+TOP_FLAGS = {"-h", "--help", "--install-tags"}
+SUBCOMMANDS = {
+    "open", "next", "prev", "whole", "paged", "toc",
+    "page", "ch", "search", "status", "files",
+}
+
+
+def main(argv: list[str] | None = None):
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if raw_args and raw_args[0] not in SUBCOMMANDS and raw_args[0] not in TOP_FLAGS:
+        raw_args = ["open"] + raw_args
+
+    ap = argparse.ArgumentParser(
+        prog="book",
+        description="EPUB reader for blakemcbride's standalone Acme.",
+    )
+    ap.add_argument(
+        "--install-tags",
+        nargs="?",
+        const=str(Path.home() / "bin"),
+        metavar="DIR",
+        help="Install Next/Prev/Whole/Paged/Toc/Page/Ch wrappers into DIR (default: ~/bin)",
+    )
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_open = sub.add_parser("open", help="Open/prepare an EPUB book")
+    p_open.add_argument("epub", help="Path to .epub file")
+    mg = p_open.add_mutually_exclusive_group()
+    mg.add_argument("--paged", action="store_true", help="Start in paginated mode")
+    mg.add_argument("--whole", action="store_true", help="Start in whole-book mode")
+    p_open.add_argument("--page", type=int, default=None, help="Initial page number")
+    p_open.add_argument("--chapter", type=int, default=None, help="Initial chapter number")
+    p_open.add_argument("--lines", type=int, default=44, help="Lines per page (default: 44)")
+    p_open.add_argument("--width", type=int, default=76, help="Wrap width in columns (default: 76)")
+    p_open.add_argument("-i", "--win", action="store_true", help="Run interactive Win-window REPL")
+    p_open.add_argument("--dump", action="store_true", help="Write rendered view to stdout")
+    p_open.add_argument("--embedded", action="store_true", help="Format output for native Book window")
+    p_open.add_argument("--rebuild", action="store_true", help="Force re-rendering cached pages")
+
+    def add_common_nav_flags(sp: argparse.ArgumentParser):
+        sp.add_argument("-o", "--stdout", action="store_true", help="Write updated view to stdout")
+        sp.add_argument("--embedded", action="store_true", help="Format output for native Book window")
+        sp.add_argument("--book", default=None, help="Target .epub or workspace path")
+
+    for name in ("next", "prev"):
+        sp = sub.add_parser(name, help=f"Move to {name} page")
+        sp.add_argument("count", nargs="?", type=int, default=1, help="Number of pages")
+        add_common_nav_flags(sp)
+
+    for name in ("whole", "paged", "toc"):
+        sp = sub.add_parser(name, help=f"Switch view to {name}")
+        add_common_nav_flags(sp)
+
+    p_page = sub.add_parser("page", help="Jump to page N")
+    p_page.add_argument("number", type=int, help="1-based page number")
+    add_common_nav_flags(p_page)
+
+    p_ch = sub.add_parser("ch", help="Jump to chapter N")
+    p_ch.add_argument("number", type=int, help="1-based chapter number")
+    add_common_nav_flags(p_ch)
+
+    p_search = sub.add_parser("search", help="Search forward for text")
+    p_search.add_argument("query", nargs="+", help="Search text")
+    add_common_nav_flags(p_search)
+
+    p_status = sub.add_parser("status", help="Print current book status")
+    p_status.add_argument("--book", default=None, help="Target .epub or workspace path")
+
+    p_files = sub.add_parser("files", help="Print clickable file paths")
+    p_files.add_argument("--book", default=None, help="Target .epub or workspace path")
+
+    args = ap.parse_args(raw_args)
+
+    if args.install_tags:
+        book_bin = str(Path(__file__).resolve())
+        for p in install_tag_commands(Path(args.install_tags).expanduser(), book_bin):
+            print(p)
+        return
+
+    if not args.cmd:
+        ap.print_help()
+        return
+
+    try:
+        if args.cmd == "open":
+            mode = "whole" if args.whole else ("paged" if args.paged else None)
+            ws = BookWorkspace.open_or_build(
+                args.epub,
+                width=args.width,
+                lines_per_page=args.lines,
+                mode=mode,
+                page=args.page,
+                chapter=args.chapter,
+                force_rebuild=args.rebuild,
+            )
+            if args.dump:
+                sys.stdout.write(ws.current_view_text(embedded=args.embedded))
+                return
+            if args.win:
+                run_win_repl(ws)
+                return
+            print(ws.view_path)
+            print(ws.whole_path)
+            print(ws.toc_path)
+            return
+
+        ws = BookWorkspace.load_from_context(getattr(args, "book", None))
+        embedded = getattr(args, "embedded", False)
+
+        if args.cmd == "next":
+            ws.step_page(args.count)
+            ws.sync_files()
+            if args.stdout:
+                sys.stdout.write(ws.current_view_text(embedded=embedded))
+        elif args.cmd == "prev":
+            ws.step_page(-args.count)
+            ws.sync_files()
+            if args.stdout:
+                sys.stdout.write(ws.current_view_text(embedded=embedded))
+        elif args.cmd == "whole":
+            ws.state["mode"] = "whole"
+            ws.sync_files()
+            if args.stdout:
+                sys.stdout.write(ws.current_view_text(embedded=embedded))
+        elif args.cmd == "paged":
+            ws.state["mode"] = "paged"
+            ws.sync_files()
+            if args.stdout:
+                sys.stdout.write(ws.current_view_text(embedded=embedded))
+        elif args.cmd == "toc":
+            ws.state["mode"] = "toc"
+            ws.sync_files()
+            if args.stdout:
+                sys.stdout.write(ws.current_view_text(embedded=embedded))
+        elif args.cmd == "page":
+            ws.set_page(args.number, switch_to_paged=True)
+            ws.sync_files()
+            if args.stdout:
+                sys.stdout.write(ws.current_view_text(embedded=embedded))
+        elif args.cmd == "ch":
+            ws.set_chapter(args.number, switch_to_paged=True)
+            ws.sync_files()
+            if args.stdout:
+                sys.stdout.write(ws.current_view_text(embedded=embedded))
+        elif args.cmd == "search":
+            query = " ".join(args.query)
+            if ws.search_next(query) is None:
+                sys.exit(f"book: not found: {query}")
+            ws.sync_files()
+            if args.stdout:
+                sys.stdout.write(ws.current_view_text(embedded=embedded))
+        elif args.cmd == "status":
+            cur_ch = ws.state["page_chapters"][ws.page - 1]
+            print(
+                f"{ws.state['title']} | mode={ws.mode} | "
+                f"page {ws.page}/{ws.total_pages} | ch {cur_ch}/{len(ws.state['chapters'])}"
+            )
+        elif args.cmd == "files":
+            print(ws.view_path)
+            print(ws.whole_path)
+            print(ws.toc_path)
+    except Exception as exc:
+        sys.exit(f"book: {exc}")
+
+
+if __name__ == "__main__":
+    main()

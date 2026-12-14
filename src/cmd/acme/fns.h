@@ -9,6 +9,10 @@ void	warningew(Window*, Mntdir*, char*, ...);
 #define	fbufalloc()	emalloc(BUFSIZE)
 #define	fbuffree(x)	free(x)
 
+void bookcmd(Text*, Text*, Text*, int, int, Rune*, int);
+void booknav(Text*, Text*, Text*, int, int, Rune*, int);
+void bookclose(Window*);
+int  isbookwin(Window*);
 void	plumblook(Plumbmsg *m);
 void	plumbshow(Plumbmsg*m);
 void	acmeputsnarf(void);

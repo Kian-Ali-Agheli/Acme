@@ -331,6 +331,7 @@ winclose(Window *w)
 		winptyclose(w);
 		xfidlog(w, "del");
 		windirfree(w);
+		bookclose(w);
 		textclose(&w->tag);
 		textclose(&w->body);
 		if(activewin == w)

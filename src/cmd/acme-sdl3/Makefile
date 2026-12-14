@@ -148,7 +148,7 @@ LOCAL_SRC = drawbridge.c srv-direct.c look.c fsys.c \
 # Acme sources (from ../acme/)
 ACME_SRC = acme.c addr.c buff.c cols.c dat.c disk.c ecmd.c edit.c \
 	elog.c exec.c file.c logf.c regx.c rows.c scrl.c text.c \
-	time.c util.c wind.c xfid.c
+	time.c util.c wind.c xfid.c book.c
 
 # Devdraw sources (from ../devdraw/)
 DEVDRAW_SRC = devdraw.c sdl3-draw.c sdl3-screen.c latin1.c mouseswap.c winsize.c

@@ -107,14 +107,22 @@ static Rune LTab[] = { 'T', 'a', 'b', 0 };
 static Rune LUndo[] = { 'U', 'n', 'd', 'o', 0 };
 static Rune LWin[] = { 'W', 'i', 'n', 0 };
 static Rune LZerox[] = { 'Z', 'e', 'r', 'o', 'x', 0 };
+static Rune LBook[] = { 'B', 'o', 'o', 'k', 0 };
+static Rune LCh[] = { 'C', 'h', 0 };
+static Rune LNext[] = { 'N', 'e', 'x', 't', 0 };
+static Rune LPage[] = { 'P', 'a', 'g', 'e', 0 };
+static Rune LPaged[] = { 'P', 'a', 'g', 'e', 'd', 0 };
+static Rune LPrev[] = { 'P', 'r', 'e', 'v', 0 };
+static Rune LToc[] = { 'T', 'o', 'c', 0 };
+static Rune LWhole[] = { 'W', 'h', 'o', 'l', 'e', 0 };
 
 Exectab exectab[] = {
-	{ LNoscroll,	winscroll,	FALSE,	0,	XXX	},
-	{ LScroll,	winscroll,	FALSE,	-1,	XXX	},
 	{ LAbort,		doabort,	FALSE,	XXX,		XXX,		},
+	{ LBook,	bookcmd,	FALSE,	XXX,	XXX },
+	{ LCh,	booknav,	FALSE,	6,	XXX },
 	{ LCut,		cut,		TRUE,	TRUE,	TRUE	},
-	{ LDel,		del,		FALSE,	FALSE,	XXX		},
 	{ LDelcol,		delcol,	FALSE,	XXX,		XXX		},
+	{ LDel,		del,		FALSE,	FALSE,	XXX		},
 	{ LDelete,		del,		FALSE,	TRUE,	XXX		},
 	{ LDump,		dump,	FALSE,	TRUE,	XXX		},
 	{ LEdit,		edit,		FALSE,	XXX,		XXX		},
@@ -129,21 +137,29 @@ Exectab exectab[] = {
 	{ LLocal,		local,	FALSE,	XXX,		XXX		},
 	{ LLook,		look,		FALSE,	XXX,		XXX		},
 	{ LLtr,		rtl,		FALSE,	0,		XXX		},
-	{ LNew,		new,		FALSE,	XXX,		XXX		},
 	{ LNewcol,	newcol,	FALSE,	XXX,		XXX		},
+	{ LNew,		new,		FALSE,	XXX,		XXX		},
+	{ LNext,	booknav,	FALSE,	0,	XXX },
+	{ LNoscroll,	winscroll,	FALSE,	0,	XXX	},
+	{ LPage,	booknav,	FALSE,	5,	XXX },
+	{ LPaged,	booknav,	FALSE,	3,	XXX },
 	{ LPaste,		paste,	TRUE,	TRUE,	XXX		},
-	{ LPut,		put,		FALSE,	XXX,		XXX		},
+	{ LPrev,	booknav,	FALSE,	1,	XXX },
 	{ LPutall,		putall,	FALSE,	XXX,		XXX		},
+	{ LPut,		put,		FALSE,	XXX,		XXX		},
 	{ LRedo,		undo,	FALSE,	FALSE,	XXX		},
 	{ LRtl,		rtl,	FALSE,	-1,	XXX		},
+	{ LScroll,	winscroll,	FALSE,	-1,	XXX	},
 	{ LSend,		sendx,	TRUE,	XXX,		XXX		},
 	{ LSnarf,		cut,		FALSE,	TRUE,	FALSE	},
 	{ LSort,		sort,		FALSE,	XXX,		XXX		},
 	{ LTab,		tab,		FALSE,	XXX,		XXX		},
+	{ LToc,	booknav,	FALSE,	4,	XXX },
 	{ LUndo,		undo,	FALSE,	TRUE,	XXX		},
+	{ LWhole,	booknav,	FALSE,	2,	XXX },
 	{ LWin,		winexec,	FALSE,	XXX,		XXX		},
 	{ LZerox,		zeroxx,	FALSE,	XXX,		XXX		},
-	{ nil, 			0,		0,		0,		0		}
+	{ nil, 			0,		0,		0,		0		},
 };
 
 Exectab*
