@@ -40,6 +40,8 @@ SDL3_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl3 2>/dev/null)
 SDL3_LDFLAGS := $(shell $(PKG_CONFIG) --libs sdl3 2>/dev/null || echo "-lSDL3")
 FONTCONFIG_CFLAGS := $(shell $(PKG_CONFIG) --cflags fontconfig 2>/dev/null)
 FONTCONFIG_LDFLAGS := $(shell $(PKG_CONFIG) --libs fontconfig 2>/dev/null || echo "-lfontconfig")
+SDL3_IMAGE_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl3-image 2>/dev/null)
+SDL3_IMAGE_LDFLAGS := $(shell $(PKG_CONFIG) --libs sdl3-image 2>/dev/null || echo "-lSDL3_image")
 ifeq ($(USE_HARFBUZZ),1)
 HARFBUZZ_CFLAGS := -DHAVE_HARFBUZZ $(shell $(PKG_CONFIG) --cflags harfbuzz 2>/dev/null || echo "-I/opt/homebrew/include/harfbuzz")
 HARFBUZZ_LDFLAGS := $(shell $(PKG_CONFIG) --libs harfbuzz 2>/dev/null || echo "-L/opt/homebrew/lib -lharfbuzz")
@@ -56,6 +58,8 @@ SDL3_CFLAGS := $(subst -I,-idirafter ,$(shell $(PKG_CONFIG) --cflags sdl3 2>/dev
 SDL3_LDFLAGS := $(shell $(PKG_CONFIG) --libs sdl3 2>/dev/null || echo "-lSDL3")
 FONTCONFIG_CFLAGS := $(subst -I,-idirafter ,$(shell $(PKG_CONFIG) --cflags fontconfig 2>/dev/null))
 FONTCONFIG_LDFLAGS := $(shell $(PKG_CONFIG) --libs fontconfig 2>/dev/null || echo "-lfontconfig")
+SDL3_IMAGE_CFLAGS := $(subst -I,-idirafter ,$(shell $(PKG_CONFIG) --cflags sdl3-image 2>/dev/null))
+SDL3_IMAGE_LDFLAGS := $(shell $(PKG_CONFIG) --libs --static sdl3-image 2>/dev/null || echo "-lSDL3_image")
 ifeq ($(USE_HARFBUZZ),1)
 HARFBUZZ_CFLAGS := -DHAVE_HARFBUZZ $(subst -I,-idirafter ,$(shell $(PKG_CONFIG) --cflags harfbuzz 2>/dev/null))
 HARFBUZZ_LDFLAGS :=
@@ -69,6 +73,8 @@ SDL3_CFLAGS =
 SDL3_LDFLAGS = -lSDL3
 FONTCONFIG_CFLAGS =
 FONTCONFIG_LDFLAGS = -lfontconfig
+SDL3_IMAGE_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl3-image 2>/dev/null)
+SDL3_IMAGE_LDFLAGS := $(shell $(PKG_CONFIG) --libs sdl3-image 2>/dev/null || echo "-lSDL3_image")
 ifeq ($(USE_HARFBUZZ),1)
 HARFBUZZ_CFLAGS := -DHAVE_HARFBUZZ $(shell $(PKG_CONFIG) --cflags harfbuzz 2>/dev/null || echo "-I/usr/include/harfbuzz")
 HARFBUZZ_LDFLAGS := $(shell $(PKG_CONFIG) --libs harfbuzz 2>/dev/null || echo "-lharfbuzz")
@@ -82,6 +88,7 @@ CFLAGS = -O2 -c \
 	$(FREETYPE_CFLAGS) \
 	$(HARFBUZZ_CFLAGS) \
 	$(SDL3_CFLAGS) \
+	$(SDL3_IMAGE_CFLAGS) \
 	$(FONTCONFIG_CFLAGS) \
 	-Wall \
 	$(PLATFORM_WARN_FLAGS) \
@@ -107,7 +114,7 @@ LDFLAGS = -static -L$(PLAN9)/lib -L$(MSYS_PREFIX)/lib \
 	-lsec -lauth -lauthsrv -lmemdraw -lndb -lplumb \
 	-lmemlayer -lframe -ldraw -l9pclient -lip -lmp -lmux \
 	-lthread -lregexp9 -lcomplete -lbio -l9 -lthread -l9 -lsec -l9 \
-	-lSDL3 -lfontconfig -lfreetype \
+	-lSDL3 -lSDL3_image -lfontconfig -lfreetype \
 	-lharfbuzz -lfreetype -lgraphite2 -lglib-2.0 \
 	-lexpat -lbrotlidec -lbrotlicommon -lbz2 -lpng16 -lz -lintl -liconv \
 	-lpcre2-8 \
@@ -124,7 +131,7 @@ SDL3_LDFLAGS_FIXED := $(SDL3_LDFLAGS)
 # Place HARFBUZZ_LDFLAGS and FREETYPE_LDFLAGS after -ldraw so static
 # archive references from libdraw/hbshape.o resolve cleanly on GNU ld.
 LDFLAGS = -L$(PLAN9)/lib \
-	$(SDL3_LDFLAGS_FIXED) $(FONTCONFIG_LDFLAGS) $(FREETYPE_LDFLAGS) -lz \
+	$(SDL3_LDFLAGS_FIXED) $(SDL3_IMAGE_LDFLAGS) $(FONTCONFIG_LDFLAGS) $(FREETYPE_LDFLAGS) -lz \
 	-lsec -lauth -lauthsrv -lmemdraw -lndb -lplumb \
 	-lmemlayer -lframe -ldraw -l9pclient -lip -lmp -lmux \
 	-lthread -lregexp9 -lcomplete -lbio -l9 -lthread -l9 -lsec -l9 \
@@ -143,10 +150,11 @@ LIBDRAW = ../../libdraw
 # Local sources (in this directory)
 LOCAL_SRC = drawbridge.c srv-direct.c look.c fsys.c \
 	fontpipe.c openfont.c getsubfont.c \
-	plumb-glue.c plumb-rules.c plumb-match.c win.c pipecmd.c
+	plumb-glue.c plumb-rules.c plumb-match.c win.c pipecmd.c \
+	graphic.c sdlimg.c
 
 # Acme sources (from ../acme/)
-ACME_SRC = acme.c addr.c buff.c cols.c dat.c disk.c ecmd.c edit.c \
+ACME_SRC = acme.c addr.c buff.c cols.c dat.c desk.c disk.c ecmd.c edit.c \
 	elog.c exec.c file.c logf.c regx.c rows.c scrl.c text.c \
 	time.c util.c wind.c xfid.c book.c
 
@@ -231,6 +239,12 @@ win.o: win.c
 
 pipecmd.o: pipecmd.c
 	$(CC) $(CFLAGS) -I$(ACME) pipecmd.c
+
+graphic.o: graphic.c
+	$(CC) $(CFLAGS) -I$(ACME) graphic.c
+
+sdlimg.o: sdlimg.c
+	$(CC) $(CFLAGS) sdlimg.c
 
 # Acme sources
 $(ACME_OBJ): %.o: $(ACME)/%.c

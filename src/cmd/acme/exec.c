@@ -115,15 +115,33 @@ static Rune LPaged[] = { 'P', 'a', 'g', 'e', 'd', 0 };
 static Rune LPrev[] = { 'P', 'r', 'e', 'v', 0 };
 static Rune LToc[] = { 'T', 'o', 'c', 0 };
 static Rune LWhole[] = { 'W', 'h', 'o', 'l', 'e', 0 };
+static Rune LActual[] = { 'A', 'c', 't', 'u', 'a', 'l', 0 };
+static Rune LFit[] = { 'F', 'i', 't', 0 };
+static Rune LZoom[] = { 'Z', 'o', 'o', 'm', 0 };
+static Rune LZoomplus[] = { 'Z', 'o', 'o', 'm', '+', 0 };
+static Rune LZoomminus[] = { 'Z', 'o', 'o', 'm', '-', 0 };
+static Rune LDeldesk[] = { 'D', 'e', 'l', 'd', 'e', 's', 'k', 0 };
+static Rune LDesk[] = { 'D', 'e', 's', 'k', 0 };
+static Rune LMove[] = { 'M', 'o', 'v', 'e', 0 };
+static Rune LNewdesk[] = { 'N', 'e', 'w', 'd', 'e', 's', 'k', 0 };
 
 Exectab exectab[] = {
 	{ LAbort,		doabort,	FALSE,	XXX,		XXX,		},
 	{ LBook,	bookcmd,	FALSE,	XXX,	XXX },
+	{ LActual,	graphiccmd,	FALSE,	1,		XXX		},
+	{ LFit,		graphiccmd,	FALSE,	0,		XXX		},
+	{ LZoom,		graphiccmd,	FALSE,	4,		XXX		},
+	{ LZoomplus,	graphiccmd,	FALSE,	2,		XXX		},
+	{ LZoomminus,	graphiccmd,	FALSE,	3,		XXX		},
 	{ LCh,	booknav,	FALSE,	6,	XXX },
 	{ LCut,		cut,		TRUE,	TRUE,	TRUE	},
 	{ LDelcol,		delcol,	FALSE,	XXX,		XXX		},
 	{ LDel,		del,		FALSE,	FALSE,	XXX		},
 	{ LDelete,		del,		FALSE,	TRUE,	XXX		},
+	{ LDeldesk,	deldesk,	FALSE,	XXX,		XXX		},
+	{ LDesk,		deskcmd,	FALSE,	0,		XXX		},
+	{ LMove,		movewin,	FALSE,	XXX,		XXX		},
+	{ LNewdesk,	newdesk,	FALSE,	XXX,		XXX		},
 	{ LDump,		dump,	FALSE,	TRUE,	XXX		},
 	{ LEdit,		edit,		FALSE,	XXX,		XXX		},
 	{ LExit,		xexit,	FALSE,	XXX,		XXX		},
@@ -162,11 +180,13 @@ Exectab exectab[] = {
 	{ nil, 			0,		0,		0,		0		},
 };
 
+static Exectab edesknum = { LDesk, deskcmd, FALSE, 0, XXX };
+
 Exectab*
 lookup(Rune *r, int n)
 {
 	Exectab *e;
-	int nr;
+	int nr, i, id;
 
 	r = skipbl(r, n, &n);
 	if(n == 0)
@@ -176,6 +196,20 @@ lookup(Rune *r, int n)
 	for(e=exectab; e->name; e++)
 		if(runeeq(r, nr, e->name, runestrlen(e->name)) == TRUE)
 			return e;
+	if(nr > 4 && runeeq(r, 4, LDesk, 4) == TRUE){
+		id = 0;
+		for(i = 4; i < nr; i++){
+			if(r[i] < '0' || r[i] > '9')
+				return nil;
+			id = id*10 + (r[i] - '0');
+			if(id > 9999)
+				return nil;
+		}
+		if(id > 0){
+			edesknum.flag1 = id;
+			return &edesknum;
+		}
+	}
 	return nil;
 }
 
@@ -466,12 +500,32 @@ seqof(Window *w, int isundo)
 	return fileredoseq(w->body.file);
 }
 
+typedef struct UndoArg UndoArg;
+struct UndoArg {
+	Window	*skip;
+	int	flag1;
+	uint	seq;
+	int	hidden;
+};
+
+static void
+undowin(Window *w, void *arg)
+{
+	UndoArg *ua = arg;
+
+	if(w == ua->skip)
+		return;
+	if(seqof(w, ua->flag1) == ua->seq){
+		winundo(w, ua->flag1);
+		if(!winisvisible(w))
+			ua->hidden = TRUE;
+	}
+}
+
 void
 undo(Text *et, Text *_0, Text *_1, int flag1, int _2, Rune *_3, int _4)
 {
-	int i, j;
-	Column *c;
-	Window *w;
+	UndoArg ua;
 	uint seq;
 
 	USED(_0);
@@ -483,26 +537,16 @@ undo(Text *et, Text *_0, Text *_1, int flag1, int _2, Rune *_3, int _4)
 	if(et==nil || et->w== nil)
 		return;
 	seq = seqof(et->w, flag1);
-	if(seq == 0){
-		/* nothing to undo */
+	if(seq == 0)
 		return;
-	}
-	/*
-	 * Undo the executing window first. Its display will update. other windows
-	 * in the same file will not call show() and jump to a different location in the file.
-	 * Simultaneous changes to other files will be chaotic, however.
-	 */
 	winundo(et->w, flag1);
-	for(i=0; i<row.ncol; i++){
-		c = row.col[i];
-		for(j=0; j<c->nw; j++){
-			w = c->w[j];
-			if(w == et->w)
-				continue;
-			if(seqof(w, flag1) == seq)
-				winundo(w, flag1);
-		}
-	}
+	ua.skip = et->w;
+	ua.flag1 = flag1;
+	ua.seq = seq;
+	ua.hidden = FALSE;
+	allwindows(undowin, &ua);
+	if(ua.hidden)
+		deskredraw(&row);
 }
 
 /*
@@ -615,6 +659,8 @@ zeroxx(Text *et, Text *t, Text *_1, int _2, int _3, Rune *_4, int _5)
 	t = &t->w->body;
 	if(t->w->isdir)
 		warning(nil, "%.*S is a directory; Zerox illegal\n", t->file->nname, t->file->name);
+	else if(t->w->kind != WBText)
+		warning(nil, "%.*S is not a text window; Zerox illegal\n", t->file->nname, t->file->name);
 	else{
 		nw = coladd(t->w->col, nil, t->w, -1);
 		/* ugly: fix locks so w->unlock works */
@@ -652,7 +698,7 @@ get(Text *et, Text *t, Text *argt, int flag1, int _0, Rune *arg, int narg)
 	if(flag1)
 		if(et==nil || et->w==nil)
 			return;
-	if(!et->w->isdir && (et->w->body.file->b.nc>0 && !winclean(et->w, TRUE)))
+	if(!et->w->isdir && et->w->kind==WBText && (et->w->body.file->b.nc>0 && !winclean(et->w, TRUE)))
 		return;
 	w = et->w;
 	t = &w->body;
@@ -664,6 +710,34 @@ get(Text *et, Text *t, Text *argt, int flag1, int _0, Rune *arg, int narg)
 	r = bytetorune(name, &n);
 	samename = runeeq(r, n, t->file->name, t->file->nname);
 	name = expandtilde(name);
+	if(isimagefile(name)){
+		if(t->file->ntext > 1){
+			warning(nil, "%s is an image; can't read with multiple windows on it\n", name);
+			free(name);
+			free(r);
+			return;
+		}
+		if(graphicload(w, name) >= 0){
+			if(!samename)
+				winsetname(w, r, n);
+			t->file->mod = FALSE;
+			t->file->unread = FALSE;
+			w->dirty = FALSE;
+			winsettag(w);
+			textsetselect(&w->tag, w->tag.file->b.nc, w->tag.file->b.nc);
+			xfidlog(w, "get");
+		}
+		free(name);
+		free(r);
+		return;
+	}
+	if(w->kind == WBGraphic){
+		graphicclose(w);
+		w->kind = WBText;
+		w->isscratch = FALSE;
+		w->filemenu = TRUE;
+		winresize(w, w->r, FALSE, TRUE);
+	}
 	if(t->file->ntext>1){
 		d = dirstat(name);
 		isdir = (d!=nil && (d->qid.type & QTDIR));
@@ -1244,13 +1318,36 @@ xexit(Text *et, Text *_0, Text *_1, int _2, int _3, Rune *_4, int _5)
 	}
 }
 
+static void
+putallwin(Window *w, void *arg)
+{
+	int e, *hidden;
+	char *a;
+
+	hidden = arg;
+	if(w->isscratch || w->isdir || w->body.file->nname==0)
+		return;
+	if(w->nopen[QWevent] > 0)
+		return;
+	a = runetobyte(w->body.file->name, w->body.file->nname);
+	e = access(a, 0);
+	if(w->body.file->mod || w->body.ncache){
+		if(e < 0)
+			warning(nil, "no auto-Put of %s: %r\n", a);
+		else{
+			wincommit(w, &w->body);
+			put(&w->body, nil, nil, XXX, XXX, nil, 0);
+			if(!winisvisible(w))
+				*hidden = TRUE;
+		}
+	}
+	free(a);
+}
+
 void
 putall(Text *et, Text *_0, Text *_1, int _2, int _3, Rune *_4, int _5)
 {
-	int i, j, e;
-	Window *w;
-	Column *c;
-	char *a;
+	int hidden;
 
 	USED(et);
 	USED(_0);
@@ -1260,26 +1357,10 @@ putall(Text *et, Text *_0, Text *_1, int _2, int _3, Rune *_4, int _5)
 	USED(_4);
 	USED(_5);
 
-	for(i=0; i<row.ncol; i++){
-		c = row.col[i];
-		for(j=0; j<c->nw; j++){
-			w = c->w[j];
-			if(w->isscratch || w->isdir || w->body.file->nname==0)
-				continue;
-			if(w->nopen[QWevent] > 0)
-				continue;
-			a = runetobyte(w->body.file->name, w->body.file->nname);
-			e = access(a, 0);
-			if(w->body.file->mod || w->body.ncache)
-				if(e < 0)
-					warning(nil, "no auto-Put of %s: %r\n", a);
-				else{
-					wincommit(w, &w->body);
-					put(&w->body, nil, nil, XXX, XXX, nil, 0);
-				}
-			free(a);
-		}
-	}
+	hidden = FALSE;
+	allwindows(putallwin, &hidden);
+	if(hidden)
+		deskredraw(&row);
 }
 
 
@@ -1515,9 +1596,11 @@ applywinrtl(Window *w, int val)
 		return;
 	w->rtl = val;
 	w->body.fr.rtl = val;
-	frclear(&w->body.fr, 0);
-	textredraw(&w->body, w->body.fr.r, w->body.fr.font, w->body.fr.b, -1);
-	winsettag(w);
+	if(winisvisible(w)){
+		frclear(&w->body.fr, 0);
+		textredraw(&w->body, w->body.fr.r, w->body.fr.font, w->body.fr.b, -1);
+		winsettag(w);
+	}
 }
 
 static void

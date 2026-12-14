@@ -38,12 +38,14 @@ typedef	struct	Block Block;
 typedef	struct	Buffer Buffer;
 typedef	struct	Command Command;
 typedef	struct	Column Column;
+typedef	struct	Desk Desk;
 typedef	struct	Dirlist Dirlist;
 typedef	struct	Dirtab Dirtab;
 typedef	struct	Disk Disk;
 typedef	struct	Expand Expand;
 typedef	struct	Fid Fid;
 typedef	struct	File File;
+typedef	struct	Graphic Graphic;
 typedef	struct	Elog Elog;
 typedef	struct	Mntdir Mntdir;
 typedef	struct	Range Range;
@@ -230,6 +232,13 @@ void		textsetselect(Text*, uint, uint);
 void		textshow(Text*, uint, uint, int);
 void		texttype(Text*, Rune);
 
+enum /* Window.kind */
+{
+	WBText = 0,
+	WBGraphic,
+	WBForeign
+};
+
 struct Window
 {
 	QLock	lk;
@@ -280,6 +289,8 @@ struct Window
 	uint		ptyboundary;	/* body position where shell output ends / user input begins */
 	int		ptyscroll;	/* autoscroll on PTY output in Win windows */
 	int		rtl;		/* right-to-left base direction */
+	int		kind;		/* WBText, WBGraphic, WBForeign */
+	Graphic		*gfx;		/* non-nil when kind == WBGraphic */
 };
 
 void	wininit(Window*, Window*, Rectangle);
@@ -308,6 +319,7 @@ struct Column
 	Rectangle r;
 	Text	tag;
 	Row		*row;
+	Desk	*desk;
 	Window	**w;
 	int		nw;
 	int		safe;
@@ -333,6 +345,17 @@ struct Row
 	Column	**col;
 	int		ncol;
 
+};
+
+struct Desk
+{
+	int		id;
+	Column	**col;
+	int		ncol;
+	Rectangle r;
+	Column	*activecol;
+	Window	*activewin;
+	Text	*barttext;
 };
 
 void		rowinit(Row*, Rectangle);
@@ -534,6 +557,9 @@ extern Image		*but3col;
 extern Cursor		boxcursor;
 extern Cursor2		boxcursor2;
 extern Row			row;
+extern Desk			**desks;
+extern int			ndesk;
+extern Desk			*curdesk;
 extern int			timerpid;
 extern Disk			*disk;
 extern Text			*seltext;

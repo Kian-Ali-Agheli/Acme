@@ -19,6 +19,10 @@ static Rune Lcolhdr[] = {
 	'P', 'u', 't', 'a', 'l', 'l', ' ',
 	'D', 'u', 'm', 'p', ' ',
 	'E', 'x', 'i', 't', ' ',
+	'N', 'e', 'w', 'd', 'e', 's', 'k', ' ',
+	'D', 'e', 'l', 'd', 'e', 's', 'k', ' ',
+	'[', 'D', 'e', 's', 'k', '1', ']', ' ',
+	'|', ' ',
 	0
 };
 
@@ -43,8 +47,9 @@ rowinit(Row *row, Rectangle r)
 	r1.min.y = r1.max.y;
 	r1.max.y += Border;
 	draw(screen, r1, display->black, nil, ZP);
-	textinsert(t, 0, Lcolhdr, 29, TRUE);
+	textinsert(t, 0, Lcolhdr, runestrlen(Lcolhdr), TRUE);
 	textsetselect(t, t->file->b.nc, t->file->b.nc);
+	deskinit(row);
 }
 
 Column*
@@ -96,6 +101,8 @@ rowadd(Row *row, Column *c, int x)
 	memmove(row->col+i+1, row->col+i, (row->ncol-i)*sizeof(Column*));
 	row->col[i] = c;
 	row->ncol++;
+	c->desk = curdesk;
+	desksync(row);
 	clearmouse();
 	return c;
 }
@@ -135,6 +142,7 @@ rowresize(Row *row, Rectangle r)
 		}
 		colresize(c, r1);
 	}
+	desksync(row);
 }
 
 void
@@ -222,6 +230,7 @@ rowclose(Row *row, Column *c, int dofree)
 	row->ncol--;
 	memmove(row->col+i, row->col+i+1, (row->ncol-i)*sizeof(Column*));
 	row->col = realloc(row->col, row->ncol*sizeof(Column*));
+	desksync(row);
 	if(row->ncol == 0){
 		draw(screen, r, display->white, nil, ZP);
 		return;
@@ -304,70 +313,49 @@ rowtype(Row *row, Rune r, Point p)
 int
 rowclean(Row *row)
 {
-	int clean;
-	int i;
-
-	clean = TRUE;
-	for(i=0; i<row->ncol; i++)
-		clean &= colclean(row->col[i]);
-	return clean;
+	return deskcleanall(row);
 }
 
-void
-rowdump(Row *row, char *file)
+static void
+rowdumpdesk(Row *row, Biobuf *b, Desk *dk, char *buf, Rune *r, int isfirst)
 {
-	int i, j, fd, m, n, start, dumped;
+	int i, j, m, n, start, dumped;
 	uint q0, q1;
-	Biobuf *b;
-	char *buf, *a, *fontname, *fontfmt, *fontnamelo, *fontnamehi;
-	Rune *r;
+	char *a, *fontname, *fontfmt, *fontnamelo, *fontnamehi;
 	Column *c;
 	Window *w, *w1;
 	Text *t;
+	Rectangle dr;
 
-	if(row->ncol == 0)
-		return;
-	buf = fbufalloc();
-	if(file == nil){
-		if(home == nil){
-			warning(nil, "can't find file for dump: $home not defined\n");
-			goto Rescue;
+	dr = dk->r;
+	if(Dx(dr) <= 0)
+		dr = row->r;
+
+	if(!isfirst)
+		Bprint(b, "D %d %d %d\n", dk->id, dk == curdesk ? 1 : 0, dk->ncol);
+
+	if(dk->ncol > 0){
+		for(i=0; i<dk->ncol; i++){
+			c = dk->col[i];
+			Bprint(b, "%11.7f", 100.0*(c->r.min.x-dr.min.x)/Dx(dr));
+			if(i == dk->ncol-1)
+				Bputc(b, '\n');
+			else
+				Bputc(b, ' ');
 		}
-		sprint(buf, "%s/acme.dump", home);
-		file = buf;
+	}else if(isfirst)
+		Bprint(b, "%11.7f\n", 0.0);
+
+	if(isfirst){
+		m = min(RBUFSIZE, row->tag.file->b.nc);
+		bufread(&row->tag.file->b, 0, r, m);
+		n = 0;
+		while(n<m && r[n]!='\n')
+			n++;
+		Bprint(b, "w %.*S\n", n, r);
 	}
-	fd = create(file, OWRITE, 0600);
-	if(fd < 0){
-		warning(nil, "can't open %s: %r\n", file);
-		goto Rescue;
-	}
-	b = emalloc(sizeof(Biobuf));
-	Binit(b, fd, OWRITE);
-	r = fbufalloc();
-	Bprint(b, "%s\n", wdir);
-	Bprint(b, "%s\n", fontnames[0]);
-	Bprint(b, "%s\n", fontnames[1]);
-	for(i=0; i<row->ncol; i++){
-		c = row->col[i];
-		Bprint(b, "%11.7f", 100.0*(c->r.min.x-row->r.min.x)/Dx(row->r));
-		if(i == row->ncol-1)
-			Bputc(b, '\n');
-		else
-			Bputc(b, ' ');
-	}
-	for(i=0; i<row->ncol; i++){
-		c = row->col[i];
-		for(j=0; j<c->nw; j++)
-			c->w[j]->body.file->dumpid = 0;
-	}
-	m = min(RBUFSIZE, row->tag.file->b.nc);
-	bufread(&row->tag.file->b, 0, r, m);
-	n = 0;
-	while(n<m && r[n]!='\n')
-		n++;
-	Bprint(b, "w %.*S\n", n, r);
-	for(i=0; i<row->ncol; i++){
-		c = row->col[i];
+	for(i=0; i<dk->ncol; i++){
+		c = dk->col[i];
 		m = min(RBUFSIZE, c->tag.file->b.nc);
 		bufread(&c->tag.file->b, 0, r, m);
 		n = 0;
@@ -375,17 +363,15 @@ rowdump(Row *row, char *file)
 			n++;
 		Bprint(b, "c%11d %.*S\n", i, n, r);
 	}
-	for(i=0; i<row->ncol; i++){
-		c = row->col[i];
+	for(i=0; i<dk->ncol; i++){
+		c = dk->col[i];
 		for(j=0; j<c->nw; j++){
 			w = c->w[j];
 			wincommit(w, &w->tag);
 			t = &w->body;
-			/* windows owned by others get special treatment */
 			if(w->nopen[QWevent] > 0)
 				if(w->dumpstr == nil)
 					continue;
-			/* zeroxes of external windows are tossed */
 			if(t->file->ntext > 1)
 				for(n=0; n<t->file->ntext; n++){
 					w1 = t->file->text[n]->w;
@@ -449,7 +435,7 @@ rowdump(Row *row, char *file)
 					n++;
 				Bprint(b, "%.*S", n-start, r+start);
 				if(n<m) {
-					Bputc(b, 0xff); // \n in tag becomes 0xff byte (invalid UTF)
+					Bputc(b, 0xff);
 					n++;
 				}
 			}
@@ -472,15 +458,62 @@ rowdump(Row *row, char *file)
 				else
 					Bprint(b, "\n%s\n", w->dumpstr);
 			}
-    Continue2:;
+Continue2:;
 		}
 	}
+}
+
+void
+rowdump(Row *row, char *file)
+{
+	int d, i, j, fd, anycol;
+	Biobuf *b;
+	char *buf;
+	Rune *r;
+	Column *c;
+
+	desksync(row);
+	anycol = 0;
+	for(d=0; d<ndesk; d++)
+		if(desks[d]->ncol > 0)
+			anycol = 1;
+	if(!anycol)
+		return;
+	buf = fbufalloc();
+	if(file == nil){
+		if(home == nil){
+			warning(nil, "can't find file for dump: $home not defined\n");
+			goto Rescue;
+		}
+		sprint(buf, "%s/acme.dump", home);
+		file = buf;
+	}
+	fd = create(file, OWRITE, 0600);
+	if(fd < 0){
+		warning(nil, "can't open %s: %r\n", file);
+		goto Rescue;
+	}
+	b = emalloc(sizeof(Biobuf));
+	Binit(b, fd, OWRITE);
+	r = fbufalloc();
+	Bprint(b, "%s\n", wdir);
+	Bprint(b, "%s\n", fontnames[0]);
+	Bprint(b, "%s\n", fontnames[1]);
+	for(d=0; d<ndesk; d++){
+		for(i=0; i<desks[d]->ncol; i++){
+			c = desks[d]->col[i];
+			for(j=0; j<c->nw; j++)
+				c->w[j]->body.file->dumpid = 0;
+		}
+	}
+	for(d=0; d<ndesk; d++)
+		rowdumpdesk(row, b, desks[d], buf, r, d == 0);
 	Bterm(b);
 	close(fd);
 	free(b);
 	fbuffree(r);
 
-   Rescue:
+Rescue:
 	fbuffree(buf);
 }
 
@@ -532,6 +565,7 @@ int
 rowload(Row *row, char *file, int initing)
 {
 	int i, j, line, y, nr, nfontr, n, ns, ndumped, dumpid, x, fd, done;
+	int activedeskid = 0;
 	double percent;
 	Biobuf *b, *bout;
 	char *buf, *l, *t, *fontname;
@@ -645,6 +679,7 @@ rowload(Row *row, char *file, int initing)
 			textdelete(&row->tag, 0, row->tag.file->b.nc, TRUE);
 			textinsert(&row->tag, 0, r, nr, TRUE);
 			free(r);
+			deskensuretag(row);
 			break;
 		default:
 			done = 1;
@@ -656,6 +691,85 @@ rowload(Row *row, char *file, int initing)
 			break;
 		dumpid = 0;
 		switch(l[0]){
+		case 'D':
+			l[Blinelen(b)-1] = 0;
+			{
+				int did, dact, dncol;
+				char *p;
+
+				did = atoi(l+1);
+				dact = 0;
+				dncol = 0;
+				p = l+1;
+				while(*p == ' ') p++;
+				while(*p && *p != ' ') p++;
+				if(*p){
+					dact = atoi(p);
+					while(*p == ' ') p++;
+					while(*p && *p != ' ') p++;
+					if(*p)
+						dncol = atoi(p);
+				}
+				if(did <= 0)
+					goto Rescue2;
+				deskloadswitch(row, did);
+				if(dact)
+					activedeskid = did;
+				if(dncol > 0){
+					l = rdline(b, &line);
+					if(l == nil)
+						goto Rescue2;
+					j = Blinelen(b)/12;
+					if(j<=0 || j>10)
+						goto Rescue2;
+					for(i=0; i<j; i++){
+						percent = atof(l+i*12);
+						if(percent<0 || percent>=100)
+							goto Rescue2;
+						x = row->r.min.x+percent*Dx(row->r)/100+0.5;
+						if(i < row->ncol){
+							if(i == 0)
+								continue;
+							c1 = row->col[i-1];
+							c2 = row->col[i];
+							r1 = c1->r;
+							r2 = c2->r;
+							if(x<Border)
+								x = Border;
+							r1.max.x = x-Border;
+							r2.min.x = x;
+							if(Dx(r1) < 50 || Dx(r2) < 50)
+								continue;
+							draw(screen, Rpt(r1.min, r2.max), display->white, nil, ZP);
+							colresize(c1, r1);
+							colresize(c2, r2);
+							r2.min.x = x-Border;
+							r2.max.x = x;
+							draw(screen, r2, display->black, nil, ZP);
+						}
+						if(i >= row->ncol)
+							rowadd(row, nil, x);
+					}
+					for(;;){
+						l = rdline(b, &line);
+						if(l == nil || l[0] != 'c')
+							break;
+						l[Blinelen(b)-1] = 0;
+						i = atoi(l+1+0*12);
+						if(i >= 0 && i < row->ncol){
+							r = bytetorune(l+1*12, &nr);
+							for(n=0; n<nr; n++)
+								if(r[n] == ' ')
+									break;
+							textdelete(&row->col[i]->tag, 0, row->col[i]->tag.file->b.nc, TRUE);
+							textinsert(&row->col[i]->tag, 0, r+n+1, nr-(n+1), TRUE);
+							free(r);
+						}
+					}
+					continue;
+				}
+				goto Nextline;
+			}
 		case 'e':
 			if(Blinelen(b) < 1+5*12+1)
 				goto Rescue2;
@@ -804,6 +918,11 @@ rowload(Row *row, char *file, int initing)
 Nextline:
 		l = rdline(b, &line);
 	}
+	if(activedeskid > 0)
+		deskswitchid(row, activedeskid);
+	else if(ndesk > 1)
+		deskswitch(row, desks[0]);
+	desksettag(row);
 	Bterm(b);
 	fbuffree(buf);
 	return TRUE;
@@ -819,12 +938,5 @@ Rescue1:
 void
 allwindows(void (*f)(Window*, void*), void *arg)
 {
-	int i, j;
-	Column *c;
-
-	for(i=0; i<row.ncol; i++){
-		c = row.col[i];
-		for(j=0; j<c->nw; j++)
-			(*f)(c->w[j], arg);
-	}
+	deskallwindows(f, arg);
 }
