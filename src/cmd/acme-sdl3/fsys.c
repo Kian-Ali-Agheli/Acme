@@ -572,9 +572,10 @@ fsysread(Xfid *x, Fid *f)
 {
 	Fcall t;
 	uchar *b;
-	int i, id, n, o, e, j, k, *ids, nids;
-	Dirtab *d, dt;
+	int i, id, n, o, e, j, k, d, *ids, nids;
+	Dirtab *dirt, dt;
 	Column *c;
+	Desk *dk;
 	uint clock, len;
 	char buf[16];
 
@@ -592,27 +593,31 @@ fsysread(Xfid *x, Fid *f)
 		id = WIN(f->qid);
 		n = 0;
 		if(id > 0)
-			d = dirtabw;
+			dirt = dirtabw;
 		else
-			d = dirtab;
-		d++;	/* first entry is '.' */
-		for(i=0; d->name!=nil && i<e; i+=len){
-			len = dostat(WIN(x->f->qid), d, b+n, x->fcall.count-n, clock);
+			dirt = dirtab;
+		dirt++;	/* first entry is '.' */
+		for(i=0; dirt->name!=nil && i<e; i+=len){
+			len = dostat(WIN(x->f->qid), dirt, b+n, x->fcall.count-n, clock);
 			if(len <= BIT16SZ)
 				break;
 			if(i >= o)
 				n += len;
-			d++;
+			dirt++;
 		}
 		if(id == 0){
 			qlock(&row.lk);
+			desksync(&row);
 			nids = 0;
 			ids = nil;
-			for(j=0; j<row.ncol; j++){
-				c = row.col[j];
-				for(k=0; k<c->nw; k++){
-					ids = realloc(ids, (nids+1)*sizeof(int));
-					ids[nids++] = c->w[k]->id;
+			for(d=0; d<ndesk; d++){
+				dk = desks[d];
+				for(j=0; j<dk->ncol; j++){
+					c = dk->col[j];
+					for(k=0; k<c->nw; k++){
+						ids = realloc(ids, (nids+1)*sizeof(int));
+						ids[nids++] = c->w[k]->id;
+					}
 				}
 			}
 			qunlock(&row.lk);

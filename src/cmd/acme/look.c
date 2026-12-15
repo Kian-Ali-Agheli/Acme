@@ -759,50 +759,42 @@ expand(Text *t, uint q0, uint q1, Expand *e, int reverse)
 Window*
 lookfile(Rune *s, int n)
 {
-	int i, j, k;
+	int d, i, j, k;
 	Window *w;
 	Column *c;
+	Desk *dk;
 	Text *t;
 
 	/* avoid terminal slash on directories */
 	if(n>1 && s[n-1] == '/')
 		--n;
-	for(j=0; j<row.ncol; j++){
-		c = row.col[j];
-		for(i=0; i<c->nw; i++){
-			w = c->w[i];
-			t = &w->body;
-			k = t->file->nname;
-			if(k>1 && t->file->name[k-1] == '/')
-				k--;
-			if(runeeq(t->file->name, k, s, n)){
-				w = w->body.file->curtext->w;
-				if(w->col != nil)	/* protect against race deleting w */
-					return w;
+	desksync(&row);
+	for(d=0; d<ndesk; d++){
+		dk = desks[d];
+		for(i=0; i<dk->ncol; i++){
+			c = dk->col[i];
+			for(j=0; j<c->nw; j++){
+				w = c->w[j];
+				t = &w->body;
+				k = t->file->nname;
+				if(k>1 && t->file->name[k-1] == '/')
+					k--;
+				if(runeeq(t->file->name, k, s, n)){
+					w = w->body.file->curtext->w;
+					if(w->col != nil)	/* protect against race deleting w */
+						return w;
+				}
 			}
 		}
 	}
 	return nil;
 }
+}
 
 Window*
 lookid(int id, int dump)
 {
-	int i, j;
-	Window *w;
-	Column *c;
-
-	for(j=0; j<row.ncol; j++){
-		c = row.col[j];
-		for(i=0; i<c->nw; i++){
-			w = c->w[i];
-			if(dump && w->dumpid == id)
-				return w;
-			if(!dump && w->id == id)
-				return w;
-		}
-	}
-	return nil;
+	return desklookid(id, dump);
 }
 
 
