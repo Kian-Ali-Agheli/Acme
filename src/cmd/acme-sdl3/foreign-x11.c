@@ -502,11 +502,43 @@ x11_watcher_thread(void *arg)
 }
 
 static int
+spawn_masked_thread(void *(*fn)(void*), void *arg)
+{
+	sigset_t all, old;
+	pthread_t tid;
+	int rc;
+
+	sigfillset(&all);
+	sigdelset(&all, SIGSEGV);
+	sigdelset(&all, SIGBUS);
+	sigdelset(&all, SIGILL);
+	sigdelset(&all, SIGFPE);
+	pthread_sigmask(SIG_SETMASK, &all, &old);
+	rc = pthread_create(&tid, NULL, fn, arg);
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+	if(rc == 0)
+		pthread_detach(tid);
+	return rc;
+}
+
+static void
+reset_child_signals(void)
+{
+	sigset_t empty;
+
+	sigemptyset(&empty);
+	sigprocmask(SIG_SETMASK, &empty, NULL);
+	signal(SIGPIPE, SIG_DFL);
+	signal(SIGCHLD, SIG_DFL);
+	signal(SIGINT, SIG_DFL);
+	signal(SIGTERM, SIG_DFL);
+	signal(SIGHUP, SIG_DFL);
+}
+
+static int
 x11_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 	double scalex, double scaley, char *err, int errsz)
 {
-	pthread_t tid;
-
 	(void)wldpy;
 	(void)wlsurf;
 	x11_debug = getenv("ACME_EMBED_DEBUG") != NULL;
@@ -543,8 +575,7 @@ x11_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 	x11_started = 1;
 	pthread_mutex_unlock(&x11_mu);
 
-	if(pthread_create(&tid, NULL, x11_watcher_thread, NULL) == 0)
-		pthread_detach(tid);
+	spawn_masked_thread(x11_watcher_thread, NULL);
 	return 0;
 }
 
@@ -618,6 +649,14 @@ x11_spawn(const char *cmd, const char *dir, int x, int y, int w, int h,
 	char *expanded;
 	pid_t pid;
 
+	while(*cmd == ' ' || *cmd == '\t')
+		cmd++;
+	if(strncmp(cmd, "-x11", 4) == 0 && (cmd[4] == ' ' || cmd[4] == '\t')){
+		cmd += 4;
+		while(*cmd == ' ' || *cmd == '\t')
+			cmd++;
+	}
+
 	pthread_mutex_lock(&x11_mu);
 	s = create_slot_locked(x, y, w, h);
 	cid = (unsigned long)s->container;
@@ -640,6 +679,7 @@ x11_spawn(const char *cmd, const char *dir, int x, int y, int w, int h,
 	if(pid == 0){
 		char hexid[32], decid[32];
 		setsid();
+		reset_child_signals();
 		if(dir != NULL && dir[0] != '\0')
 			if(chdir(dir) != 0)
 				(void)0;
@@ -838,7 +878,8 @@ ForeignBackend foreign_x11_backend = {
 	x11_focus,
 	x11_unfocus,
 	x11_undock,
-	x11_destroy
+	x11_destroy,
+	NULL, NULL, NULL, NULL
 };
 
 #else /* !HAVE_X11 */
@@ -852,7 +893,8 @@ nox11_init(unsigned long long a, void *b, void *c, double d, double e, char *err
 }
 
 ForeignBackend foreign_x11_backend = {
-	"x11", nox11_init, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+	"x11", nox11_init, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+	NULL, NULL, NULL, NULL
 };
 
 #endif
