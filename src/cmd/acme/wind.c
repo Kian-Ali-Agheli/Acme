@@ -265,8 +265,8 @@ winresize(Window *w, Rectangle r, int safe, int keepextra)
 			if(w->kind == WBGraphic)
 				graphicdraw(w);
 			else{
-				draw(screen, r1, display->black, nil, ZP);
 				foreignresize(w, r1);
+				foreigndraw(w);
 			}
 			w->body.all.min.y = oy;
 		}else{
@@ -576,8 +576,16 @@ winsettag1(Window *w)
 		runemove(new+i, Lgfxtag, runestrlen(Lgfxtag));
 		i += runestrlen(Lgfxtag);
 	}else if(w->kind == WBForeign){
-		runemove(new+i, Lfrgntag, runestrlen(Lfrgntag));
-		i += runestrlen(Lfrgntag);
+		if(foreigncanundock(w)){
+			runemove(new+i, Lfrgntag, runestrlen(Lfrgntag));
+			i += runestrlen(Lfrgntag);
+		}else{
+			/* without Undock: " Focus Kill" */
+			static Rune Lfrgntagnou[] = { ' ', 'F', 'o', 'c', 'u', 's', ' ',
+				'K', 'i', 'l', 'l', 0 };
+			runemove(new+i, Lfrgntagnou, runestrlen(Lfrgntagnou));
+			i += runestrlen(Lfrgntagnou);
+		}
 	}else{
 		if(w->filemenu){
 			if(w->body.needundo || w->body.file->delta.nc>0 || w->body.ncache){

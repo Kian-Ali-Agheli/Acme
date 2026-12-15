@@ -25,6 +25,7 @@ endif
 
 USE_HARFBUZZ ?= $(shell $(PKG_CONFIG) --exists harfbuzz && echo 1 || echo 0)
 USE_X11 ?= $(shell $(PKG_CONFIG) --exists x11 && echo 1 || echo 0)
+USE_WAYLAND ?= $(shell $(PKG_CONFIG) --exists wayland-server wayland-protocols xkbcommon && which wayland-scanner >/dev/null 2>&1 && echo 1 || echo 0)
 
 # GCC-only warning flags (clang does not support these)
 GCC_WARN_FLAGS = \
@@ -80,6 +81,13 @@ ifeq ($(USE_X11),1)
 X11_CFLAGS := -DHAVE_X11 $(shell $(PKG_CONFIG) --cflags x11 2>/dev/null)
 X11_LDFLAGS := $(shell $(PKG_CONFIG) --libs x11 2>/dev/null || echo "-lX11")
 endif
+ifeq ($(USE_WAYLAND),1)
+WAYLAND_PROTOCOLS_DIR := $(shell $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols)
+XDG_SHELL_XML := $(WAYLAND_PROTOCOLS_DIR)/stable/xdg-shell/xdg-shell.xml
+WAYLAND_CFLAGS := -DHAVE_WAYLAND $(shell $(PKG_CONFIG) --cflags wayland-server xkbcommon)
+WAYLAND_LDFLAGS := $(shell $(PKG_CONFIG) --libs wayland-server xkbcommon)
+WAYLAND_GEN_OBJ := xdg-shell-protocol.o
+endif
 ifeq ($(USE_HARFBUZZ),1)
 HARFBUZZ_CFLAGS := -DHAVE_HARFBUZZ $(shell $(PKG_CONFIG) --cflags harfbuzz 2>/dev/null || echo "-I/usr/include/harfbuzz")
 HARFBUZZ_LDFLAGS := $(shell $(PKG_CONFIG) --libs harfbuzz 2>/dev/null || echo "-lharfbuzz")
@@ -95,6 +103,7 @@ CFLAGS = -O2 -c \
 	$(SDL3_CFLAGS) \
 	$(SDL3_IMAGE_CFLAGS) \
 	$(X11_CFLAGS) \
+	$(WAYLAND_CFLAGS) \
 	$(FONTCONFIG_CFLAGS) \
 	-Wall \
 	$(PLATFORM_WARN_FLAGS) \
@@ -139,6 +148,7 @@ SDL3_LDFLAGS_FIXED := $(SDL3_LDFLAGS)
 LDFLAGS = -L$(PLAN9)/lib \
 	$(SDL3_LDFLAGS_FIXED) $(SDL3_IMAGE_LDFLAGS) $(FONTCONFIG_LDFLAGS) $(FREETYPE_LDFLAGS) -lz \
 	$(X11_LDFLAGS) \
+	$(WAYLAND_LDFLAGS) \
 	-lsec -lauth -lauthsrv -lmemdraw -lndb -lplumb \
 	-lmemlayer -lframe -ldraw -l9pclient -lip -lmp -lmux \
 	-lthread -lregexp9 -lcomplete -lbio -l9 -lthread -l9 -lsec -l9 \
@@ -158,7 +168,7 @@ LIBDRAW = ../../libdraw
 LOCAL_SRC = drawbridge.c srv-direct.c look.c fsys.c \
 	fontpipe.c openfont.c getsubfont.c \
 	plumb-glue.c plumb-rules.c plumb-match.c win.c pipecmd.c \
-	graphic.c sdlimg.c foreign.c foreign-x11.c
+	graphic.c sdlimg.c foreign.c foreign-x11.c foreign-wayland.c
 
 # Acme sources (from ../acme/)
 ACME_SRC = acme.c addr.c buff.c cols.c dat.c desk.c disk.c ecmd.c edit.c \
@@ -174,7 +184,7 @@ ACME_OBJ = $(ACME_SRC:.c=.o)
 DEVDRAW_OBJ = $(DEVDRAW_SRC:.c=.o)
 FONTSRV_OBJ = fontsrv-x11.o pjw.o
 
-OBJS = $(LOCAL_OBJ) $(ACME_OBJ) $(DEVDRAW_OBJ) $(FONTSRV_OBJ)
+OBJS = $(LOCAL_OBJ) $(ACME_OBJ) $(DEVDRAW_OBJ) $(FONTSRV_OBJ) $(WAYLAND_GEN_OBJ)
 
 # Plan 9 archives from $(PLAN9)/lib, built by the top-level Makefile
 # before this directory and linked below via -l<name>.  They are
@@ -259,6 +269,23 @@ foreign.o: foreign.c foreign-backend.h
 foreign-x11.o: foreign-x11.c foreign-backend.h
 	$(CC) $(CFLAGS) foreign-x11.c
 
+ifeq ($(USE_WAYLAND),1)
+xdg-shell-protocol.h: $(XDG_SHELL_XML)
+	wayland-scanner server-header $< $@
+
+xdg-shell-protocol.c: $(XDG_SHELL_XML)
+	wayland-scanner private-code $< $@
+
+xdg-shell-protocol.o: xdg-shell-protocol.c xdg-shell-protocol.h
+	$(CC) $(CFLAGS) xdg-shell-protocol.c
+
+foreign-wayland.o: foreign-wayland.c foreign-backend.h xdg-shell-protocol.h
+	$(CC) $(CFLAGS) foreign-wayland.c
+else
+foreign-wayland.o: foreign-wayland.c foreign-backend.h
+	$(CC) $(CFLAGS) foreign-wayland.c
+endif
+
 # Acme sources
 $(ACME_OBJ): %.o: $(ACME)/%.c
 	$(CC) $(CFLAGS) $<
@@ -275,6 +302,6 @@ pjw.o: $(FONTSRV)/pjw.c
 	$(CC) $(CFLAGS) -I$(FONTSRV) $(FONTSRV)/pjw.c
 
 clean:
-	rm -f *.o $(MKLATINKBD) $(DEVDRAW)/latin1.h
+	rm -f *.o $(MKLATINKBD) $(DEVDRAW)/latin1.h xdg-shell-protocol.h xdg-shell-protocol.c
 
 .PHONY: all clean

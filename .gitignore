@@ -314,3 +314,5 @@ book/*.blg
 # Code-RAG local index files (written by bld; machine-local, not part of the project)
 .mcp.json
 CLAUDE.local.md
+src/cmd/acme-sdl3/xdg-shell-protocol.c
+src/cmd/acme-sdl3/xdg-shell-protocol.h

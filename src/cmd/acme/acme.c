@@ -676,6 +676,7 @@ mousethread(void *v)
 		flushwarnings();
 		flushptyout();
 		flushpipeout();
+		flushforeign();
 		qunlock(&row.lk);
 		flushimage(display, 1);
 		switch(alt(alts)){
@@ -703,6 +704,7 @@ mousethread(void *v)
 			qlock(&row.lk);
 			flushptyout();
 			flushpipeout();
+			flushforeign();
 			qunlock(&row.lk);
 			flushimage(display, 1);
 			break;
@@ -714,6 +716,8 @@ mousethread(void *v)
 			 */
 			m = mousectl->m;
 			qlock(&row.lk);
+			if(foreigngrabbed(m))
+				goto Continue;
 			t = rowwhich(&row, m.xy);
 
 			if((t!=mousetext && t!=nil && t->w!=nil) &&
@@ -728,6 +732,7 @@ mousethread(void *v)
 				winunlock(mousetext->w);
 			}
 			mousetext = t;
+			foreignhover(t, m);
 			if(t == nil)
 				goto Continue;
 			w = t->w;
@@ -757,11 +762,13 @@ mousethread(void *v)
 				goto Continue;
 			}
 			/* scroll buttons, wheels, etc. */
-			if(w != nil && (m.buttons & (8|16))){
+			if(w != nil && ((m.buttons | (m.buttons >> 5)) & (8|16))){
 				winlock(w, 'M');
 				t->eq0 = ~0;
 				if(w->kind == WBGraphic && t->what == Body)
 					graphicmouse(w, m);
+				else if(w->kind == WBForeign && t->what == Body)
+					foreignmouse(w, m);
 				else{
 					if(m.buttons & 8)
 						but = Kscrolloneup;
@@ -806,6 +813,7 @@ mousethread(void *v)
 						activecol = t->col;
 					activewin = w;
 					foreignfocus(w);
+					foreignmouse(w, m);
 					winunlock(w);
 					goto Continue;
 				}

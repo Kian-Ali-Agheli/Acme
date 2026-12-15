@@ -19,9 +19,40 @@ struct Foreign
 	void		*handle;
 	int		pid;
 	int		adopted;
+	/* Software-composited frame cache (Wayland) */
+	Image		*frame;
+	int		framew;
+	int		frameh;
+	uchar		*pixbuf;
+	int		pixcap;
 };
 
-static ForeignBackend *active_be;
+static ForeignBackend	*active_be;
+static int		notify_started;
+static Window		*hovered_win;
+static Window		*grabbed_win;
+
+static void
+foreignnotifyproc(void *arg)
+{
+	int fd = (int)(uintptr)arg;
+	char buf[64], err[128];
+	long n;
+
+	threadsetname("foreignnotifyproc");
+	for(;;){
+		n = read(fd, buf, sizeof buf);
+		if(n > 0){
+			nbsendp(cptyout, nil);
+			continue;
+		}
+		if(n == 0)
+			break;
+		rerrstr(err, sizeof err);
+		if(strstr(err, "interrupt") == nil)
+			break;
+	}
+}
 
 static ForeignBackend*
 ensure_backend(void)
@@ -30,6 +61,7 @@ ensure_backend(void)
 	unsigned long long x11win = 0;
 	void *wldpy = nil, *wlsurf = nil;
 	double sx = 1.0, sy = 1.0;
+	ForeignBackend *cand = nil;
 
 	if(active_be != nil)
 		return active_be;
@@ -38,21 +70,150 @@ ensure_backend(void)
 		warning(nil, "Embed: could not query native SDL window\n");
 		return nil;
 	}
-	if(strcmp(drv, "x11") == 0){
-		err[0] = '\0';
-		if(foreign_x11_backend.init(x11win, wldpy, wlsurf, sx, sy, err, sizeof err) < 0){
-			warning(nil, "Embed: %s\n", err[0] ? err : "X11 init failed");
-			return nil;
-		}
-		active_be = &foreign_x11_backend;
-		return active_be;
-	}
-	if(strcmp(drv, "wayland") == 0){
-		warning(nil, "Embed: native Wayland backend not yet implemented (use SDL_VIDEO_DRIVER=x11 for XWayland)\n");
+	if(strcmp(drv, "x11") == 0)
+		cand = &foreign_x11_backend;
+	else if(strcmp(drv, "wayland") == 0)
+		cand = &foreign_wayland_backend;
+	else{
+		warning(nil, "Embed: unsupported video driver '%s'\n", drv);
 		return nil;
 	}
-	warning(nil, "Embed: unsupported video driver '%s'\n", drv);
-	return nil;
+
+	err[0] = '\0';
+	if(cand->init(x11win, wldpy, wlsurf, sx, sy, err, sizeof err) < 0){
+		warning(nil, "Embed: %s\n", err[0] ? err : "backend init failed");
+		return nil;
+	}
+	active_be = cand;
+
+	if(!notify_started && active_be->notifyfd != nil){
+		int fd = active_be->notifyfd();
+		if(fd >= 0){
+			notify_started = 1;
+			proccreate(foreignnotifyproc, (void*)(uintptr)fd, STACK);
+		}
+	}
+	return active_be;
+}
+
+void
+foreigndraw(Window *w)
+{
+	Foreign *f;
+	Rectangle vr, dst, strip;
+
+	if(w == nil || w->kind != WBForeign || !winisvisible(w))
+		return;
+	vr = w->body.fr.r;
+	if(Dx(vr) <= 0 || Dy(vr) <= 0)
+		return;
+	f = w->frgn;
+	if(f == nil || f->frame == nil){
+		draw(screen, vr, display->black, nil, ZP);
+		return;
+	}
+
+	dst = vr;
+	if(Dx(dst) > f->framew)
+		dst.max.x = dst.min.x + f->framew;
+	if(Dy(dst) > f->frameh)
+		dst.max.y = dst.min.y + f->frameh;
+	draw(screen, dst, f->frame, nil, ZP);
+
+	/* Fill uncovered right/bottom margins without clearing over the frame */
+	if(dst.max.x < vr.max.x){
+		strip = Rect(dst.max.x, vr.min.y, vr.max.x, vr.max.y);
+		draw(screen, strip, display->black, nil, ZP);
+	}
+	if(dst.max.y < vr.max.y){
+		strip = Rect(vr.min.x, dst.max.y, dst.max.x, vr.max.y);
+		draw(screen, strip, display->black, nil, ZP);
+	}
+}
+
+static void
+foreignrefresh(Window *w)
+{
+	Foreign *f;
+	int fw, fh, dx, dy, dw, dh, resized;
+	Rectangle dr, vr, dst;
+	Point sp;
+
+	if(w == nil || w->kind != WBForeign || w->frgn == nil)
+		return;
+	f = w->frgn;
+	if(f->be->copyframe == nil)
+		return;
+	fw = fh = dx = dy = dw = dh = 0;
+	if(!f->be->copyframe(f->handle, &f->pixbuf, &f->pixcap,
+		&fw, &fh, &dx, &dy, &dw, &dh, f->frame == nil))
+		return;
+	if(fw <= 0 || fh <= 0 || dw <= 0 || dh <= 0)
+		return;
+
+	resized = (f->frame == nil || f->framew != fw || f->frameh != fh);
+	if(resized){
+		freeimage(f->frame);
+		f->frame = allocimage(display, Rect(0, 0, fw, fh), XRGB32, 0, DNofill);
+		if(f->frame == nil)
+			return;
+		f->framew = fw;
+		f->frameh = fh;
+		if(dx != 0 || dy != 0 || dw != fw || dh != fh){
+			if(!f->be->copyframe(f->handle, &f->pixbuf, &f->pixcap,
+				&fw, &fh, &dx, &dy, &dw, &dh, 1))
+				return;
+			if(fw != f->framew || fh != f->frameh)
+				return;
+		}
+	}
+	dr = Rect(dx, dy, dx + dw, dy + dh);
+	loadimage(f->frame, dr, f->pixbuf, dw * dh * 4);
+	if(!winisvisible(w))
+		return;
+	if(resized){
+		foreigndraw(w);
+		return;
+	}
+	vr = w->body.fr.r;
+	dst = rectaddpt(dr, vr.min);
+	if(rectclip(&dst, vr)){
+		sp = subpt(dst.min, vr.min);
+		draw(screen, dst, f->frame, nil, sp);
+	}
+}
+
+void
+flushforeign(void)
+{
+	int i, j;
+	Column *c;
+	Window *w;
+	char err[512];
+
+	if(active_be == nil)
+		return;
+	for(i = 0; i < row.ncol; i++){
+		c = row.col[i];
+		for(j = 0; j < c->nw; ){
+			w = c->w[j];
+			if(w->kind == WBForeign && w->frgn != nil){
+				if(active_be->pollstatus != nil){
+					int st;
+					err[0] = '\0';
+					st = active_be->pollstatus(w->frgn->handle, err, sizeof err);
+					if(st != 0){
+						if(st < 0 || err[0] != '\0')
+							warning(nil, "Embed: %s\n", err[0] ? err : "command failed");
+						colclose(c, w, TRUE);
+						continue;
+					}
+				}
+				foreignrefresh(w);
+			}
+			j++;
+		}
+	}
 }
 
 void
@@ -74,6 +235,10 @@ foreignhide(Window *w)
 {
 	if(w == nil || w->kind != WBForeign || w->frgn == nil)
 		return;
+	if(hovered_win == w)
+		hovered_win = nil;
+	if(grabbed_win == w)
+		grabbed_win = nil;
 	if(w->frgn->be->setvisible != nil)
 		w->frgn->be->setvisible(w->frgn->handle, 0);
 }
@@ -81,7 +246,7 @@ foreignhide(Window *w)
 void
 foreignfocus(Window *w)
 {
-	if(w == nil || w->kind == 0 || w->frgn == nil)
+	if(w == nil || w->kind != WBForeign || w->frgn == nil)
 		return;
 	if(w->frgn->be->focus != nil)
 		w->frgn->be->focus(w->frgn->handle);
@@ -94,6 +259,103 @@ foreignunfocus(void)
 		active_be->unfocus();
 }
 
+int
+foreigncanundock(Window *w)
+{
+	if(w == nil || w->kind != WBForeign || w->frgn == nil || w->frgn->be == nil)
+		return FALSE;
+	return w->frgn->be->undock != nil;
+}
+
+void
+foreignhover(Text *t, Mouse m)
+{
+	Window *w;
+	Rectangle vr;
+
+	if(active_be == nil || active_be->pointer == nil)
+		return;
+	w = (t != nil && t->w != nil && t->w->kind == WBForeign && t->what == Body)
+		? t->w : nil;
+	if(w == nil){
+		if(hovered_win != nil){
+			hovered_win = nil;
+			active_be->pointer(nil, 0, 0, 0, 0, 1);
+		}
+		return;
+	}
+	if(w->frgn == nil)
+		return;
+	hovered_win = w;
+	if(m.buttons == 0){
+		vr = w->body.fr.r;
+		active_be->pointer(w->frgn->handle, m.xy.x - vr.min.x, m.xy.y - vr.min.y, 0, 0, 0);
+	}
+}
+
+static int
+unmaskbuttons(int b)
+{
+	return (b | (b >> 5)) & 7;
+}
+
+static int
+unmaskwheel(int b)
+{
+	int m = b | (b >> 5);
+	if(m & 8)
+		return 1;
+	if(m & 16)
+		return -1;
+	return 0;
+}
+
+int
+foreigngrabbed(Mouse m)
+{
+	Window *w = grabbed_win;
+	Foreign *f;
+	Rectangle vr;
+	int btns, wheel;
+
+	if(w == nil)
+		return FALSE;
+	if(w->kind != WBForeign || w->frgn == nil || !winisvisible(w)
+	|| w->frgn->be->pointer == nil){
+		grabbed_win = nil;
+		return FALSE;
+	}
+	f = w->frgn;
+	vr = w->body.fr.r;
+	btns = unmaskbuttons(m.buttons);
+	wheel = unmaskwheel(m.buttons);
+	f->be->pointer(f->handle, m.xy.x - vr.min.x, m.xy.y - vr.min.y, btns, wheel, 0);
+	if(btns == 0)
+		grabbed_win = nil;
+	return TRUE;
+}
+
+void
+foreignmouse(Window *w, Mouse m)
+{
+	Foreign *f;
+	Rectangle vr;
+	int btns, wheel;
+
+	if(w == nil || w->kind != WBForeign || w->frgn == nil)
+		return;
+	f = w->frgn;
+	if(f->be->pointer == nil)
+		return;
+
+	vr = w->body.fr.r;
+	btns = unmaskbuttons(m.buttons);
+	wheel = unmaskwheel(m.buttons);
+	if(btns != 0)
+		grabbed_win = w;
+	f->be->pointer(f->handle, m.xy.x - vr.min.x, m.xy.y - vr.min.y, btns, wheel, 0);
+}
+
 void
 foreignclose(Window *w)
 {
@@ -101,8 +363,16 @@ foreignclose(Window *w)
 
 	if(w == nil || w->frgn == nil)
 		return;
+	if(hovered_win == w)
+		hovered_win = nil;
+	if(grabbed_win == w)
+		grabbed_win = nil;
 	f = w->frgn;
 	w->frgn = nil;
+	freeimage(f->frame);
+	free(f->pixbuf);
+	if(w == activewin)
+		foreignunfocus();
 	if(f->be->destroy != nil)
 		f->be->destroy(f->handle, 0);
 	free(f);
@@ -115,17 +385,21 @@ foreignkill(Window *w)
 
 	if(w == nil || w->kind != WBForeign || w->frgn == nil)
 		return;
+	if(hovered_win == w)
+		hovered_win = nil;
+	if(grabbed_win == w)
+		grabbed_win = nil;
 	f = w->frgn;
 	w->frgn = nil;
+	freeimage(f->frame);
+	free(f->pixbuf);
+	if(w == activewin)
+		foreignunfocus();
 	if(f->be->destroy != nil)
 		f->be->destroy(f->handle, 1);
 	free(f);
 }
 
-/*
- * Embed <cmd [args...]>
- * Embed -id <hex-or-dec-xid>
- */
 void
 embedcmd(Text *et, Text *_0, Text *argt, int _1, int _2, Rune *arg, int narg)
 {
@@ -139,9 +413,7 @@ embedcmd(Text *et, Text *_0, Text *argt, int _1, int _2, Rune *arg, int narg)
 	Runestr rs;
 	Rectangle br;
 
-	USED(_0);
-	USED(_1);
-	USED(_2);
+	USED(_0); USED(_1); USED(_2);
 
 	be = ensure_backend();
 	if(be == nil)
@@ -235,9 +507,17 @@ embedcmd(Text *et, Text *_0, Text *argt, int _1, int _2, Rune *arg, int narg)
 	if(adopt)
 		rname = runesmprint("embed:0x%lx", winid);
 	else{
-		char *sp = strpbrk(p, " \t");
-		int clen = sp ? (int)(sp - p) : (int)strlen(p);
-		rname = runesmprint("embed:%.*s", clen, p);
+		char *np = p;
+		char *sp;
+		int clen;
+		if(strncmp(np, "-x11", 4) == 0 && (np[4] == ' ' || np[4] == '\t')){
+			np += 4;
+			while(*np == ' ' || *np == '\t')
+				np++;
+		}
+		sp = strpbrk(np, " \t");
+		clen = sp ? (int)(sp - np) : (int)strlen(np);
+		rname = runesmprint("embed:%.*s", clen, np);
 	}
 	winsetname(w, rname, runestrlen(rname));
 	free(rname);
@@ -246,14 +526,10 @@ embedcmd(Text *et, Text *_0, Text *argt, int _1, int _2, Rune *arg, int narg)
 	winsettag(w);
 	textsetselect(&w->tag, w->tag.file->b.nc, w->tag.file->b.nc);
 	foreignresize(w, w->body.fr.r);
+	foreigndraw(w);
 	xfidlog(w, "new");
 }
 
-/*
- * Tag commands on WBForeign windows:
- *   flag1 == 0: Focus
- *   flag1 == 1: Undock (return embedded window to desktop and close pane)
- */
 void
 foreigncmd(Text *et, Text *_0, Text *_1, int flag1, int _2, Rune *_3, int _4)
 {
@@ -269,8 +545,11 @@ foreigncmd(Text *et, Text *_0, Text *_1, int flag1, int _2, Rune *_3, int _4)
 		foreignfocus(w);
 		break;
 	case 1: /* Undock */
-		if(w->frgn->be->undock != nil)
-			w->frgn->be->undock(w->frgn->handle);
+		if(!foreigncanundock(w)){
+			warning(nil, "Undock: not supported on %s\n", w->frgn->be->name);
+			return;
+		}
+		w->frgn->be->undock(w->frgn->handle);
 		colclose(w->col, w, TRUE);
 		break;
 	}
