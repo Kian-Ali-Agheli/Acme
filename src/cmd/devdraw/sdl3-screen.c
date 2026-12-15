@@ -73,6 +73,15 @@ struct Sdlwin
 static Sdlwin *windows;
 static QLock sdllk;
 static int kbuttons;
+
+typedef int (*SdlKeyIntercept)(int scancode, int pressed, int repeat);
+static SdlKeyIntercept keyintercept;
+
+void
+sdl3_set_key_intercept(SdlKeyIntercept fn)
+{
+	__atomic_store_n(&keyintercept, fn, __ATOMIC_RELEASE);
+}
 /*
  * Modifier state we track ourselves from KEY_DOWN/KEY_UP events:
  * bit 0=shift, 1=ctrl, 2=alt.  Must not consult SDL_GetModState() or
@@ -586,8 +595,8 @@ sdlloop(void)
 					fprint(2, "acme: mouse down dropped as duplicate\n");
 				break;
 			}
-			/* Ctrl-click = button 2, Alt-click = button 3 */
-			if(b == 1) {
+			/* Ctrl-click = button 2, Alt-click = button 3 (only when Acme owns input) */
+			if(b == 1 && __atomic_load_n(&keyintercept, __ATOMIC_ACQUIRE) == nil) {
 				if(kstate & KCtrl)
 					b = 2;
 				else if(kstate & KAlt)
@@ -659,13 +668,14 @@ sdlloop(void)
 			        (uvlong)ev.key.timestamp, ev.key.repeat, (uvlong)focusgainedns, altdown);
 
 			SDL_Keymod mod;
+			SdlKeyIntercept ki = __atomic_load_n(&keyintercept, __ATOMIC_ACQUIRE);
 
 			/* Track modifiers ourselves; see the comment on kstate. */
 			switch(ev.key.key) {
 			case SDLK_LALT:
 			case SDLK_RALT:
 				kstate |= KAlt;
-				if(!ev.key.repeat
+				if(ki == nil && !ev.key.repeat
 				&& (focusgainedns == 0 || ev.key.timestamp >= focusgainedns + Focusaltns))
 					altdown = 1;
 				break;
@@ -689,6 +699,11 @@ sdlloop(void)
 			if(ev.key.key == SDLK_F11) {
 				w->fullscreen = !w->fullscreen;
 				SDL_SetWindowFullscreen(w->win, w->fullscreen);
+				break;
+			}
+
+			if(ki != nil && ki((int)ev.key.scancode, 1, ev.key.repeat ? 1 : 0)) {
+				altdown = 0;
 				break;
 			}
 
@@ -744,21 +759,18 @@ sdlloop(void)
 		}
 
 		case SDL_EVENT_KEY_UP: {
-			if(debugkbd)
-			    fprint(2, "kbd: ALT_UP t=%llud altdown=%d (sending Kalt=%d)\n",
-			        (uvlong)ev.key.timestamp, altdown, altdown);
-
 			SDL_Keymod mod;
+			SdlKeyIntercept ki = __atomic_load_n(&keyintercept, __ATOMIC_ACQUIRE);
 
 			switch(ev.key.key) {
 			case SDLK_LALT:
 			case SDLK_RALT:
 				kstate &= ~KAlt;
 				/* Alt release = Kalt if no other key was pressed */
-				if(altdown) {
+				if(ki == nil && altdown) {
 					altdown = 0;
-                                       SDL_PumpEvents();
-                                       if(!SDL_HasEvent(SDL_EVENT_WINDOW_FOCUS_LOST))
+					SDL_PumpEvents();
+					if(!SDL_HasEvent(SDL_EVENT_WINDOW_FOCUS_LOST))
 						gfx_keystroke(w->client, Kalt);
 				}
 				break;
@@ -769,6 +781,11 @@ sdlloop(void)
 			case SDLK_LSHIFT:
 			case SDLK_RSHIFT:
 				kstate &= ~KShift;
+				break;
+			}
+
+			if(ki != nil && ki((int)ev.key.scancode, 0, 0)) {
+				altdown = 0;
 				break;
 			}
 			mod = kstatetomod();
@@ -808,6 +825,9 @@ sdlloop(void)
 			char *p;
 			Rune r;
 
+			if(__atomic_load_n(&keyintercept, __ATOMIC_ACQUIRE) != nil)
+				break;
+
 			/* Skip if ctrl is held — our key handler deals with that */
 			if(kstate & KCtrl)
 				break;
@@ -838,6 +858,11 @@ sdlloop(void)
 			if(debugkbd)
 				fprint(2, "kbd: FOCUS_LOST t=%llud\n", (uvlong)ev.window.timestamp);
 			kstate = 0;
+			{
+				SdlKeyIntercept ki = __atomic_load_n(&keyintercept, __ATOMIC_ACQUIRE);
+				if(ki != nil)
+					ki(0, -1, 0);
+			}
 			kbuttons = 0;
 			altdown = 0;
 			gfx_abortcompose(w->client);
