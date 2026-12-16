@@ -1,8 +1,35 @@
-# Standalone Acme Editor for Linux, macOS, and Windows
+# Integrated Acme: Standalone Acme Editor for Linux, macOS, and Windows
 
-A self-contained build of the [acme](http://acme.cat-v.org) text editor
-that runs on modern Linux (X11 or Wayland), macOS, and Windows systems
-with no external dependencies on Plan 9 tools or infrastructure.
+Acme is a text editor that seeks to unify disparate interfaces. Russ Cox has lovingly called Acme an “Integrating Development” [Cox 2012]. Every interface integral to computing in the 1990s became unified in a series of blocks of text by way of Acme. Part-and-parcel with the rest of Plan 9, Acme made sense of the mess of programs we call an operating system.
+
+Our operating systems developed. Acme froze in time. In hindsight, maybe that’s for the better; yet as early as 1994, it was behind-with-the-times for lacking graphical output [Pike 1994] [Pike 2009].
+Writing code that integrates is hardly exciting. Yet it is the code we need. I fondly recall a talk Joe Armstrong gave about configuring Makefiles, then Bakefiles, then Gruntfiles… [Armstrong 2014].
+
+So here is an Acme that integrates today’s operating systems. Once again, Acme is a Window Manager. Today’s ever-awkward menus are now navigable as what they always have aspired to be: manipulable text.
+That text now renders with all the latest typographic advances that today’s glyph shaping has to offer, including first-class support for every language that the Unicode Consortium has encoded, not only those which feature a left-to-right alphabet.
+
+A lot of people forgot about Acme. I never did; but I tried to. I became beleagured by the setup process of plan9port. I felt exhausted by the need to engineer codepoint-exhaustive bitmap fonts. I missed ligatures. And at the end of the day, Acme felt insular; like a window into a fantasy that excluded reality, rather than a window which integrated truth.
+
+No longer! Let Acme arrange our real work, our real world, once again. May we take pleasure in its lightly warm, minimal interface, even as it contrasts against the modern web’s metal-and-glass-like aesthetic. Whether Acme is both minimal-and-strong enough to survive the absorption of today’s garish and over-engineered interfaces is for us to decide, together.
+
+![A display of Acme running at 1440p, using a typeface with contextual alternates; an embedded web browser window, with  a demonstration of text from the web browser being piped to a command via the tag bar `>wc`; Arabic-language lorem ipsum text displaying from right-to-left with proper connected and disconnected forms in another window; a image file displaying in a window, directly; and a view of the Acme documentation book.](./mess.png)
+
+Having exercised my own prose thoroughly, please accept this formal list of consequences:
+1. **SDL3 software rendering** — A full-window software framebuffer (`memdraw`) paired with an uploaded GPU texture. At 1440p or 4K, this adds tens of megabytes of display buffers.
+2. **Unicode shaping and font caches** — FreeType, fontconfig, and glyph-shaping caches grow proportionally to the number of fonts, sizes, and scripts displayed in a session.
+3. **Inline image windows** — Opening an image holds its decoded RGBA pixel buffer in memory while the window is open.
+4. **Embedded window surfaces** — Each embedded Wayland or Xwayland client retains an off-screen surface buffer inside Acme so Acme can composite it into its own layout. The embedded applications themselves (e.g., Firefox, Kate, Okular) run in their own isolated OS process groups—their memory footprint stays outside Acme, and their process groups are cleanly reaped when a window is closed or Acme exits.
+
+
+[Pike 1994] “Acme: A User Interface for Programmers”, https://www.usenix.org/legacy/publications/library/proceedings/sf94/full_papers/pike.pdf
+
+[Pike 2009] “Why does Acme only show text?”, https://groups.google.com/g/comp.os.plan9/c/O9nCx9jxdgo/m/sGrhzEGqDH4J
+
+[Armstrong 2014] “The Mess We’re In”, https://www.youtube.com/watch?v=lKXe3HUG2l4
+
+[Cox 2012] “A Tour of the Acme Editor”, https://www.youtube.com/watch?v=dP1xVpMPn8M
+
+Below is a readme provided by Blake McBride, whose work I have built on.
 
 ## What is Acme?
 
