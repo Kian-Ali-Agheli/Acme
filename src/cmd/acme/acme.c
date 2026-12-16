@@ -62,6 +62,11 @@ static int	shutdown(void*, char*);
 extern char	*fontsrv_resolvefont(char*, int);
 extern void	fontsrv_listfonts(void);
 
+/* embedded Wayland clipboard bridge (acme-sdl3/foreign-wayland.c) */
+extern void	wl_clipboard_push(const char*, size_t);
+extern char	*wl_clipboard_pull(size_t*);
+static int	acmesyncwlsnarf(void);
+
 #if defined(_WIN32) && !defined(__CYGWIN__)
 extern void	winattachconsole(void);	/* acme-sdl3/win.c */
 #endif
@@ -389,6 +394,7 @@ threadmain(int argc, char *argv[])
 /*	threadcreate(shutdownthread, nil, STACK); */
 	threadnotify(shutdown, 1);
 	recvul(cexit);
+	foreignshutdown();
 	killprocs();
 	threadexitsall(nil);
 }
@@ -458,20 +464,27 @@ shutdown(void *v, char *msg)
 	int i;
 
 	USED(v);
+	if(msg != nil && (strcmp(msg, "sys: child") == 0
+	|| strcmp(msg, "sys: write on closed pipe") == 0
+	|| strcmp(msg, "sys: window size change") == 0))
+		return 1;
 
 	for(i=0; ignotes[i]; i++)
 		if(strncmp(ignotes[i], msg, strlen(ignotes[i])) == 0)
 			return 1;
 
+	foreignshutdown();
 	killprocs();
-	if(!dumping && strcmp(msg, "kill")!=0 && strcmp(msg, "exit")!=0 && getpid()==mainpid){
+	if(!dumping && msg != nil && !strstr(msg, "kill") && !strstr(msg, "exit")
+	&& !strstr(msg, "hangup") && getpid()==mainpid){
 		dumping = TRUE;
 		rowdump(&row, nil);
 	}
 	for(i=0; oknotes[i]; i++)
 		if(strncmp(oknotes[i], msg, strlen(oknotes[i])) == 0)
 			threadexitsall(msg);
-	print("acme: %s\n", msg);
+	if(msg != nil && !strstr(msg, "kill") && !strstr(msg, "exit") && !strstr(msg, "hangup"))
+		fprint(2, "acme: %s\n", msg);
 	return 0;
 }
 
@@ -495,6 +508,8 @@ void
 killprocs(void)
 {
 	Command *c;
+
+	foreignshutdown();
 
 	fsysclose();
 /*	if(display) */
@@ -677,6 +692,7 @@ mousethread(void *v)
 		flushptyout();
 		flushpipeout();
 		flushforeign();
+		acmesyncwlsnarf();
 		qunlock(&row.lk);
 		flushimage(display, 1);
 		switch(alt(alts)){
@@ -705,6 +721,7 @@ mousethread(void *v)
 			flushptyout();
 			flushpipeout();
 			flushforeign();
+			acmesyncwlsnarf();
 			qunlock(&row.lk);
 			flushimage(display, 1);
 			break;
@@ -812,6 +829,8 @@ mousethread(void *v)
 					if(t->col)
 						activecol = t->col;
 					activewin = w;
+					if(!acmesyncwlsnarf())
+						acmesyncsnarftowl();
 					foreignfocus(w);
 					foreignmouse(w, m);
 					winunlock(w);
@@ -1267,6 +1286,60 @@ iconinit(void)
  * fd here rather than use snarffd
  */
 
+static int
+acmesyncwlsnarf(void)
+{
+	char *s;
+	size_t len;
+	int nb, nr, nulls;
+	Rune *r;
+
+	s = wl_clipboard_pull(&len);
+	if(s == nil)
+		return 0;
+	if(len > 0){
+		r = runemalloc(len+1);
+		cvttorunes(s, (int)len, r, &nb, &nr, &nulls);
+		bufreset(&snarfbuf);
+		bufinsert(&snarfbuf, 0, r, nr);
+		free(r);
+		putsnarf(s);
+	}
+	free(s);
+	return 1;
+}
+
+void
+acmesyncsnarftowl(void)
+{
+	char *s;
+	int i, n;
+	Fmt f;
+
+	s = getsnarf();
+	if(s != nil && s[0] != '\0'){
+		wl_clipboard_push(s, strlen(s));
+		free(s);
+		return;
+	}
+	free(s);
+	if(snarfbuf.nc == 0)
+		return;
+	fmtstrinit(&f);
+	for(i=0; i<snarfbuf.nc; i+=n){
+		n = snarfbuf.nc - i;
+		if(n >= NSnarf)
+			n = NSnarf;
+		bufread(&snarfbuf, i, snarfrune, n);
+		if(fmtprint(&f, "%.*S", n, snarfrune) < 0)
+			break;
+	}
+	s = fmtstrflush(&f);
+	if(s != nil && s[0] != '\0')
+		wl_clipboard_push(s, strlen(s));
+	free(s);
+}
+
 void
 acmeputsnarf(void)
 {
@@ -1287,8 +1360,10 @@ acmeputsnarf(void)
 			break;
 	}
 	s = fmtstrflush(&f);
-	if(s && s[0])
+	if(s && s[0]){
 		putsnarf(s);
+		wl_clipboard_push(s, strlen(s));
+	}
 	free(s);
 }
 
@@ -1299,6 +1374,8 @@ acmegetsnarf(void)
 	int nb, nr, nulls, len;
 	Rune *r;
 
+	if(acmesyncwlsnarf())
+		return;
 	s = getsnarf();
 	if(s == nil || s[0]==0){
 		free(s);

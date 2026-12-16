@@ -17,6 +17,10 @@
 #include <plumb.h>
 #include <libsec.h>
 #include <9pclient.h>
+#include <signal.h>
+#include <poll.h>
+#include <errno.h>
+#include <fcntl.h>
 #include "dat.h"
 #include "fns.h"
 
@@ -255,6 +259,12 @@ execute(Text *t, uint aq0, uint aq1, int external, Text *argt)
 	}
 	r = runemalloc(q1-q0);
 	bufread(&t->file->b, q0, r, q1-q0);
+	if(t->w != nil && t->w->kind == WBForeign && t == &t->w->tag){
+		if(foreignmenucmd(t->w, r, q1-q0, q0)){
+			free(r);
+			return;
+		}
+	}
 	e = lookup(r, q1-q0);
 	if(!external && t->w!=nil && t->w->nopen[QWevent]>0){
 		f = 0;
@@ -1170,6 +1180,14 @@ paste(Text *et, Text *t, Text *_0, int selectall, int tobody, Rune *_1, int _2)
 		return;
 
 	acmegetsnarf();
+	if(t->w != nil && t->w->kind == WBForeign){
+		acmesyncsnarftowl();
+		activewin = t->w;
+		if(t->col != nil)
+			activecol = t->col;
+		foreignpaste(t->w);
+		return;
+	}
 	if(t==nil || snarfbuf.nc==0)
 		return;
 	if(t->w!=nil && et->w!=t->w){
@@ -1773,6 +1791,173 @@ iscmdshell(char *shell)
 }
 #endif
 
+/* Non-blocking selection pipe for embedded Wayland windows ('>', '|', '<') */
+typedef struct ForeignPipeArg ForeignPipeArg;
+struct ForeignPipeArg
+{
+	Window	*win;
+	int	op;		/* '>', '|', or '<' */
+	char	*cmd;
+	char	*dir;
+	Mntdir	*md;
+};
+
+static void
+foreignpipeproc(void *v)
+{
+	ForeignPipeArg *fp = (ForeignPipeArg*)v;
+	char *sel = NULL;
+	long sellen = 0;
+	int inpipe[2] = {-1, -1}, outpipe[2] = {-1, -1}, errpipe[2] = {-1, -1};
+	pid_t pid;
+	char *outbuf = NULL;
+	size_t outlen = 0, outcap = 0;
+	size_t inoff = 0;
+	Waitmsg *wm;
+
+	signal(SIGPIPE, SIG_IGN);
+
+	if(fp->op == '>' || fp->op == '|')
+		foreigngetsel(fp->win, &sel, &sellen);
+
+	if(pipe(inpipe) < 0 || pipe(outpipe) < 0 || (fp->op != '>' && pipe(errpipe) < 0)){
+		warning(fp->md, "pipe failed: %r\n");
+		goto cleanup;
+	}
+
+	pid = fork();
+	if(pid < 0){
+		warning(fp->md, "fork failed: %r\n");
+		goto cleanup;
+	}
+	if(pid == 0){
+		const char *shell = getenv("acmeshell");
+		if(shell == NULL || shell[0] == '\0')
+			shell = "/bin/sh";
+		if(fp->dir != NULL && fp->dir[0] != '\0')
+			chdir(fp->dir);
+		dup2(inpipe[0], 0);
+		dup2(outpipe[1], 1);
+		dup2(fp->op == '>' ? outpipe[1] : errpipe[1], 2);
+		close(inpipe[0]); close(inpipe[1]);
+		close(outpipe[0]); close(outpipe[1]);
+		if(errpipe[0] >= 0){ close(errpipe[0]); close(errpipe[1]); }
+		execlp(shell, shell, "-c", fp->cmd, (char*)NULL);
+		_exit(127);
+	}
+
+	close(inpipe[0]);  inpipe[0] = -1;
+	close(outpipe[1]); outpipe[1] = -1;
+	if(errpipe[1] >= 0){ close(errpipe[1]); errpipe[1] = -1; }
+
+	if(sellen == 0){
+		close(inpipe[1]);
+		inpipe[1] = -1;
+	}else{
+		fcntl(inpipe[1], F_SETFL, O_NONBLOCK);
+	}
+
+	/* Simultaneously feed stdin and drain stdout/stderr to prevent pipe deadlock */
+	while(inpipe[1] >= 0 || outpipe[0] >= 0 || errpipe[0] >= 0){
+		struct pollfd pfds[3];
+		int nfds = 0, i_in = -1, i_out = -1, i_err = -1;
+
+		if(inpipe[1] >= 0){
+			i_in = nfds;
+			pfds[nfds].fd = inpipe[1];
+			pfds[nfds++].events = POLLOUT;
+		}
+		if(outpipe[0] >= 0){
+			i_out = nfds;
+			pfds[nfds].fd = outpipe[0];
+			pfds[nfds++].events = POLLIN;
+		}
+		if(errpipe[0] >= 0){
+			i_err = nfds;
+			pfds[nfds].fd = errpipe[0];
+			pfds[nfds++].events = POLLIN;
+		}
+		if(poll(pfds, nfds, -1) < 0){
+			if(errno == EINTR)
+				continue;
+			break;
+		}
+		if(i_in >= 0 && (pfds[i_in].revents & (POLLOUT | POLLERR | POLLHUP))){
+			ssize_t w = write(inpipe[1], sel + inoff, (size_t)sellen - inoff);
+			if(w > 0){
+				inoff += (size_t)w;
+				if(inoff >= (size_t)sellen){
+					close(inpipe[1]);
+					inpipe[1] = -1;
+				}
+			}else if(w < 0 && errno != EAGAIN && errno != EINTR){
+				/* Child closed stdin early (e.g. >head -n 1) */
+				close(inpipe[1]);
+				inpipe[1] = -1;
+			}
+		}
+		if(i_out >= 0 && (pfds[i_out].revents & (POLLIN | POLLHUP | POLLERR))){
+			char buf[8192];
+			ssize_t r = read(outpipe[0], buf, sizeof buf);
+			if(r > 0){
+				if(fp->op == '>'){
+					warning(fp->md, "%.*s", (int)r, buf);
+				}else{
+					if(outlen + (size_t)r + 1 > outcap){
+						size_t ncap = outcap ? outcap * 2 : 16384;
+						while(ncap < outlen + (size_t)r + 1)
+							ncap *= 2;
+						outbuf = (char*)realloc(outbuf, ncap);
+						outcap = ncap;
+					}
+					memcpy(outbuf + outlen, buf, (size_t)r);
+					outlen += (size_t)r;
+					outbuf[outlen] = '\0';
+				}
+			}else if(r == 0 || (r < 0 && errno != EINTR)){
+				close(outpipe[0]);
+				outpipe[0] = -1;
+			}
+		}
+		if(i_err >= 0 && (pfds[i_err].revents & (POLLIN | POLLHUP | POLLERR))){
+			char buf[4096];
+			ssize_t r = read(errpipe[0], buf, sizeof buf);
+			if(r > 0)
+				warning(fp->md, "%.*s", (int)r, buf);
+			else if(r == 0 || (r < 0 && errno != EINTR)){
+				close(errpipe[0]);
+				errpipe[0] = -1;
+			}
+		}
+	}
+
+	wm = waitfor(pid);
+
+	if(fp->op == '|' || fp->op == '<'){
+		/* Guard against wiping the user's selection if the command failed with no output */
+		if((wm != nil && wm->msg[0] == '\0') || outlen > 0)
+			foreignpastetext(fp->win, outbuf ? outbuf : "", (long)outlen);
+	}
+	if(wm != nil)
+		free(wm);
+
+cleanup:
+	if(inpipe[0] >= 0) close(inpipe[0]);
+	if(inpipe[1] >= 0) close(inpipe[1]);
+	if(outpipe[0] >= 0) close(outpipe[0]);
+	if(outpipe[1] >= 0) close(outpipe[1]);
+	if(errpipe[0] >= 0) close(errpipe[0]);
+	if(errpipe[1] >= 0) close(errpipe[1]);
+	free(sel);
+	free(outbuf);
+	free(fp->cmd);
+	free(fp->dir);
+	if(fp->md != nil)
+		fsysdelid(fp->md);
+	winclose(fp->win);
+	free(fp);
+}
+
 void
 runproc(void *argvp)
 {
@@ -1849,6 +2034,23 @@ runproc(void *argvp)
 	pipechar = 0;
 	if(*t=='<' || *t=='|' || *t=='>')
 		pipechar = *t++;
+
+	/* Embedded Wayland windows: non-blocking selection pipe */
+	if(win != nil && win->kind == WBForeign
+	&& (pipechar=='>' || pipechar=='|' || pipechar=='<')){
+		ForeignPipeArg *fp = emalloc(sizeof *fp);
+		fp->win = win;
+		incref(&win->ref);
+		fp->op = pipechar;
+		fp->cmd = estrdup(t);
+		fp->dir = (rdir != nil && ndir > 0) ? runetobyte(rdir, ndir) : estrdup("");
+		fp->md = fsysmount(rdir, ndir, nil, 0);
+		proccreate(foreignpipeproc, fp, STACK);
+		winclose(win);	/* release runproc's reference */
+		sendul(cpid, 0);	/* nothing for runwaittask to wait on */
+		threadexits(nil);
+	}
+
 	c->iseditcmd = iseditcmd;
 	c->text = s;
 	if(newns){
