@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "foreign-backend.h"
+#include "foreign-menu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,11 @@ struct X11Slot
 	int		x, y, w, h;
 	int		visible;
 	int		poke_pending;
+	ForeignMenu	*menu;
+	int		owns_menu;
+	Window		menu_win;
+	Window		menu_leader;
+	char		*last_menu_sig;
 	struct timespec	poke_at;
 	struct timespec	deadline;
 	X11Slot		*next;
@@ -396,6 +402,164 @@ focus_slot_locked(X11Slot *s)
 	XFlush(x11_dpy);
 }
 
+typedef struct X11MenuAtoms X11MenuAtoms;
+struct X11MenuAtoms
+{
+	Atom	kde_service;
+	Atom	kde_path;
+	Atom	gtk_bus;
+	Atom	gtk_menubar;
+	Atom	gtk_appmenu;
+	Atom	gtk_win;
+	Atom	gtk_app;
+	Atom	client_leader;
+};
+
+static X11MenuAtoms x11_matoms;
+
+static void
+x11_init_menu_atoms(Display *dpy, X11MenuAtoms *a)
+{
+	a->kde_service   = XInternAtom(dpy, "_KDE_NET_WM_APPMENU_SERVICE_NAME", False);
+	a->kde_path      = XInternAtom(dpy, "_KDE_NET_WM_APPMENU_OBJECT_PATH", False);
+	a->gtk_bus       = XInternAtom(dpy, "_GTK_UNIQUE_BUS_NAME", False);
+	a->gtk_menubar   = XInternAtom(dpy, "_GTK_MENUBAR_OBJECT_PATH", False);
+	a->gtk_appmenu   = XInternAtom(dpy, "_GTK_APP_MENU_OBJECT_PATH", False);
+	a->gtk_win       = XInternAtom(dpy, "_GTK_WINDOW_OBJECT_PATH", False);
+	a->gtk_app       = XInternAtom(dpy, "_GTK_APPLICATION_OBJECT_PATH", False);
+	a->client_leader = XInternAtom(dpy, "WM_CLIENT_LEADER", False);
+}
+
+static int
+x11_is_menu_atom(const X11MenuAtoms *a, Atom atom)
+{
+	return atom == a->kde_service || atom == a->kde_path
+		|| atom == a->gtk_bus || atom == a->gtk_menubar
+		|| atom == a->gtk_appmenu || atom == a->gtk_win
+		|| atom == a->gtk_app || atom == a->client_leader;
+}
+
+static char*
+x11_get_str_prop(Display *dpy, Window w, Atom prop)
+{
+	Atom actual_type = None;
+	int actual_format = 0;
+	unsigned long nitems = 0, bytes_after = 0;
+	unsigned char *data = NULL;
+	char *res = NULL;
+
+	if(dpy == NULL || w == 0 || prop == None)
+		return NULL;
+	if(XGetWindowProperty(dpy, w, prop, 0, 1024, False, AnyPropertyType,
+		&actual_type, &actual_format, &nitems, &bytes_after, &data) == Success
+		&& data != NULL){
+		if(actual_format == 8 && nitems > 0)
+			res = strndup((const char*)data, (size_t)nitems);
+		XFree(data);
+	}
+	return res;
+}
+
+static Window
+x11_get_window_prop(Display *dpy, Window w, Atom prop)
+{
+	Atom actual_type = None;
+	int actual_format = 0;
+	unsigned long nitems = 0, bytes_after = 0;
+	unsigned char *data = NULL;
+	Window res = 0;
+
+	if(dpy == NULL || w == 0 || prop == None)
+		return 0;
+	if(XGetWindowProperty(dpy, w, prop, 0, 1, False, AnyPropertyType,
+		&actual_type, &actual_format, &nitems, &bytes_after, &data) == Success
+		&& data != NULL){
+		if(actual_format == 32 && nitems >= 1)
+			res = (Window)(*(unsigned long*)data);
+		XFree(data);
+	}
+	return res;
+}
+
+static char*
+x11_get_str_prop_with_leader(Display *dpy, Window w, Window leader, Atom prop)
+{
+	char *s = x11_get_str_prop(dpy, w, prop);
+	if(s == NULL && leader != 0 && leader != w)
+		s = x11_get_str_prop(dpy, leader, prop);
+	return s;
+}
+
+static void
+x11_inspect_window_menu(Display *dpy, X11Slot *slot,
+	const X11MenuAtoms *a, Window w)
+{
+	Window leader;
+	char *ksvc, *kpth;
+	char *gbus, *gmb, *gam, *gwin, *gapp;
+	char sig[1024];
+
+	if(dpy == NULL || slot == NULL || w == 0)
+		return;
+
+	leader = x11_get_window_prop(dpy, w, a->client_leader);
+	XSelectInput(dpy, w, StructureNotifyMask | PropertyChangeMask);
+	if(leader != 0 && leader != w)
+		XSelectInput(dpy, leader, PropertyChangeMask);
+
+	slot->menu_win = w;
+	slot->menu_leader = leader;
+	if(slot->menu == NULL)
+		return;
+
+	/* 1. Check KDE/Qt/Electron _KDE_NET_WM_APPMENU_* properties */
+	ksvc = x11_get_str_prop_with_leader(dpy, w, leader, a->kde_service);
+	kpth = x11_get_str_prop_with_leader(dpy, w, leader, a->kde_path);
+	if(ksvc != NULL && ksvc[0] != '\0' && kpth != NULL && kpth[0] == '/'){
+		snprintf(sig, sizeof sig, "dbus:%s:%s", ksvc, kpth);
+		if(slot->last_menu_sig == NULL || strcmp(slot->last_menu_sig, sig) != 0){
+			free(slot->last_menu_sig);
+			slot->last_menu_sig = strdup(sig);
+			foreign_menu_set_dbusmenu(slot->menu, ksvc, kpth);
+		}
+		free(ksvc);
+		free(kpth);
+		return;
+	}
+	free(ksvc);
+	free(kpth);
+
+	/* 2. Check GTK3/GTK4 _GTK_* properties */
+	gbus = x11_get_str_prop_with_leader(dpy, w, leader, a->gtk_bus);
+	gmb  = x11_get_str_prop_with_leader(dpy, w, leader, a->gtk_menubar);
+	gam  = x11_get_str_prop_with_leader(dpy, w, leader, a->gtk_appmenu);
+	gwin = x11_get_str_prop_with_leader(dpy, w, leader, a->gtk_win);
+	gapp = x11_get_str_prop_with_leader(dpy, w, leader, a->gtk_app);
+	if(gbus != NULL && gbus[0] != '\0'
+	&& ((gmb != NULL && gmb[0] == '/') || (gam != NULL && gam[0] == '/'))){
+		snprintf(sig, sizeof sig, "gtk:%s:%s:%s:%s:%s",
+			gbus, gmb ? gmb : "", gam ? gam : "",
+			gwin ? gwin : "", gapp ? gapp : "");
+		if(slot->last_menu_sig == NULL || strcmp(slot->last_menu_sig, sig) != 0){
+			free(slot->last_menu_sig);
+			slot->last_menu_sig = strdup(sig);
+			foreign_menu_set_gtk(slot->menu, gbus, gmb, gam, gwin, gapp);
+		}
+		free(gbus); free(gmb); free(gam); free(gwin); free(gapp);
+		return;
+	}
+	free(gbus); free(gmb); free(gam); free(gwin); free(gapp);
+
+	/* 3. Register XID with com.canonical.AppMenu.Registrar (Firefox, LibreOffice, etc.) */
+	snprintf(sig, sizeof sig, "xid:0x%lx:0x%lx", (unsigned long)w, (unsigned long)leader);
+	if(slot->last_menu_sig == NULL || strcmp(slot->last_menu_sig, sig) != 0){
+		free(slot->last_menu_sig);
+		slot->last_menu_sig = strdup(sig);
+		foreign_menu_set_x11_window(slot->menu,
+			(unsigned int)w, (unsigned int)leader);
+	}
+}
+
 static void*
 x11_watcher_thread(void *arg)
 {
@@ -447,14 +611,29 @@ x11_watcher_thread(void *arg)
 
 			case MapNotify:
 				for(s = x11_slots; s != NULL; s = s->next){
-					if(s->child == ev.xmap.window && s->visible && s->w > 0 && s->h > 0){
-						int sx, sy, sw, sh;
-						scale_rect(s->x, s->y, s->w, s->h, &sx, &sy, &sw, &sh);
-						XMapRaised(x11_dpy, s->container);
-						send_configure_and_expose_locked(s->child, sw, sh);
-						XFlush(x11_dpy);
+					if(s->child == ev.xmap.window){
+						if(s->visible && s->w > 0 && s->h > 0){
+							int sx, sy, sw, sh;
+							scale_rect(s->x, s->y, s->w, s->h, &sx, &sy, &sw, &sh);
+							XMapRaised(x11_dpy, s->container);
+							send_configure_and_expose_locked(s->child, sw, sh);
+							XFlush(x11_dpy);
+						}
+						/* Inspect menu properties when the app window appears */
+						if(s->menu_win == 0)
+							x11_inspect_window_menu(x11_dpy, s, &x11_matoms, s->child);
 						break;
 					}
+				}
+				break;
+
+			case PropertyNotify:
+				for(s = x11_slots; s != NULL; s = s->next){
+					if(!x11_is_menu_atom(&x11_matoms, ev.xproperty.atom))
+						break;
+					if(ev.xproperty.window == s->menu_win
+					|| (s->menu_leader != 0 && ev.xproperty.window == s->menu_leader))
+						x11_inspect_window_menu(x11_dpy, s, &x11_matoms, s->menu_win);
 				}
 				break;
 
@@ -464,6 +643,14 @@ x11_watcher_thread(void *arg)
 						s->child = None;
 						XUnmapWindow(x11_dpy, s->container);
 						XFlush(x11_dpy);
+						if(ev.xdestroywindow.window == s->menu_win){
+							s->menu_win = 0;
+							s->menu_leader = 0;
+							free(s->last_menu_sig);
+							s->last_menu_sig = NULL;
+							if(s->menu != NULL)
+								foreign_menu_clear(s->menu);
+						}
 						break;
 					}
 				}
@@ -571,6 +758,11 @@ x11_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 	atom_wm_delete_window = XInternAtom(x11_dpy, "WM_DELETE_WINDOW", False);
 	atom_xembed = XInternAtom(x11_dpy, "_XEMBED", False);
 	atom_wm_state = XInternAtom(x11_dpy, "WM_STATE", False);
+	x11_init_menu_atoms(x11_dpy, &x11_matoms);
+
+	/* Menu worker (no wake pipe in the X11 backend; tags are polled
+	 * by foreignsynctag on pointer activity) */
+	foreign_menu_init(NULL);
 
 	x11_started = 1;
 	pthread_mutex_unlock(&x11_mu);
@@ -659,6 +851,8 @@ x11_spawn(const char *cmd, const char *dir, int x, int y, int w, int h,
 
 	pthread_mutex_lock(&x11_mu);
 	s = create_slot_locked(x, y, w, h);
+	s->menu = foreign_menu_create();
+	s->owns_menu = 1;
 	cid = (unsigned long)s->container;
 	clock_gettime(CLOCK_MONOTONIC, &s->deadline);
 	s->deadline.tv_sec += 10;
@@ -865,7 +1059,32 @@ x11_destroy(void *handle, int killproc)
 			kill(-pid, SIGTERM);
 		waitpid(pid, NULL, WNOHANG);
 	}
+	if(s->owns_menu && s->menu != NULL)
+		foreign_menu_destroy(s->menu);
+	free(s->last_menu_sig);
 	free(s);
+}
+
+static void*
+x11_getmenu(void *handle)
+{
+	X11Slot *s = (X11Slot*)handle;
+	return (s != NULL) ? s->menu : NULL;
+}
+
+void
+foreign_x11_set_slot_menu(void *xwl_handle, void *menu)
+{
+	X11Slot *s = (X11Slot*)xwl_handle;
+	if(s == NULL)
+		return;
+	s->menu = (ForeignMenu*)menu;
+	s->owns_menu = 0;
+	free(s->last_menu_sig);
+	s->last_menu_sig = NULL;
+	if(s->menu != NULL && (s->menu_win != 0 || s->menu_leader != 0))
+		foreign_menu_set_x11_window(s->menu,
+			(unsigned int)s->menu_win, (unsigned int)s->menu_leader);
 }
 
 ForeignBackend foreign_x11_backend = {
@@ -879,7 +1098,7 @@ ForeignBackend foreign_x11_backend = {
 	x11_unfocus,
 	x11_undock,
 	x11_destroy,
-	NULL, NULL, NULL, NULL
+	NULL, NULL, NULL, NULL, x11_getmenu
 };
 
 #else /* !HAVE_X11 */
@@ -894,7 +1113,7 @@ nox11_init(unsigned long long a, void *b, void *c, double d, double e, char *err
 
 ForeignBackend foreign_x11_backend = {
 	"x11", nox11_init, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-	NULL, NULL, NULL, NULL
+	NULL, NULL, NULL, NULL, NULL
 };
 
 #endif

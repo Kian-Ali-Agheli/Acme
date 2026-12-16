@@ -1,6 +1,8 @@
 #ifndef FOREIGN_BACKEND_H
 #define FOREIGN_BACKEND_H
 
+#include <stddef.h>
+
 typedef struct ForeignBackend ForeignBackend;
 struct ForeignBackend
 {
@@ -24,6 +26,7 @@ struct ForeignBackend
 	int	(*notifyfd)(void);
 	/* Returns: 0 = running, 1 = exited cleanly, -1 = failed (fills err) */
 	int	(*pollstatus)(void *handle, char *err, int errsz);
+	void	*(*getmenu)(void *handle);
 };
 
 extern ForeignBackend foreign_x11_backend;
@@ -34,5 +37,13 @@ typedef int (*SdlKeyIntercept)(int scancode, int pressed, int repeat);
 int	sdl3_get_native_window(char *driver, int drvsz, unsigned long long *x11win,
 		void **wldpy, void **wlsurf, double *scalex, double *scaley);
 void	sdl3_set_key_intercept(SdlKeyIntercept fn);
+
+/* Wayland clipboard <-> Acme snarf bridges (foreign-wayland.c) */
+void	wl_clipboard_push(const char *utf8, size_t len);
+char*	wl_clipboard_pull(size_t *out_len);
+void	wl_paste(void *handle);
+int	wl_get_selection(void *handle, char **out, size_t *outlen);
+void	wl_paste_text(void *handle, const char *text, size_t len);
+void	wl_shutdown(void);
 
 #endif

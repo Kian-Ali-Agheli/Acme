@@ -12,6 +12,7 @@
 #include "dat.h"
 #include "fns.h"
 #include "foreign-backend.h"
+#include "foreign-menu.h"
 
 struct Foreign
 {
@@ -25,6 +26,10 @@ struct Foreign
 	int		frameh;
 	uchar		*pixbuf;
 	int		pixcap;
+	/* Inline dbus menu slice currently spliced into w->tag */
+	unsigned int	menuver;
+	Rune		*menutag;
+	int		nmenutag;
 };
 
 static ForeignBackend	*active_be;
@@ -183,6 +188,134 @@ foreignrefresh(Window *w)
 	}
 }
 
+static int
+tagbarpos(Text *tag)
+{
+	Rune r;
+	uint i, nc = tag->file->b.nc;
+
+	for(i = 0; i < nc; i++){
+		bufread(&tag->file->b, i, &r, 1);
+		if(r == '|')
+			return (int)i;
+	}
+	return -1;
+}
+
+static void
+foreignsynctag(Window *w)
+{
+	Foreign *f;
+	ForeignMenu *m;
+	char utf[4096];
+	Rune *nr, *cur, space = ' ';
+	int nlen, bar, ins, oldlines, match;
+	uint nc;
+
+	if(w == nil || w->kind != WBForeign || w->frgn == nil)
+		return;
+	f = w->frgn;
+	if(f->be->getmenu == nil)
+		return;
+	m = (ForeignMenu*)f->be->getmenu(f->handle);
+	if(m == nil)
+		return;
+	if(!foreign_menu_get_tag(m, &f->menuver, utf, sizeof utf))
+		return;
+
+	bar = tagbarpos(&w->tag);
+	if(bar < 0)
+		return;
+	ins = bar + 1;
+	nc = w->tag.file->b.nc;
+	if((uint)ins < nc){
+		Rune c;
+		bufread(&w->tag.file->b, (uint)ins, &c, 1);
+		if(c == ' ')
+			ins++;
+	}else{
+		textinsert(&w->tag, (uint)ins, &space, 1, TRUE);
+		ins++;
+		nc++;
+	}
+
+	oldlines = w->tag.fr.nlines;
+
+	/* Remove previous menu slice only if user hasn't manually edited it */
+	if(f->nmenutag > 0 && (uint)(ins + f->nmenutag) <= nc){
+		cur = runemalloc(f->nmenutag);
+		bufread(&w->tag.file->b, (uint)ins, cur, f->nmenutag);
+		match = (memcmp(cur, f->menutag, f->nmenutag * sizeof(Rune)) == 0);
+		free(cur);
+		if(match){
+			int delend = ins + f->nmenutag;
+			if((uint)delend < nc){
+				Rune c;
+				bufread(&w->tag.file->b, (uint)delend, &c, 1);
+				if(c == ' ')
+					delend++;
+			}
+			textdelete(&w->tag, (uint)ins, (uint)delend, TRUE);
+			nc = w->tag.file->b.nc;
+		}
+	}
+
+	free(f->menutag);
+	f->menutag = nil;
+	f->nmenutag = 0;
+
+	if(utf[0] != '\0'){
+		nr = bytetorune(utf, &nlen);
+		if(nlen > 0){
+			textinsert(&w->tag, (uint)ins, nr, nlen, TRUE);
+			if((uint)(ins + nlen) < w->tag.file->b.nc){
+				Rune c;
+				bufread(&w->tag.file->b, (uint)(ins + nlen), &c, 1);
+				if(c != ' ')
+					textinsert(&w->tag, (uint)(ins + nlen), &space, 1, TRUE);
+			}
+			f->menutag = nr;
+			f->nmenutag = nlen;
+		}else{
+			free(nr);
+		}
+	}
+
+	if(w->tag.fr.nlines != oldlines || w->tag.fr.lastlinefull || oldlines > 1)
+		winresize(w, w->r, FALSE, TRUE);
+}
+
+int
+foreignmenucmd(Window *w, Rune *r, int nr, uint q0)
+{
+	Foreign *f;
+	ForeignMenu *m;
+	char *cmd;
+	int bar, ok;
+
+	if(w == nil || w->kind != WBForeign || w->frgn == nil || nr <= 0)
+		return FALSE;
+	f = w->frgn;
+	if(f->be->getmenu == nil)
+		return FALSE;
+	m = (ForeignMenu*)f->be->getmenu(f->handle);
+	if(m == nil)
+		return FALSE;
+
+	/* Never shadow built-ins on the left of '|' unless explicit "Menu ..." */
+	bar = tagbarpos(&w->tag);
+	if(bar >= 0 && (int)q0 <= bar){
+		if(!(nr >= 4 && r[0]=='M' && r[1]=='e' && r[2]=='n' && r[3]=='u'
+		&& (nr == 4 || r[4]==' ' || r[4]=='\t')))
+			return FALSE;
+	}
+
+	cmd = runetobyte(r, nr);
+	ok = foreign_menu_exec(m, cmd);
+	free(cmd);
+	return ok;
+}
+
 void
 flushforeign(void)
 {
@@ -210,6 +343,9 @@ flushforeign(void)
 					}
 				}
 				foreignrefresh(w);
+				winlock(w, 'M');
+				foreignsynctag(w);
+				winunlock(w);
 			}
 			j++;
 		}
@@ -233,14 +369,20 @@ foreignresize(Window *w, Rectangle r)
 void
 foreignhide(Window *w)
 {
+	Foreign *f;
+
 	if(w == nil || w->kind != WBForeign || w->frgn == nil)
 		return;
+	f = w->frgn;
 	if(hovered_win == w)
 		hovered_win = nil;
-	if(grabbed_win == w)
+	if(grabbed_win == w){
 		grabbed_win = nil;
-	if(w->frgn->be->setvisible != nil)
-		w->frgn->be->setvisible(w->frgn->handle, 0);
+		if(f->be->pointer != nil)
+			f->be->pointer(f->handle, 0, 0, 0, 0, 1);
+	}
+	if(f->be->setvisible != nil)
+		f->be->setvisible(f->handle, 0);
 }
 
 void
@@ -250,6 +392,53 @@ foreignfocus(Window *w)
 		return;
 	if(w->frgn->be->focus != nil)
 		w->frgn->be->focus(w->frgn->handle);
+}
+
+void
+foreignpaste(Window *w)
+{
+	if(w == nil || w->kind != WBForeign || w->frgn == nil)
+		return;
+	/* wl_paste expects a Wayland backend handle */
+	if(w->frgn->be != &foreign_wayland_backend)
+		return;
+	wl_paste(w->frgn->handle);
+}
+
+int
+foreigngetsel(Window *w, char **out, long *outlen)
+{
+	size_t n = 0;
+	int r;
+
+	*out = nil;
+	if(outlen != nil)
+		*outlen = 0;
+	if(w == nil || w->kind != WBForeign || w->frgn == nil)
+		return -1;
+	/* On-demand XA_PRIMARY / zwp primary read is Wayland-only for now */
+	if(w->frgn->be != &foreign_wayland_backend)
+		return -1;
+	r = wl_get_selection(w->frgn->handle, out, &n);
+	if(outlen != nil)
+		*outlen = (long)n;
+	return r;
+}
+
+void
+foreignpastetext(Window *w, char *text, long len)
+{
+	if(w == nil || w->kind != WBForeign || w->frgn == nil)
+		return;
+	if(w->frgn->be != &foreign_wayland_backend)
+		return;
+	wl_paste_text(w->frgn->handle, text, (size_t)(len > 0 ? len : 0));
+}
+
+void
+foreignshutdown(void)
+{
+	wl_shutdown();
 }
 
 void
@@ -363,14 +552,18 @@ foreignclose(Window *w)
 
 	if(w == nil || w->frgn == nil)
 		return;
+	f = w->frgn;
 	if(hovered_win == w)
 		hovered_win = nil;
-	if(grabbed_win == w)
+	if(grabbed_win == w){
 		grabbed_win = nil;
-	f = w->frgn;
+		if(f->be->pointer != nil)
+			f->be->pointer(f->handle, 0, 0, 0, 0, 1);
+	}
 	w->frgn = nil;
 	freeimage(f->frame);
 	free(f->pixbuf);
+	free(f->menutag);
 	if(w == activewin)
 		foreignunfocus();
 	if(f->be->destroy != nil)
@@ -385,14 +578,18 @@ foreignkill(Window *w)
 
 	if(w == nil || w->kind != WBForeign || w->frgn == nil)
 		return;
+	f = w->frgn;
 	if(hovered_win == w)
 		hovered_win = nil;
-	if(grabbed_win == w)
+	if(grabbed_win == w){
 		grabbed_win = nil;
-	f = w->frgn;
+		if(f->be->pointer != nil)
+			f->be->pointer(f->handle, 0, 0, 0, 0, 1);
+	}
 	w->frgn = nil;
 	freeimage(f->frame);
 	free(f->pixbuf);
+	free(f->menutag);
 	if(w == activewin)
 		foreignunfocus();
 	if(f->be->destroy != nil)

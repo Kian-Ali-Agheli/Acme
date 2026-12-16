@@ -84,10 +84,22 @@ endif
 ifeq ($(USE_WAYLAND),1)
 WAYLAND_PROTOCOLS_DIR := $(shell $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols)
 XDG_SHELL_XML := $(WAYLAND_PROTOCOLS_DIR)/stable/xdg-shell/xdg-shell.xml
+PRIMARY_SEL_XML := $(WAYLAND_PROTOCOLS_DIR)/unstable/primary-selection/primary-selection-unstable-v1.xml
 WAYLAND_CFLAGS := -DHAVE_WAYLAND $(shell $(PKG_CONFIG) --cflags wayland-server xkbcommon)
 WAYLAND_LDFLAGS := $(shell $(PKG_CONFIG) --libs wayland-server xkbcommon)
 WAYLAND_GEN_OBJ := xdg-shell-protocol.o
+FOREIGN_OBJS += appmenu-protocol.o
+FOREIGN_OBJS += gtk-shell-protocol.o
+FOREIGN_OBJS += primary-selection-unstable-v1-protocol.o
 endif
+
+# D-Bus application menu integration
+DBUS_EXISTS := $(shell pkg-config --exists dbus-1 && echo 1)
+ifeq ($(DBUS_EXISTS),1)
+FOREIGN_CFLAGS += -DHAVE_DBUS $(shell pkg-config --cflags dbus-1)
+FOREIGN_LIBS   += $(shell pkg-config --libs dbus-1)
+endif
+FOREIGN_OBJS += foreign-menu.o
 ifeq ($(USE_HARFBUZZ),1)
 HARFBUZZ_CFLAGS := -DHAVE_HARFBUZZ $(shell $(PKG_CONFIG) --cflags harfbuzz 2>/dev/null || echo "-I/usr/include/harfbuzz")
 HARFBUZZ_LDFLAGS := $(shell $(PKG_CONFIG) --libs harfbuzz 2>/dev/null || echo "-lharfbuzz")
@@ -104,6 +116,7 @@ CFLAGS = -O2 -c \
 	$(SDL3_IMAGE_CFLAGS) \
 	$(X11_CFLAGS) \
 	$(WAYLAND_CFLAGS) \
+	$(FOREIGN_CFLAGS) \
 	$(FONTCONFIG_CFLAGS) \
 	-Wall \
 	$(PLATFORM_WARN_FLAGS) \
@@ -149,6 +162,7 @@ LDFLAGS = -L$(PLAN9)/lib \
 	$(SDL3_LDFLAGS_FIXED) $(SDL3_IMAGE_LDFLAGS) $(FONTCONFIG_LDFLAGS) $(FREETYPE_LDFLAGS) -lz \
 	$(X11_LDFLAGS) \
 	$(WAYLAND_LDFLAGS) \
+	$(FOREIGN_LIBS) \
 	-lsec -lauth -lauthsrv -lmemdraw -lndb -lplumb \
 	-lmemlayer -lframe -ldraw -l9pclient -lip -lmp -lmux \
 	-lthread -lregexp9 -lcomplete -lbio -l9 -lthread -l9 -lsec -l9 \
@@ -184,7 +198,7 @@ ACME_OBJ = $(ACME_SRC:.c=.o)
 DEVDRAW_OBJ = $(DEVDRAW_SRC:.c=.o)
 FONTSRV_OBJ = fontsrv-x11.o pjw.o
 
-OBJS = $(LOCAL_OBJ) $(ACME_OBJ) $(DEVDRAW_OBJ) $(FONTSRV_OBJ) $(WAYLAND_GEN_OBJ)
+OBJS = $(LOCAL_OBJ) $(ACME_OBJ) $(DEVDRAW_OBJ) $(FONTSRV_OBJ) $(WAYLAND_GEN_OBJ) $(FOREIGN_OBJS)
 
 # Plan 9 archives from $(PLAN9)/lib, built by the top-level Makefile
 # before this directory and linked below via -l<name>.  They are
@@ -279,8 +293,38 @@ xdg-shell-protocol.c: $(XDG_SHELL_XML)
 xdg-shell-protocol.o: xdg-shell-protocol.c xdg-shell-protocol.h
 	$(CC) $(CFLAGS) xdg-shell-protocol.c
 
-foreign-wayland.o: foreign-wayland.c foreign-backend.h xdg-shell-protocol.h
+appmenu-protocol.h: appmenu.xml
+	wayland-scanner server-header $< $@
+
+appmenu-protocol.c: appmenu.xml
+	wayland-scanner private-code $< $@
+
+appmenu-protocol.o: appmenu-protocol.c appmenu-protocol.h
+	$(CC) $(CFLAGS) appmenu-protocol.c
+
+gtk-shell-protocol.h: gtk-shell.xml
+	wayland-scanner server-header $< $@
+
+gtk-shell-protocol.c: gtk-shell.xml
+	wayland-scanner private-code $< $@
+
+gtk-shell-protocol.o: gtk-shell-protocol.c gtk-shell-protocol.h
+	$(CC) $(CFLAGS) gtk-shell-protocol.c
+
+primary-selection-unstable-v1-protocol.h: $(PRIMARY_SEL_XML)
+	wayland-scanner server-header $< $@
+
+primary-selection-unstable-v1-protocol.c: $(PRIMARY_SEL_XML)
+	wayland-scanner private-code $< $@
+
+primary-selection-unstable-v1-protocol.o: primary-selection-unstable-v1-protocol.c primary-selection-unstable-v1-protocol.h
+	$(CC) $(CFLAGS) primary-selection-unstable-v1-protocol.c
+
+foreign-wayland.o: foreign-wayland.c foreign-backend.h xdg-shell-protocol.h appmenu-protocol.h gtk-shell-protocol.h primary-selection-unstable-v1-protocol.h
 	$(CC) $(CFLAGS) foreign-wayland.c
+
+foreign-menu.o: foreign-menu.c foreign-menu.h foreign-backend.h
+	$(CC) $(CFLAGS) foreign-menu.c
 else
 foreign-wayland.o: foreign-wayland.c foreign-backend.h
 	$(CC) $(CFLAGS) foreign-wayland.c
@@ -302,6 +346,6 @@ pjw.o: $(FONTSRV)/pjw.c
 	$(CC) $(CFLAGS) -I$(FONTSRV) $(FONTSRV)/pjw.c
 
 clean:
-	rm -f *.o $(MKLATINKBD) $(DEVDRAW)/latin1.h xdg-shell-protocol.h xdg-shell-protocol.c
+	rm -f *.o $(MKLATINKBD) $(DEVDRAW)/latin1.h xdg-shell-protocol.h xdg-shell-protocol.c appmenu-protocol.h appmenu-protocol.c gtk-shell-protocol.h gtk-shell-protocol.c primary-selection-unstable-v1-protocol.h primary-selection-unstable-v1-protocol.c
 
 .PHONY: all clean
