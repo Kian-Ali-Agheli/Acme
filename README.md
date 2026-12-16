@@ -1,6 +1,6 @@
 # Integrated Acme: Standalone Acme Editor for Linux, macOS, and Windows
 
-Acme is a text editor that seeks to unify disparate interfaces. Russ Cox has lovingly called Acme an “Integrating Development” [Cox 2012]. Every interface integral to computing in the 1990s became unified in a series of blocks of text by way of Acme. Part-and-parcel with the rest of Plan 9, Acme made sense of the mess of programs we call an operating system.
+Acme is a text editor that seeks to unify disparate interfaces. Russ Cox has lovingly called Acme an “Integrating Development Environment” [Cox 2012]. Every interface integral to computing in the 1990s became unified in a series of blocks of text by way of Acme. Part-and-parcel with the rest of Plan 9, Acme made sense of the mess of programs we call an operating system.
 
 Our operating systems developed. Acme froze in time. In hindsight, maybe that’s for the better; yet as early as 1994, it was behind-with-the-times for lacking graphical output [Pike 1994] [Pike 2009].
 Writing code that integrates is hardly exciting. Yet it is the code we need. I fondly recall a talk Joe Armstrong gave about configuring Makefiles, then Bakefiles, then Gruntfiles… [Armstrong 2014].
