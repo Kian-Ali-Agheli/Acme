@@ -316,3 +316,9 @@ book/*.blg
 CLAUDE.local.md
 src/cmd/acme-sdl3/xdg-shell-protocol.c
 src/cmd/acme-sdl3/xdg-shell-protocol.h
+src/cmd/acme-sdl3/appmenu-protocol.c
+src/cmd/acme-sdl3/appmenu-protocol.h
+src/cmd/acme-sdl3/gtk-shell-protocol.c
+src/cmd/acme-sdl3/gtk-shell-protocol.h
+src/cmd/acme-sdl3/primary-selection-unstable-v1-protocol.c
+src/cmd/acme-sdl3/primary-selection-unstable-v1-protocol.h
