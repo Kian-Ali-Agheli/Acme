@@ -92,6 +92,7 @@ sdl3_set_key_intercept(SdlKeyIntercept fn)
  */
 enum { KShift = 1, KCtrl = 2, KAlt = 4 };
 static int kstate;
+static int downbtn[8];
 static int altdown;
 static Uint64 focusgainedns;
 enum { Focusaltns = 100*1000*1000 }; /* ignore Alt synthesized on focus gain */
@@ -602,6 +603,8 @@ sdlloop(void)
 				else if(kstate & KAlt)
 					b = 4;
 			}
+			if(ev.button.button < 8)
+				downbtn[ev.button.button] = b;
 			altdown = 0;
 			gfx_abortcompose(w->client);
 			sdlbutmap[sb] = b;
@@ -627,6 +630,10 @@ sdlloop(void)
 				break;	/* release of a dropped duplicate press */
 			b = sdlbutmap[sb];
 			sdlbutmap[sb] = 0;
+			if(ev.button.button < 8 && downbtn[ev.button.button] != 0) {
+				b = downbtn[ev.button.button];
+				downbtn[ev.button.button] = 0;
+			}
 			sdlbutup[sb] = ev.button.timestamp;
 			altdown = 0;
 			buttons &= ~b;
@@ -874,6 +881,7 @@ sdlloop(void)
 			 */
 			if(buttons){
 				memset(sdlbutmap, 0, sizeof sdlbutmap);
+				memset(downbtn, 0, sizeof downbtn);
 				buttons = 0;
 				gfx_mousetrack(w->client, mousex, mousey, 0, mousems);
 			}
