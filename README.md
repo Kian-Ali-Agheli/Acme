@@ -12,7 +12,7 @@ A lot of people forgot about Acme. I never did; but I tried to. I became beleagu
 
 No longer! Let Acme arrange our real work, our real world, once again. May we take pleasure in its lightly warm, minimal interface, even as it contrasts against the modern web’s metal-and-glass-like aesthetic. Whether Acme is both minimal-and-strong enough to survive the absorption of today’s garish and over-engineered interfaces is for us to decide, together.
 
-![A display of Acme running at 1440p, using a typeface with contextual alternates; an embedded web browser window, with  a demonstration of text from the web browser being piped to a command via the tag bar `>wc`; Arabic-language lorem ipsum text displaying from right-to-left with proper connected and disconnected forms in another window; a image file displaying in a window, directly; and a view of the Acme documentation book.](./mess.png)
+![A display of Acme running at 1440p, using a typeface with contextual alternates; an embedded web browser window, with  a demonstration of text from the web browser being piped to a command via the tag bar `>wc`; Arabic-script, Farsi-language lorem ipsum text displaying from right-to-left with proper connected and disconnected forms in another window; a image file displaying in a window, directly; and a view of the Acme documentation book.](./mess.png)
 
 Having exercised my own prose thoroughly, please accept this formal list of consequences:
 1. **SDL3 software rendering** — A full-window software framebuffer (`memdraw`) paired with an uploaded GPU texture. At 1440p or 4K, this adds tens of megabytes of display buffers.
