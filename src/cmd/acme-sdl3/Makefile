@@ -80,6 +80,19 @@ SDL3_IMAGE_LDFLAGS := $(shell $(PKG_CONFIG) --libs sdl3-image 2>/dev/null || ech
 ifeq ($(USE_X11),1)
 X11_CFLAGS := -DHAVE_X11 $(shell $(PKG_CONFIG) --cflags x11 2>/dev/null)
 X11_LDFLAGS := $(shell $(PKG_CONFIG) --libs x11 2>/dev/null || echo "-lX11")
+# X-Resource extension (optional): lets the embedder learn a window's true
+# kernel PID from the X server (XResQueryClientIds) when the client never
+# sets _NET_WM_PID (e.g. mupdf).  Disabled gracefully when unavailable.
+ifeq ($(shell $(PKG_CONFIG) --exists xres && echo 1 || echo 0),1)
+X11_CFLAGS += -DHAVE_XRES $(shell $(PKG_CONFIG) --cflags xres 2>/dev/null)
+X11_LDFLAGS += $(shell $(PKG_CONFIG) --libs xres 2>/dev/null || echo "-lXRes")
+endif
+# XTest extension (optional): synthesizes real key events (Ctrl+V / Delete)
+# inside the embedded window for Paste.  Disabled gracefully when unavailable.
+ifeq ($(shell $(PKG_CONFIG) --exists xtst && echo 1 || echo 0),1)
+X11_CFLAGS += -DHAVE_XTST $(shell $(PKG_CONFIG) --cflags xtst 2>/dev/null)
+X11_LDFLAGS += $(shell $(PKG_CONFIG) --libs xtst 2>/dev/null || echo "-lXtst")
+endif
 endif
 ifeq ($(USE_WAYLAND),1)
 WAYLAND_PROTOCOLS_DIR := $(shell $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols)

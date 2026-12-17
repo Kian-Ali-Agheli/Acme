@@ -5718,7 +5718,10 @@ ForeignBackend foreign_wayland_backend = {
 	wl_copyframe,
 	wl_notifyfd,
 	wl_pollstatus,
-	wl_getmenu
+	wl_getmenu,
+	wl_paste,
+	wl_get_selection,
+	wl_paste_text
 };
 
 #else /* !HAVE_WAYLAND */
@@ -5733,7 +5736,7 @@ nowl_init(unsigned long long a, void *b, void *c, double d, double e, char *err,
 
 ForeignBackend foreign_wayland_backend = {
 	"wayland", nowl_init, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-	NULL, NULL, NULL, NULL, NULL
+	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
 
 void wl_clipboard_push(const char *utf8, size_t len) { (void)utf8; (void)len; }

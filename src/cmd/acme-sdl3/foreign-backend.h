@@ -27,6 +27,9 @@ struct ForeignBackend
 	/* Returns: 0 = running, 1 = exited cleanly, -1 = failed (fills err) */
 	int	(*pollstatus)(void *handle, char *err, int errsz);
 	void	*(*getmenu)(void *handle);
+	void	(*paste)(void *handle);
+	int	(*getselection)(void *handle, char **out, size_t *outlen);
+	void	(*pastetext)(void *handle, const char *text, size_t len);
 };
 
 extern ForeignBackend foreign_x11_backend;

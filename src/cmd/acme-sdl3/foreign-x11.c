@@ -10,9 +10,20 @@
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
+#include <X11/keysym.h>
+#include <X11/XKBlib.h>
+#ifdef HAVE_XRES
+#include <X11/extensions/XRes.h>
+#endif
+#ifdef HAVE_XTST
+#include <X11/extensions/XTest.h>
+#endif
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <poll.h>
 #include <unistd.h>
+#include <ctype.h>
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -23,6 +34,8 @@
 #define XEMBED_WINDOW_ACTIVATE	1
 #define XEMBED_FOCUS_IN		4
 #define XEMBED_FOCUS_CURRENT	0
+
+#define ACME_CLIP_MAX	(4 * 1024 * 1024)
 
 typedef struct X11Slot X11Slot;
 struct X11Slot
@@ -41,6 +54,16 @@ struct X11Slot
 	char		*last_menu_sig;
 	struct timespec	poke_at;
 	struct timespec	deadline;
+	Window		*snap;		/* pre-spawn + retired windows (kept for re-acquire) */
+	int		nsnap;
+	int		snap_cap;
+	char		*cmdname;	/* lowercase basename of the command */
+	char		*child_class;	/* WM_CLASS of last attached child */
+	Window		last_miss;	/* last unmatched candidate logged (debug) */
+	int		reacquiring;	/* child destroyed; scanning for replacement window */
+	int		scan_over;	/* acquisition scan window elapsed; no more attempts */
+	int		exited;		/* child process has been reaped */
+	struct timespec	exit_at;	/* grace deadline after child process exit */
 	X11Slot		*next;
 };
 
@@ -53,10 +76,86 @@ static Atom		atom_net_client_list;
 static Atom		atom_wm_protocols;
 static Atom		atom_wm_delete_window;
 static Atom		atom_xembed;
+static Atom		atom_xembed_info;
 static Atom		atom_wm_state;
+static Atom		atom_net_wm_window_type;
+static Atom		atom_net_wm_window_type_normal;
 static X11Slot		*x11_slots;
 static int		x11_started;
 static int		x11_debug;
+#ifdef HAVE_XRES
+static int		xres_have;
+#endif
+static Atom		atom_wm_take_focus;
+static Atom		atom_clipboard;
+static Atom		atom_targets;
+static Atom		atom_timestamp;
+static Atom		atom_utf8;
+static Atom		atom_text_utf8;
+static Atom		atom_text_plain;
+static Atom		atom_text;
+static Atom		atom_incr;
+static Atom		atom_acme_prim;
+static Atom		atom_acme_clip;
+static Window		x11_sel_win;
+static int		x11_wake_pipe[2] = { -1, -1 };
+#ifdef HAVE_XTST
+static int		xtst_have;
+#endif
+
+/* Blocking XA_PRIMARY read state (for | and >) */
+static pthread_mutex_t	x11_prim_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t	x11_prim_cond = PTHREAD_COND_INITIALIZER;
+static int		x11_prim_req_id;
+static int		x11_prim_done_id;
+static char		*x11_prim_buf;
+static size_t		x11_prim_len;
+static int		x11_prim_fetching;
+static int		x11_prim_tried_string;
+static int		x11_prim_incr_active;
+static char		*x11_prim_incr_buf;
+static size_t		x11_prim_incr_len, x11_prim_incr_cap;
+static struct timespec	x11_prim_deadline;
+static X11Slot		*x11_prim_slot;
+static Atom		x11_prim_sel;
+static int		x11_prim_copy_state;	/* 0=idle, 1=backup clip, 2=focus->Ctrl+C, 3=wait SelectionClear, 4=fetch clip */
+static struct timespec	x11_prim_copy_at;
+
+/* Paste + non-destructive CLIPBOARD swap state (for Paste, |, <) */
+static X11Slot		*x11_paste_slot;
+static int		x11_paste_req;		/* 1=paste/delete, 2=swap+paste */
+static int		x11_paste_pending;	/* 1=backing up CLIPBOARD, 2=waiting to send keys */
+static int		x11_paste_delete;
+static struct timespec	x11_paste_at;
+static int		x11_focus_hold;
+static struct timespec	x11_focus_hold_until;
+static char		*x11_paste_staged_buf;
+static size_t		x11_paste_staged_len;
+static char		*x11_clip_buf;
+static size_t		x11_clip_len;
+static int		x11_clip_owns;
+static char		*x11_clip_saved_buf;
+static size_t		x11_clip_saved_len;
+static int		x11_clip_saved_valid;
+static int		x11_clip_restore_pending;
+static struct timespec	x11_clip_restore_at;
+static int		x11_clip_fetching;
+static int		x11_clip_tried_string;
+static int		x11_clip_incr_active;
+static char		*x11_clip_incr_buf;
+static size_t		x11_clip_incr_len, x11_clip_incr_cap;
+static struct timespec	x11_clip_fetch_deadline;
+
+static void
+x11_wake(void)
+{
+	char b = 'w';
+
+	if(x11_wake_pipe[1] >= 0){
+		ssize_t r = write(x11_wake_pipe[1], &b, 1);
+		(void)r;
+	}
+}
 
 static int
 x11_ignore_err(Display *dpy, XErrorEvent *ev)
@@ -177,10 +276,58 @@ slot_owns_window(Window w)
 {
 	X11Slot *s;
 
+	if(w != None && w == x11_sel_win)
+		return 1;
 	for(s = x11_slots; s != NULL; s = s->next)
 		if(s->container == w || s->child == w)
 			return 1;
 	return 0;
+}
+
+static int
+window_list_push(Window **v, int *n, int *cap, Window w)
+{
+	if(*n >= *cap){
+		int ncap = *cap > 0 ? *cap * 2 : 64;
+		Window *nv = (Window*)realloc(*v, (size_t)ncap * sizeof *nv);
+
+		if(nv == NULL)
+			return 0;
+		*v = nv;
+		*cap = ncap;
+	}
+	(*v)[(*n)++] = w;
+	return 1;
+}
+
+static int
+in_snapshot_locked(X11Slot *s, Window w)
+{
+	int i;
+
+	if(w == None)
+		return 0;
+	for(i = 0; i < s->nsnap; i++)
+		if(s->snap[i] == w)
+			return 1;
+	return 0;
+}
+
+static void
+x11_free_snapshot_locked(X11Slot *s)
+{
+	free(s->snap);
+	s->snap = NULL;
+	s->nsnap = 0;
+	s->snap_cap = 0;
+}
+
+static void
+snapshot_add_locked(X11Slot *s, Window w)
+{
+	if(w == None || in_snapshot_locked(s, w))
+		return;
+	window_list_push(&s->snap, &s->nsnap, &s->snap_cap, w);
 }
 
 static void
@@ -262,6 +409,127 @@ wait_for_withdraw_locked(Window child)
 	}
 }
 
+static int
+window_list_push_unique(Window **v, int *n, int *cap, Window w)
+{
+	int i;
+
+	for(i = 0; i < *n; i++)
+		if((*v)[i] == w)
+			return 1;
+	return window_list_push(v, n, cap, w);
+}
+
+static int
+x11_is_embeddable(Window w, Atom require_wm_state)
+{
+	XWindowAttributes wa;
+	Atom actual = None;
+	int fmt = 0;
+	unsigned long n = 0, after = 0;
+	unsigned char *data = NULL;
+
+	if(!XGetWindowAttributes(x11_dpy, w, &wa))
+		return 0;
+	if(wa.override_redirect || wa.class != InputOutput)
+		return 0;
+	if(wa.map_state != IsViewable || wa.width <= 1 || wa.height <= 1)
+		return 0;
+
+	if(atom_net_wm_window_type != None
+	&& XGetWindowProperty(x11_dpy, w, atom_net_wm_window_type, 0, 8, False,
+		XA_ATOM, &actual, &fmt, &n, &after, &data) == Success && data != NULL){
+		int is_normal = 0;
+		Atom *atoms = (Atom*)data;
+		unsigned long i;
+
+		for(i = 0; i < n; i++){
+			if(atoms[i] == atom_net_wm_window_type_normal)
+				is_normal = 1;
+		}
+		XFree(data);
+		if(n > 0 && !is_normal)
+			return 0;
+	}
+
+	if(require_wm_state != None && get_wm_state_locked(w) < 0)
+		return 0;
+	return 1;
+}
+
+static void
+scan_tree_windows_locked(Window root, Window **v, int *n, int *cap,
+	Atom require, int depth)
+{
+	Window rroot, rparent, *children = NULL;
+	unsigned int nchildren = 0, i;
+
+	if(depth > 8)
+		return;
+	if(!XQueryTree(x11_dpy, root, &rroot, &rparent, &children, &nchildren))
+		return;
+	for(i = 0; i < nchildren; i++){
+		Window w = children[i];
+		XWindowAttributes wa;
+
+		if(w == x11_host || slot_owns_window(w))
+			continue;
+		if(!XGetWindowAttributes(x11_dpy, w, &wa))
+			continue;
+		if(wa.override_redirect || wa.map_state == IsUnmapped)
+			continue;
+		if(x11_is_embeddable(w, require)){
+			if(!window_list_push_unique(v, n, cap, w))
+				break;
+		}else
+			scan_tree_windows_locked(w, v, n, cap, require, depth + 1);
+	}
+	if(children != NULL)
+		XFree(children);
+}
+
+static int
+collect_windows_locked(Window **out)
+{
+	Window root = DefaultRootWindow(x11_dpy);
+	Window *v = NULL;
+	int n = 0, cap = 0;
+	Atom actual_type;
+	int actual_fmt;
+	unsigned long nitems = 0, bytes_after = 0;
+	unsigned char *prop = NULL;
+	unsigned long j;
+
+	*out = NULL;
+	if(atom_net_client_list != None
+	&& XGetWindowProperty(x11_dpy, root, atom_net_client_list, 0, 4096, False,
+		XA_WINDOW, &actual_type, &actual_fmt, &nitems, &bytes_after, &prop) == Success
+	&& prop != NULL && actual_fmt == 32){
+		Window *list = (Window*)prop;
+
+		for(j = 0; j < nitems; j++){
+			Window w = list[j];
+
+			if(w == x11_host || slot_owns_window(w))
+				continue;
+			if(x11_is_embeddable(w, atom_wm_state))
+				window_list_push_unique(&v, &n, &cap, w);
+		}
+		XFree(prop);
+	}
+	/* Also walk the WM tree requiring WM_STATE so clients omitted from
+	 * (or lagging behind) _NET_CLIENT_LIST are still found. */
+	scan_tree_windows_locked(root, &v, &n, &cap, atom_wm_state, 0);
+	if(v != NULL){
+		*out = v;
+		return n;
+	}
+	/* Bare X server with no WM setting WM_STATE */
+	scan_tree_windows_locked(root, &v, &n, &cap, None, 0);
+	*out = v;
+	return n;
+}
+
 static void
 send_configure_and_expose_locked(Window dst, int w, int h)
 {
@@ -292,18 +560,57 @@ send_configure_and_expose_locked(Window dst, int w, int h)
 	XSendEvent(x11_dpy, dst, False, ExposureMask, &ev);
 }
 
+typedef struct X11MenuAtoms X11MenuAtoms;
+struct X11MenuAtoms
+{
+	Atom	kde_service;
+	Atom	kde_path;
+	Atom	gtk_bus;
+	Atom	gtk_menubar;
+	Atom	gtk_appmenu;
+	Atom	gtk_win;
+	Atom	gtk_app;
+	Atom	client_leader;
+};
+
+static X11MenuAtoms x11_matoms;
+
+static void x11_inspect_window_menu(Display*, X11Slot*, const X11MenuAtoms*, Window);
+
 static void
 attach_child_locked(X11Slot *s, Window child, int do_reparent)
 {
 	int sx, sy, sw, sh;
 
+	s->reacquiring = 0;
+	s->scan_over = 0;
+	{
+		XClassHint ch;
+
+		memset(&ch, 0, sizeof ch);
+		if(XGetClassHint(x11_dpy, child, &ch)){
+			const char *cls = (ch.res_class && ch.res_class[0])
+				? ch.res_class : ch.res_name;
+			if(cls != NULL && cls[0] != '\0'){
+				free(s->child_class);
+				s->child_class = strdup(cls);
+			}
+			if(ch.res_name != NULL)
+				XFree(ch.res_name);
+			if(ch.res_class != NULL)
+				XFree(ch.res_class);
+		}
+	}
+
 	s->child = child;
 	scale_rect(s->x, s->y, s->w, s->h, &sx, &sy, &sw, &sh);
 	if(x11_debug)
-		fprintf(stderr, "foreign-x11: attach child=0x%lx -> container=0x%lx reparent=%d geom=%dx%d\n",
-			(unsigned long)child, (unsigned long)s->container, do_reparent, sw, sh);
+		fprintf(stderr, "foreign-x11: attach child=0x%lx -> container=0x%lx reparent=%d geom=%dx%d cmd=%s cls=%s\n",
+			(unsigned long)child, (unsigned long)s->container, do_reparent, sw, sh,
+			s->cmdname ? s->cmdname : "-",
+			s->child_class ? s->child_class : "-");
 
-	XSelectInput(x11_dpy, child, StructureNotifyMask);
+	XSelectInput(x11_dpy, child, StructureNotifyMask | PropertyChangeMask);
 	XSetWindowBorderWidth(x11_dpy, child, 0);
 	if(do_reparent){
 		wait_for_withdraw_locked(child);
@@ -330,6 +637,10 @@ attach_child_locked(X11Slot *s, Window child, int do_reparent)
 
 	send_xembed(child, XEMBED_EMBEDDED_NOTIFY, 0, (long)s->container, XEMBED_VERSION);
 	send_xembed(child, XEMBED_WINDOW_ACTIVATE, 0, 0, 0);
+	/* Inspect menus immediately so re-attached windows do not rely on
+	 * catching a post-attach MapNotify */
+	if(s->menu_win == 0)
+		x11_inspect_window_menu(x11_dpy, s, &x11_matoms, child);
 	XFlush(x11_dpy);
 
 	s->poke_pending = 1;
@@ -337,85 +648,54 @@ attach_child_locked(X11Slot *s, Window child, int do_reparent)
 	timespec_add_ms(&s->poke_at, 150);
 }
 
-static Window
-find_window_for_pid_locked(pid_t target_pid)
-{
-	Window root = DefaultRootWindow(x11_dpy);
-	Window rroot, rparent, *children = NULL;
-	unsigned int nchildren = 0, i;
-	Atom actual_type;
-	int actual_fmt;
-	unsigned long nitems = 0, bytes_after = 0;
-	unsigned char *prop = NULL;
-	Window found = None;
-
-	/* First try EWMH _NET_CLIENT_LIST (fast, skips WM frames) */
-	if(atom_net_client_list != None
-	&& XGetWindowProperty(x11_dpy, root, atom_net_client_list, 0, 4096, False,
-		XA_WINDOW, &actual_type, &actual_fmt, &nitems, &bytes_after, &prop) == Success
-	&& prop != NULL && actual_fmt == 32){
-		Window *list = (Window*)prop;
-		for(unsigned long j = 0; j < nitems; j++){
-			Window w = list[j];
-			if(w == x11_host || slot_owns_window(w))
-				continue;
-			if(is_pid_descendant(window_pid(w), target_pid)){
-				found = w;
-				break;
-			}
-		}
-		XFree(prop);
-		if(found != None)
-			return found;
-	}
-
-	/* Fallback: scan root's direct children (for minimal/no-EWMH WMs) */
-	if(XQueryTree(x11_dpy, root, &rroot, &rparent, &children, &nchildren)){
-		for(i = 0; i < nchildren; i++){
-			Window w = children[i];
-			XWindowAttributes wa;
-			if(w == x11_host || slot_owns_window(w))
-				continue;
-			if(!XGetWindowAttributes(x11_dpy, w, &wa))
-				continue;
-			if(wa.override_redirect || wa.map_state != IsViewable)
-				continue;
-			if(is_pid_descendant(window_pid(w), target_pid)){
-				found = w;
-				break;
-			}
-		}
-		if(children != NULL)
-			XFree(children);
-	}
-	return found;
-}
-
 static void
 focus_slot_locked(X11Slot *s)
 {
+	Atom *protos = NULL;
+	int n = 0, i, wants_take = 0;
+
 	if(s == NULL || s->child == None || !s->visible)
 		return;
 	XSetInputFocus(x11_dpy, s->child, RevertToParent, CurrentTime);
-	send_xembed(s->child, XEMBED_WINDOW_ACTIVATE, 0, 0, 0);
-	send_xembed(s->child, XEMBED_FOCUS_IN, XEMBED_FOCUS_CURRENT, 0, 0);
+	if(atom_wm_take_focus != None
+	&& XGetWMProtocols(x11_dpy, s->child, &protos, &n) && protos != NULL){
+		for(i = 0; i < n; i++){
+			if(protos[i] == atom_wm_take_focus){
+				wants_take = 1;
+				break;
+			}
+		}
+		XFree(protos);
+	}
+	if(wants_take && atom_wm_protocols != None){
+		XEvent cm;
+
+		memset(&cm, 0, sizeof cm);
+		cm.xclient.type = ClientMessage;
+		cm.xclient.window = s->child;
+		cm.xclient.message_type = atom_wm_protocols;
+		cm.xclient.format = 32;
+		cm.xclient.data.l[0] = (long)atom_wm_take_focus;
+		cm.xclient.data.l[1] = CurrentTime;
+		XSendEvent(x11_dpy, s->child, False, NoEventMask, &cm);
+	}
+	{
+		Atom actual = None;
+		int fmt = 0;
+		unsigned long nitems = 0, after = 0;
+		unsigned char *prop = NULL;
+		if(atom_xembed_info != None
+		&& XGetWindowProperty(x11_dpy, s->child, atom_xembed_info, 0, 2, False,
+			AnyPropertyType, &actual, &fmt, &nitems, &after, &prop) == Success
+		&& actual != None){
+			send_xembed(s->child, XEMBED_WINDOW_ACTIVATE, 0, 0, 0);
+			send_xembed(s->child, XEMBED_FOCUS_IN, XEMBED_FOCUS_CURRENT, 0, 0);
+		}
+		if(prop != NULL)
+			XFree(prop);
+	}
 	XFlush(x11_dpy);
 }
-
-typedef struct X11MenuAtoms X11MenuAtoms;
-struct X11MenuAtoms
-{
-	Atom	kde_service;
-	Atom	kde_path;
-	Atom	gtk_bus;
-	Atom	gtk_menubar;
-	Atom	gtk_appmenu;
-	Atom	gtk_win;
-	Atom	gtk_app;
-	Atom	client_leader;
-};
-
-static X11MenuAtoms x11_matoms;
 
 static void
 x11_init_menu_atoms(Display *dpy, X11MenuAtoms *a)
@@ -560,18 +840,760 @@ x11_inspect_window_menu(Display *dpy, X11Slot *slot,
 	}
 }
 
+static int
+class_token_matches(const char *cls, const char *name)
+{
+	size_t clen, nlen;
+
+	if(cls == NULL || cls[0] == '\0' || name == NULL || name[0] == '\0')
+		return 0;
+	if(strcasestr(cls, name) != NULL)
+		return 1;
+	/* Also match suffixed binaries like "mupdf-x11" / "firefox-esr" against
+	 * WM_CLASS "mupdf" / "firefox". */
+	clen = strlen(cls);
+	nlen = strlen(name);
+	if(nlen > clen && strncasecmp(name, cls, clen) == 0
+	&& (name[clen] == '-' || name[clen] == '_' || name[clen] == '.'))
+		return 1;
+	return 0;
+}
+
+static int
+wm_class_matches(Window w, const char *name)
+{
+	XClassHint ch;
+	int m = 0;
+
+	if(name == NULL || name[0] == '\0')
+		return 0;
+	memset(&ch, 0, sizeof ch);
+	if(!XGetClassHint(x11_dpy, w, &ch))
+		return 0;
+	if(class_token_matches(ch.res_name, name)
+	|| class_token_matches(ch.res_class, name))
+		m = 1;
+	if(ch.res_name != NULL)
+		XFree(ch.res_name);
+	if(ch.res_class != NULL)
+		XFree(ch.res_class);
+	return m;
+}
+
+#ifdef HAVE_XRES
+static Window
+xres_find_by_pid_locked(X11Slot *s, Window *list, int n, pid_t target)
+{
+	int i;
+
+	if(!xres_have || target <= 0 || n <= 0)
+		return None;
+	for(i = 0; i < n; i++){
+		XResClientIdSpec spec;
+		XResClientIdValue *ids = NULL;
+		long nids = 0, j;
+		Window found = None;
+
+		if(in_snapshot_locked(s, list[i]))
+			continue;
+		spec.client = list[i];
+		spec.mask = XRES_CLIENT_ID_PID_MASK;
+		if(XResQueryClientIds(x11_dpy, 1, &spec, &nids, &ids) != Success
+		|| ids == NULL)
+			continue;
+		for(j = 0; j < nids; j++){
+			pid_t p;
+
+			if(XResGetClientIdType(&ids[j]) != XRES_CLIENT_ID_PID)
+				continue;
+			p = XResGetClientPid(&ids[j]);
+			if(p > 0 && is_pid_descendant(p, target)){
+				/* Return the actual Window XID, not ids[j].spec.client
+				 * (which XRes normalizes to the client resource_base). */
+				found = list[i];
+				break;
+			}
+		}
+		XResClientIdsDestroy(nids, ids);
+		if(found != None)
+			return found;
+	}
+	return None;
+}
+#endif /* HAVE_XRES */
+
+static Window
+find_spawn_window_locked(X11Slot *s)
+{
+	Window *list = NULL;
+	int n, i;
+	Window found = None;
+
+	n = collect_windows_locked(&list);
+	if(list == NULL)
+		return None;
+
+	/* Stage 1: _NET_WM_PID ancestry */
+	for(i = 0; i < n; i++){
+		pid_t wpid;
+
+		if(in_snapshot_locked(s, list[i]))
+			continue;
+		wpid = window_pid(list[i]);
+		if(wpid > 0 && is_pid_descendant(wpid, s->pid)){
+			found = list[i];
+			if(x11_debug)
+				fprintf(stderr, "foreign-x11: stage 1 pid match 0x%lx (pid %d)\n",
+					(unsigned long)found, (int)wpid);
+			goto out;
+		}
+	}
+
+#ifdef HAVE_XRES
+	/* Stage 2: kernel PID via XRes (handles mupdf when libXRes is available) */
+	found = xres_find_by_pid_locked(s, list, n, s->pid);
+	if(found != None){
+		if(x11_debug)
+			fprintf(stderr, "foreign-x11: stage 2 XRes match 0x%lx\n",
+				(unsigned long)found);
+		goto out;
+	}
+#endif
+
+	/* Stage 3a: new-window diff matching command name or prior child's WM_CLASS */
+	for(i = 0; i < n; i++){
+		Window w = list[i];
+
+		if(in_snapshot_locked(s, w))
+			continue;
+		if(wm_class_matches(w, s->cmdname)
+		|| wm_class_matches(w, s->child_class)){
+			found = w;
+			if(x11_debug)
+				fprintf(stderr, "foreign-x11: stage 3a class match 0x%lx (cmd=%s prev=%s)\n",
+					(unsigned long)found,
+					s->cmdname ? s->cmdname : "-",
+					s->child_class ? s->child_class : "-");
+			goto out;
+		}
+	}
+
+	/* Stage 3b: initial spawn only — allow a newly mapped window with no
+	 * _NET_WM_PID even if its WM_CLASS doesn't match the binary name */
+	if(!s->reacquiring){
+		for(i = 0; i < n; i++){
+			Window w = list[i];
+
+			if(in_snapshot_locked(s, w))
+				continue;
+			if(window_pid(w) == 0){
+				found = w;
+				if(x11_debug)
+					fprintf(stderr, "foreign-x11: stage 3b pidless new-window match 0x%lx\n",
+						(unsigned long)found);
+				break;
+			}
+		}
+	}
+
+	if(found == None && x11_debug){
+		for(i = 0; i < n; i++){
+			Window w = list[i];
+			XClassHint ch;
+
+			if(in_snapshot_locked(s, w) || w == s->last_miss)
+				continue;
+			s->last_miss = w;
+			memset(&ch, 0, sizeof ch);
+			XGetClassHint(x11_dpy, w, &ch);
+			fprintf(stderr, "foreign-x11: unmatched candidate 0x%lx pid=%d class=(%s,%s) want=(%s,%s)\n",
+				(unsigned long)w, (int)window_pid(w),
+				ch.res_name ? ch.res_name : "-",
+				ch.res_class ? ch.res_class : "-",
+				s->cmdname ? s->cmdname : "-",
+				s->child_class ? s->child_class : "-");
+			if(ch.res_name != NULL) XFree(ch.res_name);
+			if(ch.res_class != NULL) XFree(ch.res_class);
+		}
+	}
+out:
+	free(list);
+	return found;
+}
+
+static void
+x11_complete_primary(const char *data, size_t len)
+{
+	char *copy = NULL;
+
+	if(data != NULL && len > 0){
+		if(len > ACME_CLIP_MAX)
+			len = ACME_CLIP_MAX;
+		copy = (char*)malloc(len + 1);
+		if(copy != NULL){
+			memcpy(copy, data, len);
+			copy[len] = '\0';
+		}else
+			len = 0;
+	}else
+		len = 0;
+
+	pthread_mutex_lock(&x11_prim_mu);
+	free(x11_prim_buf);
+	x11_prim_buf = copy;
+	x11_prim_len = len;
+	x11_prim_done_id = x11_prim_req_id;
+	pthread_cond_broadcast(&x11_prim_cond);
+	pthread_mutex_unlock(&x11_prim_mu);
+}
+
+static void
+x11_append_incr(char **buf, size_t *len, size_t *cap, const unsigned char *data, size_t add)
+{
+	if(*len + add > ACME_CLIP_MAX)
+		add = (*len < ACME_CLIP_MAX) ? (ACME_CLIP_MAX - *len) : 0;
+	if(add == 0)
+		return;
+	if(*len + add + 1 > *cap){
+		size_t ncap = *cap ? *cap * 2 : 65536;
+		char *nb;
+		while(ncap < *len + add + 1)
+			ncap *= 2;
+		nb = (char*)realloc(*buf, ncap);
+		if(nb == NULL)
+			return;
+		*buf = nb;
+		*cap = ncap;
+	}
+	memcpy(*buf + *len, data, add);
+	*len += add;
+	(*buf)[*len] = '\0';
+}
+
+#ifdef HAVE_XTST
+static int
+slot_is_terminal_locked(X11Slot *s)
+{
+	static const char *terms[] = {
+		"xterm", "urxvt", "rxvt", "st-256color", "st", "alacritty",
+		"kitty", "foot", "wezterm", "konsole", "gnome-terminal",
+		"xfce4-terminal", "tilix", "terminator", "sakura", "ghostty",
+		NULL
+	};
+	XClassHint ch;
+	int is_term = 0, i;
+
+	if(s == NULL || s->child == None)
+		return 0;
+	memset(&ch, 0, sizeof ch);
+	if(!XGetClassHint(x11_dpy, s->child, &ch))
+		return 0;
+	for(i = 0; terms[i] != NULL; i++){
+		if((ch.res_name != NULL && strcasecmp(ch.res_name, terms[i]) == 0)
+		|| (ch.res_class != NULL && strcasecmp(ch.res_class, terms[i]) == 0)){
+			is_term = 1;
+			break;
+		}
+	}
+	if(ch.res_name != NULL)
+		XFree(ch.res_name);
+	if(ch.res_class != NULL)
+		XFree(ch.res_class);
+	return is_term;
+}
+#endif /* HAVE_XTST */
+
+static void
+x11_clip_restore_now_locked(void)
+{
+	x11_clip_restore_pending = 0;
+	if(!x11_clip_saved_valid)
+		return;
+	free(x11_clip_buf);
+	x11_clip_buf = x11_clip_saved_buf;
+	x11_clip_len = x11_clip_saved_len;
+	x11_clip_saved_buf = NULL;
+	x11_clip_saved_len = 0;
+	x11_clip_saved_valid = 0;
+	XSetSelectionOwner(x11_dpy, atom_clipboard, x11_sel_win, CurrentTime);
+	x11_clip_owns = (XGetSelectionOwner(x11_dpy, atom_clipboard) == x11_sel_win);
+	XFlush(x11_dpy);
+}
+
+static void
+x11_prim_begin_fetch_locked(Atom selection, Atom target)
+{
+	if(x11_sel_win == None || XGetSelectionOwner(x11_dpy, selection) == None){
+		x11_prim_fetching = 0;
+		if(x11_prim_copy_state == 4){
+			x11_prim_copy_state = 0;
+			x11_clip_restore_now_locked();
+		}
+		x11_complete_primary(NULL, 0);
+		return;
+	}
+	x11_prim_sel = selection;
+	x11_prim_fetching = 1;
+	x11_prim_incr_active = 0;
+	x11_prim_incr_len = 0;
+	clock_gettime(CLOCK_MONOTONIC, &x11_prim_deadline);
+	timespec_add_ms(&x11_prim_deadline, 350);
+	XDeleteProperty(x11_dpy, x11_sel_win, atom_acme_prim);
+	XConvertSelection(x11_dpy, selection, target, atom_acme_prim,
+		x11_sel_win, CurrentTime);
+	XFlush(x11_dpy);
+}
+
+static void
+x11_prim_start_copy_locked(const struct timespec *now)
+{
+	if(x11_prim_slot == NULL || x11_prim_slot->child == None){
+		x11_prim_copy_state = 0;
+		x11_clip_restore_now_locked();
+		x11_complete_primary(NULL, 0);
+		return;
+	}
+	/* Claim CLIPBOARD with an empty sentinel so the app's Ctrl+C triggers SelectionClear */
+	free(x11_clip_buf);
+	x11_clip_buf = NULL;
+	x11_clip_len = 0;
+	XSetSelectionOwner(x11_dpy, atom_clipboard, x11_sel_win, CurrentTime);
+	x11_clip_owns = (XGetSelectionOwner(x11_dpy, atom_clipboard) == x11_sel_win);
+	focus_slot_locked(x11_prim_slot);
+	XSync(x11_dpy, False);
+	x11_prim_copy_state = 2;
+	x11_prim_copy_at = *now;
+	timespec_add_ms(&x11_prim_copy_at, 80);
+}
+
+static void
+x11_prim_finish_fetch_locked(const char *data, size_t len)
+{
+	x11_prim_fetching = 0;
+	x11_prim_tried_string = 0;
+	x11_prim_incr_active = 0;
+	if(x11_prim_copy_state == 4){
+		x11_prim_copy_state = 0;
+		x11_clip_restore_now_locked();
+	}
+	if(x11_debug)
+		fprintf(stderr, "foreign-x11: get_selection done len=%zu\n", len);
+	x11_complete_primary(data, len);
+}
+
+static void
+x11_prim_handle_notify_locked(XSelectionEvent *sev)
+{
+	Atom actual_type = None;
+	int actual_format = 0;
+	unsigned long nitems = 0, bytes_after = 0;
+	unsigned char *data = NULL;
+
+	if(sev->property == None){
+		if(!x11_prim_tried_string){
+			x11_prim_tried_string = 1;
+			x11_prim_begin_fetch_locked(x11_prim_sel, XA_STRING);
+		}else{
+			x11_prim_finish_fetch_locked(NULL, 0);
+		}
+		return;
+	}
+	if(XGetWindowProperty(x11_dpy, x11_sel_win, sev->property, 0, ACME_CLIP_MAX / 4,
+		True, AnyPropertyType, &actual_type, &actual_format,
+		&nitems, &bytes_after, &data) != Success){
+		x11_prim_finish_fetch_locked(NULL, 0);
+		return;
+	}
+	if(actual_type == atom_incr){
+		x11_prim_incr_active = 1;
+		x11_prim_incr_len = 0;
+		if(data != NULL)
+			XFree(data);
+		return;
+	}
+	if(actual_format == 8 && nitems > 0 && data != NULL)
+		x11_prim_finish_fetch_locked((const char*)data, (size_t)nitems);
+	else
+		x11_prim_finish_fetch_locked(NULL, 0);
+	if(data != NULL)
+		XFree(data);
+}
+
+static void
+x11_prim_handle_incr_locked(void)
+{
+	Atom actual_type = None;
+	int actual_format = 0;
+	unsigned long nitems = 0, bytes_after = 0;
+	unsigned char *data = NULL;
+
+	if(!x11_prim_incr_active)
+		return;
+	if(XGetWindowProperty(x11_dpy, x11_sel_win, atom_acme_prim, 0, ACME_CLIP_MAX / 4,
+		True, AnyPropertyType, &actual_type, &actual_format,
+		&nitems, &bytes_after, &data) != Success)
+		return;
+	if(nitems == 0){
+		x11_prim_finish_fetch_locked(x11_prim_incr_buf, x11_prim_incr_len);
+	}else if(actual_format == 8 && data != NULL){
+		x11_append_incr(&x11_prim_incr_buf, &x11_prim_incr_len, &x11_prim_incr_cap,
+			data, (size_t)nitems);
+	}
+	if(data != NULL)
+		XFree(data);
+}
+
+static void
+x11_send_key_locked(KeySym ks, int with_ctrl)
+{
+#ifdef HAVE_XTST
+	static const unsigned int bad_mods =
+		ShiftMask | ControlMask | Mod1Mask | Mod3Mask | Mod4Mask | Mod5Mask;
+	static const int bad_rows[6] = {
+		ShiftMapIndex, ControlMapIndex, Mod1MapIndex,
+		Mod3MapIndex, Mod4MapIndex, Mod5MapIndex
+	};
+	Window qr = None, qc = None;
+	int rx = 0, ry = 0, wx = 0, wy = 0;
+	unsigned int qmask = 0;
+	XkbStateRec xst;
+	int have_xkb;
+	unsigned int bad_latched = 0, bad_locked = 0;
+	int cleared_any = 0;
+	KeyCode kc_key;
+
+	if(!xtst_have)
+		return;
+
+	memset(&xst, 0, sizeof xst);
+	have_xkb = (XkbGetState(x11_dpy, XkbUseCoreKbd, &xst) == Success);
+	XQueryPointer(x11_dpy, DefaultRootWindow(x11_dpy),
+		&qr, &qc, &rx, &ry, &wx, &wy, &qmask);
+
+	if((qmask & bad_mods) != 0 || (have_xkb && ((xst.mods & bad_mods) != 0))){
+		char keys[32];
+		XModifierKeymap *map;
+
+		XQueryKeymap(x11_dpy, keys);
+		map = XGetModifierMapping(x11_dpy);
+		if(map != NULL){
+			int r, k;
+			for(r = 0; r < 6; r++){
+				int row = bad_rows[r];
+				for(k = 0; k < map->max_keypermod; k++){
+					unsigned int kc = map->modifiermap[row * map->max_keypermod + k];
+					if(kc != 0 && kc < 256
+					&& ((unsigned char)keys[kc >> 3] & (1u << (kc & 7)))){
+						XTestFakeKeyEvent(x11_dpy, (KeyCode)kc, False, CurrentTime);
+						cleared_any = 1;
+					}
+				}
+			}
+			XFreeModifiermap(map);
+		}
+		if(have_xkb){
+			bad_latched = xst.latched_mods & bad_mods;
+			bad_locked  = xst.locked_mods  & bad_mods;
+			if(bad_latched){
+				XkbLatchModifiers(x11_dpy, XkbUseCoreKbd, bad_latched, 0);
+				cleared_any = 1;
+			}
+			if(bad_locked){
+				XkbLockModifiers(x11_dpy, XkbUseCoreKbd, bad_locked, 0);
+				cleared_any = 1;
+			}
+		}
+		if(cleared_any){
+			XSync(x11_dpy, False);
+			usleep(10000);
+		}
+	}
+
+	kc_key = XKeysymToKeycode(x11_dpy, ks);
+	if(kc_key != 0){
+		if(with_ctrl){
+			KeyCode kc_ctrl = XKeysymToKeycode(x11_dpy, XK_Control_L);
+			if(kc_ctrl == 0)
+				kc_ctrl = XKeysymToKeycode(x11_dpy, XK_Control_R);
+			if(kc_ctrl != 0){
+				XTestFakeKeyEvent(x11_dpy, kc_ctrl, True, CurrentTime);
+				XSync(x11_dpy, False);
+				usleep(15000);
+				XTestFakeKeyEvent(x11_dpy, kc_key, True, CurrentTime);
+				XSync(x11_dpy, False);
+				usleep(20000);
+				XTestFakeKeyEvent(x11_dpy, kc_key, False, CurrentTime);
+				XSync(x11_dpy, False);
+				usleep(15000);
+				XTestFakeKeyEvent(x11_dpy, kc_ctrl, False, CurrentTime);
+				XSync(x11_dpy, False);
+			}
+		}else{
+			XTestFakeKeyEvent(x11_dpy, kc_key, True, CurrentTime);
+			XSync(x11_dpy, False);
+			usleep(20000);
+			XTestFakeKeyEvent(x11_dpy, kc_key, False, CurrentTime);
+			XSync(x11_dpy, False);
+		}
+	}
+
+	if(bad_locked){
+		XkbLockModifiers(x11_dpy, XkbUseCoreKbd, bad_locked, bad_locked);
+		XSync(x11_dpy, False);
+	}
+#else
+	(void)ks;
+	(void)with_ctrl;
+#endif
+}
+
+static void
+x11_send_paste_keys_locked(int delete_mode)
+{
+	x11_send_key_locked(delete_mode ? XK_Delete : XK_v, !delete_mode);
+}
+
+static void
+x11_commit_staged_paste_locked(const struct timespec *now)
+{
+	if(x11_paste_slot == NULL || x11_paste_slot->child == None
+	|| x11_paste_staged_buf == NULL || x11_paste_staged_len == 0){
+		free(x11_paste_staged_buf);
+		x11_paste_staged_buf = NULL;
+		x11_paste_staged_len = 0;
+		x11_paste_pending = 0;
+		return;
+	}
+	free(x11_clip_buf);
+	x11_clip_buf = x11_paste_staged_buf;
+	x11_clip_len = x11_paste_staged_len;
+	x11_paste_staged_buf = NULL;
+	x11_paste_staged_len = 0;
+
+	XSetSelectionOwner(x11_dpy, atom_clipboard, x11_sel_win, CurrentTime);
+	x11_clip_owns = (XGetSelectionOwner(x11_dpy, atom_clipboard) == x11_sel_win);
+	focus_slot_locked(x11_paste_slot);
+	XSync(x11_dpy, False);
+
+	x11_paste_pending = 2;
+	x11_paste_at = *now;
+	timespec_add_ms(&x11_paste_at, 120);
+
+	if(x11_clip_saved_valid){
+		x11_clip_restore_pending = 1;
+		x11_clip_restore_at = *now;
+		timespec_add_ms(&x11_clip_restore_at, 700);
+	}
+}
+
+static void
+x11_clip_save_backup_locked(const char *data, size_t len)
+{
+	if(x11_clip_saved_valid || data == NULL || len == 0)
+		return;
+	if(len > ACME_CLIP_MAX)
+		len = ACME_CLIP_MAX;
+	x11_clip_saved_buf = (char*)malloc(len + 1);
+	if(x11_clip_saved_buf == NULL)
+		return;
+	memcpy(x11_clip_saved_buf, data, len);
+	x11_clip_saved_buf[len] = '\0';
+	x11_clip_saved_len = len;
+	x11_clip_saved_valid = 1;
+}
+
+static void
+x11_clip_begin_fetch_locked(Atom target)
+{
+	x11_clip_fetching = 1;
+	x11_clip_incr_active = 0;
+	x11_clip_incr_len = 0;
+	XDeleteProperty(x11_dpy, x11_sel_win, atom_acme_clip);
+	XConvertSelection(x11_dpy, atom_clipboard, target, atom_acme_clip,
+		x11_sel_win, CurrentTime);
+	XFlush(x11_dpy);
+}
+
+static void
+x11_clip_handle_request_locked(XSelectionRequestEvent *req)
+{
+	XEvent reply;
+	Atom prop = (req->property != None) ? req->property : req->target;
+
+	memset(&reply, 0, sizeof reply);
+	reply.xselection.type      = SelectionNotify;
+	reply.xselection.display   = req->display;
+	reply.xselection.requestor = req->requestor;
+	reply.xselection.selection = req->selection;
+	reply.xselection.target    = req->target;
+	reply.xselection.time      = req->time;
+	reply.xselection.property  = None;
+
+	if(req->selection == atom_clipboard && x11_clip_owns && x11_clip_buf != NULL){
+		if(req->target == atom_targets){
+			Atom list[7] = {
+				atom_targets, atom_timestamp, atom_utf8,
+				atom_text_utf8, atom_text_plain, XA_STRING, atom_text
+			};
+			XChangeProperty(x11_dpy, req->requestor, prop, XA_ATOM, 32,
+				PropModeReplace, (unsigned char*)list, 7);
+			reply.xselection.property = prop;
+		}else if(req->target == atom_timestamp){
+			unsigned long ts = 0;
+			XChangeProperty(x11_dpy, req->requestor, prop, XA_INTEGER, 32,
+				PropModeReplace, (unsigned char*)&ts, 1);
+			reply.xselection.property = prop;
+		}else if(req->target == atom_utf8 || req->target == atom_text_utf8
+		      || req->target == atom_text_plain || req->target == XA_STRING
+		      || req->target == atom_text){
+			long maxreq = XExtendedMaxRequestSize(x11_dpy);
+			size_t maxb = (maxreq > 0 ? (size_t)maxreq : (size_t)XMaxRequestSize(x11_dpy)) * 4;
+			size_t n = x11_clip_len;
+			if(maxb > 4096 && n > maxb - 4096)
+				n = maxb - 4096;
+			XChangeProperty(x11_dpy, req->requestor, prop, req->target, 8,
+				PropModeReplace, (unsigned char*)x11_clip_buf, (int)n);
+			reply.xselection.property = prop;
+		}
+	}
+	if(x11_debug){
+		char *tname = XGetAtomName(x11_dpy, req->target);
+		fprintf(stderr, "foreign-x11: SelectionRequest req=0x%lx target=%lu(%s) prop=%lu owns=%d\n",
+			(unsigned long)req->requestor, (unsigned long)req->target,
+			tname ? tname : "?", (unsigned long)reply.xselection.property, x11_clip_owns);
+		if(tname != NULL)
+			XFree(tname);
+	}
+	XSendEvent(x11_dpy, req->requestor, False, 0, &reply);
+	XFlush(x11_dpy);
+}
+
+static void
+x11_clip_handle_notify_locked(XSelectionEvent *sev)
+{
+	Atom actual_type = None;
+	int actual_format = 0;
+	unsigned long nitems = 0, bytes_after = 0;
+	unsigned char *data = NULL;
+	struct timespec now;
+
+	if(!x11_clip_fetching)
+		return;
+	if(sev->property == None){
+		if(!x11_clip_tried_string){
+			x11_clip_tried_string = 1;
+			x11_clip_begin_fetch_locked(XA_STRING);
+			return;
+		}
+		x11_clip_fetching = 0;
+		x11_clip_tried_string = 0;
+		if(x11_paste_pending == 1){
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			x11_commit_staged_paste_locked(&now);
+		}else if(x11_prim_copy_state == 1){
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			x11_prim_start_copy_locked(&now);
+		}
+		return;
+	}
+	if(XGetWindowProperty(x11_dpy, x11_sel_win, sev->property, 0, ACME_CLIP_MAX / 4,
+		True, AnyPropertyType, &actual_type, &actual_format,
+		&nitems, &bytes_after, &data) != Success){
+		x11_clip_fetching = 0;
+		if(x11_paste_pending == 1){
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			x11_commit_staged_paste_locked(&now);
+		}else if(x11_prim_copy_state == 1){
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			x11_prim_start_copy_locked(&now);
+		}
+		return;
+	}
+	if(actual_type == atom_incr){
+		x11_clip_incr_active = 1;
+		x11_clip_incr_len = 0;
+		if(data != NULL)
+			XFree(data);
+		return;
+	}
+	x11_clip_fetching = 0;
+	x11_clip_tried_string = 0;
+	if(actual_format == 8 && nitems > 0 && data != NULL)
+		x11_clip_save_backup_locked((const char*)data, (size_t)nitems);
+	if(data != NULL)
+		XFree(data);
+	if(x11_paste_pending == 1){
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		x11_commit_staged_paste_locked(&now);
+	}else if(x11_prim_copy_state == 1){
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		x11_prim_start_copy_locked(&now);
+	}
+}
+
+static void
+x11_clip_handle_incr_locked(void)
+{
+	Atom actual_type = None;
+	int actual_format = 0;
+	unsigned long nitems = 0, bytes_after = 0;
+	unsigned char *data = NULL;
+
+	if(!x11_clip_incr_active)
+		return;
+	if(XGetWindowProperty(x11_dpy, x11_sel_win, atom_acme_clip, 0, ACME_CLIP_MAX / 4,
+		True, AnyPropertyType, &actual_type, &actual_format,
+		&nitems, &bytes_after, &data) != Success)
+		return;
+	if(nitems == 0){
+		struct timespec now;
+		x11_clip_incr_active = 0;
+		x11_clip_fetching = 0;
+		x11_clip_save_backup_locked(x11_clip_incr_buf, x11_clip_incr_len);
+		if(x11_paste_pending == 1){
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			x11_commit_staged_paste_locked(&now);
+		}else if(x11_prim_copy_state == 1){
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			x11_prim_start_copy_locked(&now);
+		}
+	}else if(actual_format == 8 && data != NULL){
+		x11_append_incr(&x11_clip_incr_buf, &x11_clip_incr_len, &x11_clip_incr_cap,
+			data, (size_t)nitems);
+	}
+	if(data != NULL)
+		XFree(data);
+}
+
 static void*
 x11_watcher_thread(void *arg)
 {
 	(void)arg;
 	for(;;){
-		struct pollfd pfd;
+		struct pollfd pfds[2];
+		int nfds = 1, timeout;
 		struct timespec now;
 
-		pfd.fd = ConnectionNumber(x11_dpy);
-		pfd.events = POLLIN;
-		pfd.revents = 0;
-		poll(&pfd, 1, 50);
+		pthread_mutex_lock(&x11_mu);
+		timeout = (x11_paste_pending || x11_clip_restore_pending || x11_prim_fetching
+			|| x11_prim_copy_state) ? 10 : 50;
+		pthread_mutex_unlock(&x11_mu);
+
+		pfds[0].fd = ConnectionNumber(x11_dpy);
+		pfds[0].events = POLLIN;
+		pfds[0].revents = 0;
+		if(x11_wake_pipe[0] >= 0){
+			pfds[1].fd = x11_wake_pipe[0];
+			pfds[1].events = POLLIN;
+			pfds[1].revents = 0;
+			nfds = 2;
+		}
+		poll(pfds, (nfds_t)nfds, timeout);
+		if(nfds == 2 && (pfds[1].revents & POLLIN)){
+			char drain[64];
+			while(read(x11_wake_pipe[0], drain, sizeof drain) > 0)
+				;
+		}
 
 		pthread_mutex_lock(&x11_mu);
 		while(XPending(x11_dpy) > 0){
@@ -628,6 +1650,14 @@ x11_watcher_thread(void *arg)
 				break;
 
 			case PropertyNotify:
+				if(ev.xproperty.window == x11_sel_win
+				&& ev.xproperty.state == PropertyNewValue){
+					if(ev.xproperty.atom == atom_acme_prim)
+						x11_prim_handle_incr_locked();
+					else if(ev.xproperty.atom == atom_acme_clip)
+						x11_clip_handle_incr_locked();
+					break;
+				}
 				for(s = x11_slots; s != NULL; s = s->next){
 					if(!x11_is_menu_atom(&x11_matoms, ev.xproperty.atom))
 						break;
@@ -637,19 +1667,92 @@ x11_watcher_thread(void *arg)
 				}
 				break;
 
+			case SelectionRequest:
+				x11_clip_handle_request_locked(&ev.xselectionrequest);
+				break;
+
+			case SelectionClear:
+				if(ev.xselectionclear.selection == atom_clipboard){
+					if(x11_debug)
+						fprintf(stderr, "foreign-x11: SelectionClear CLIPBOARD copy_state=%d\n",
+							x11_prim_copy_state);
+					x11_clip_owns = 0;
+					if(x11_prim_copy_state == 3){
+						x11_prim_copy_state = 4;
+						x11_prim_tried_string = 0;
+						x11_prim_begin_fetch_locked(atom_clipboard, atom_utf8);
+					}else{
+						x11_clip_restore_pending = 0;
+						free(x11_clip_saved_buf);
+						x11_clip_saved_buf = NULL;
+						x11_clip_saved_len = 0;
+						x11_clip_saved_valid = 0;
+					}
+				}
+				break;
+
+			case SelectionNotify:
+				if(ev.xselection.property == atom_acme_prim
+				|| (ev.xselection.property == None && x11_prim_fetching
+				    && ev.xselection.selection == x11_prim_sel))
+					x11_prim_handle_notify_locked(&ev.xselection);
+				else if(ev.xselection.selection == atom_clipboard)
+					x11_clip_handle_notify_locked(&ev.xselection);
+				break;
+
+			case ConfigureNotify:
+				for(s = x11_slots; s != NULL; s = s->next){
+					if(s->child == ev.xconfigure.window
+					&& s->visible && s->w > 0 && s->h > 0){
+						int sx, sy, sw, sh;
+
+						scale_rect(s->x, s->y, s->w, s->h, &sx, &sy, &sw, &sh);
+						if(ev.xconfigure.x != 0 || ev.xconfigure.y != 0
+						|| ev.xconfigure.width != sw || ev.xconfigure.height != sh){
+							XMoveResizeWindow(x11_dpy, s->child, 0, 0,
+								(unsigned int)sw, (unsigned int)sh);
+							XFlush(x11_dpy);
+						}
+						break;
+					}
+				}
+				break;
+
 			case DestroyNotify:
 				for(s = x11_slots; s != NULL; s = s->next){
 					if(s->child == ev.xdestroywindow.window){
+						Window dead = s->child;
+
 						s->child = None;
+						snapshot_add_locked(s, dead);
 						XUnmapWindow(x11_dpy, s->container);
 						XFlush(x11_dpy);
-						if(ev.xdestroywindow.window == s->menu_win){
+						if(dead == s->menu_win){
 							s->menu_win = 0;
 							s->menu_leader = 0;
 							free(s->last_menu_sig);
 							s->last_menu_sig = NULL;
 							if(s->menu != NULL)
 								foreign_menu_clear(s->menu);
+						}
+						if(!s->adopted && s->pid > 0){
+							Window next;
+
+							s->reacquiring = 1;
+							s->scan_over = 0;
+							clock_gettime(CLOCK_MONOTONIC, &s->deadline);
+							timespec_add_ms(&s->deadline, 15000);
+							if(s->exited){
+								clock_gettime(CLOCK_MONOTONIC, &s->exit_at);
+								timespec_add_ms(&s->exit_at, 15000);
+							}
+							if(x11_debug)
+								fprintf(stderr, "foreign-x11: child 0x%lx destroyed, reacquiring\n",
+									(unsigned long)dead);
+							/* Replacement may have mapped before the dialog closed */
+							next = find_spawn_window_locked(s);
+							if(next != None)
+								attach_child_locked(s, next, 1);
 						}
 						break;
 					}
@@ -660,6 +1763,112 @@ x11_watcher_thread(void *arg)
 
 		/* Poll for newly mapped windows matching pending spawned PIDs */
 		clock_gettime(CLOCK_MONOTONIC, &now);
+
+		/* Service pending selection read requests (for | and >) */
+		{
+			int want_prim;
+			pthread_mutex_lock(&x11_prim_mu);
+			want_prim = (x11_prim_req_id > x11_prim_done_id);
+			pthread_mutex_unlock(&x11_prim_mu);
+
+			if(want_prim && !x11_prim_fetching && x11_prim_copy_state == 0){
+#ifdef HAVE_XTST
+				if(xtst_have && x11_prim_slot != NULL && x11_prim_slot->child != None
+				&& !slot_is_terminal_locked(x11_prim_slot)){
+					if(x11_clip_saved_valid){
+						x11_prim_start_copy_locked(&now);
+					}else if(x11_clip_owns && x11_clip_buf != NULL && x11_clip_len > 0){
+						x11_clip_save_backup_locked(x11_clip_buf, x11_clip_len);
+						x11_prim_start_copy_locked(&now);
+					}else{
+						Window own = XGetSelectionOwner(x11_dpy, atom_clipboard);
+						if(own == None || own == x11_sel_win){
+							x11_prim_start_copy_locked(&now);
+						}else{
+							x11_clip_tried_string = 0;
+							x11_prim_copy_state = 1;
+							x11_clip_fetch_deadline = now;
+							timespec_add_ms(&x11_clip_fetch_deadline, 150);
+							x11_clip_begin_fetch_locked(atom_utf8);
+						}
+					}
+				}else
+#endif
+				{
+					x11_prim_tried_string = 0;
+					x11_prim_begin_fetch_locked(XA_PRIMARY, atom_utf8);
+				}
+			}else if(x11_prim_copy_state == 1 && timespec_reached(&now, &x11_clip_fetch_deadline)){
+				x11_clip_fetching = 0;
+				x11_clip_incr_active = 0;
+				x11_prim_start_copy_locked(&now);
+			}else if(x11_prim_copy_state == 2 && timespec_reached(&now, &x11_prim_copy_at)){
+				x11_prim_copy_state = 3;
+				x11_prim_copy_at = now;
+				timespec_add_ms(&x11_prim_copy_at, 250);
+				x11_send_key_locked(XK_c, 1);
+			}else if(x11_prim_copy_state == 3 && timespec_reached(&now, &x11_prim_copy_at)){
+				/* App did not copy anything to CLIPBOARD */
+				x11_prim_copy_state = 0;
+				x11_clip_restore_now_locked();
+				x11_complete_primary(NULL, 0);
+			}else if(x11_prim_fetching && timespec_reached(&now, &x11_prim_deadline)){
+				x11_prim_finish_fetch_locked(NULL, 0);
+			}
+		}
+
+		/* Service Paste / pastetext requests */
+		if(x11_paste_req == 1){
+			x11_paste_req = 0;
+			if(x11_paste_slot != NULL && x11_paste_slot->child != None){
+				focus_slot_locked(x11_paste_slot);
+				XSync(x11_dpy, False);
+				x11_paste_pending = 2;
+				x11_paste_at = now;
+				timespec_add_ms(&x11_paste_at, 120);
+			}
+		}else if(x11_paste_req == 2){
+			x11_paste_req = 0;
+			if(x11_clip_saved_valid){
+				x11_commit_staged_paste_locked(&now);
+			}else if(x11_clip_owns && x11_clip_buf != NULL && x11_clip_len > 0){
+				x11_clip_save_backup_locked(x11_clip_buf, x11_clip_len);
+				x11_commit_staged_paste_locked(&now);
+			}else{
+				Window own = XGetSelectionOwner(x11_dpy, atom_clipboard);
+				if(own == None || own == x11_sel_win){
+					x11_commit_staged_paste_locked(&now);
+				}else{
+					x11_clip_tried_string = 0;
+					x11_paste_pending = 1;
+					x11_clip_fetch_deadline = now;
+					timespec_add_ms(&x11_clip_fetch_deadline, 150);
+					x11_clip_begin_fetch_locked(atom_utf8);
+				}
+			}
+		}
+
+		if(x11_paste_pending == 1 && timespec_reached(&now, &x11_clip_fetch_deadline)){
+			x11_clip_fetching = 0;
+			x11_clip_incr_active = 0;
+			x11_commit_staged_paste_locked(&now);
+		}
+
+		if(x11_paste_pending == 2 && timespec_reached(&now, &x11_paste_at)){
+			x11_paste_pending = 0;
+			if(x11_paste_slot != NULL && x11_paste_slot->child != None){
+				x11_focus_hold = 1;
+				x11_focus_hold_until = now;
+				timespec_add_ms(&x11_focus_hold_until, 350);
+				x11_send_paste_keys_locked(x11_paste_delete);
+			}
+			x11_paste_slot = NULL;
+			x11_paste_delete = 0;
+		}
+
+		if(x11_clip_restore_pending && timespec_reached(&now, &x11_clip_restore_at))
+			x11_clip_restore_now_locked();
+
 		for(X11Slot *s = x11_slots; s != NULL; s = s->next){
 			if(s->poke_pending && s->child != None && timespec_reached(&now, &s->poke_at)){
 				s->poke_pending = 0;
@@ -674,12 +1883,32 @@ x11_watcher_thread(void *arg)
 					XFlush(x11_dpy);
 				}
 			}
-			if(s->child == None && s->pid > 0 && !s->adopted){
-				if(now.tv_sec < s->deadline.tv_sec
-				|| (now.tv_sec == s->deadline.tv_sec && now.tv_nsec < s->deadline.tv_nsec)){
-					Window w = find_window_for_pid_locked(s->pid);
+			if(s->child == None && s->pid > 0 && !s->adopted && !s->scan_over){
+				int keep;
+
+				if(!s->exited && waitpid(s->pid, NULL, WNOHANG) == s->pid){
+					s->exited = 1;
+					clock_gettime(CLOCK_MONOTONIC, &s->exit_at);
+					timespec_add_ms(&s->exit_at, s->reacquiring ? 15000 : 5000);
+					if(x11_debug)
+						fprintf(stderr, "foreign-x11: pid %d exited, grace window open\n",
+							(int)s->pid);
+				}
+				keep = (now.tv_sec < s->deadline.tv_sec
+					|| (now.tv_sec == s->deadline.tv_sec && now.tv_nsec < s->deadline.tv_nsec))
+					&& (!s->exited || !timespec_reached(&now, &s->exit_at));
+				if(keep){
+					Window w = find_spawn_window_locked(s);
+
 					if(w != None)
 						attach_child_locked(s, w, 1);
+				}else{
+					s->scan_over = 1;
+					s->reacquiring = 0;
+					x11_free_snapshot_locked(s);
+					if(x11_debug)
+						fprintf(stderr, "foreign-x11: no window found for pid %d (%s)\n",
+							(int)s->pid, s->cmdname ? s->cmdname : "cmd");
 				}
 			}
 		}
@@ -728,7 +1957,8 @@ x11_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 {
 	(void)wldpy;
 	(void)wlsurf;
-	x11_debug = getenv("ACME_EMBED_DEBUG") != NULL;
+	x11_debug = getenv("ACME_EMBED_DEBUG") != NULL
+		|| getenv("ACME_DEBUG_FOREIGN") != NULL;
 	pthread_mutex_lock(&x11_mu);
 	if(x11_started){
 		x11_sx = scalex > 0 ? scalex : 1.0;
@@ -757,8 +1987,57 @@ x11_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 	atom_wm_protocols = XInternAtom(x11_dpy, "WM_PROTOCOLS", False);
 	atom_wm_delete_window = XInternAtom(x11_dpy, "WM_DELETE_WINDOW", False);
 	atom_xembed = XInternAtom(x11_dpy, "_XEMBED", False);
+	atom_xembed_info = XInternAtom(x11_dpy, "_XEMBED_INFO", False);
 	atom_wm_state = XInternAtom(x11_dpy, "WM_STATE", False);
+	atom_net_wm_window_type = XInternAtom(x11_dpy, "_NET_WM_WINDOW_TYPE", False);
+	atom_net_wm_window_type_normal = XInternAtom(x11_dpy, "_NET_WM_WINDOW_TYPE_NORMAL", False);
+	atom_wm_take_focus = XInternAtom(x11_dpy, "WM_TAKE_FOCUS", False);
+	atom_clipboard     = XInternAtom(x11_dpy, "CLIPBOARD", False);
+	atom_targets       = XInternAtom(x11_dpy, "TARGETS", False);
+	atom_timestamp     = XInternAtom(x11_dpy, "TIMESTAMP", False);
+	atom_utf8          = XInternAtom(x11_dpy, "UTF8_STRING", False);
+	atom_text_utf8     = XInternAtom(x11_dpy, "text/plain;charset=utf-8", False);
+	atom_text_plain    = XInternAtom(x11_dpy, "text/plain", False);
+	atom_text          = XInternAtom(x11_dpy, "TEXT", False);
+	atom_incr          = XInternAtom(x11_dpy, "INCR", False);
+	atom_acme_prim     = XInternAtom(x11_dpy, "_ACME_PRIM_DATA", False);
+	atom_acme_clip     = XInternAtom(x11_dpy, "_ACME_CLIP_DATA", False);
+
+	x11_sel_win = XCreateSimpleWindow(x11_dpy, DefaultRootWindow(x11_dpy),
+		-10, -10, 1, 1, 0, 0, 0);
+	XSelectInput(x11_dpy, x11_sel_win, PropertyChangeMask);
+
+	if(pipe(x11_wake_pipe) == 0){
+		int i;
+		for(i = 0; i < 2; i++){
+			int fl = fcntl(x11_wake_pipe[i], F_GETFL, 0);
+			if(fl >= 0)
+				fcntl(x11_wake_pipe[i], F_SETFL, fl | O_NONBLOCK);
+			fcntl(x11_wake_pipe[i], F_SETFD, FD_CLOEXEC);
+		}
+	}
+
+#ifdef HAVE_XTST
+	{
+		int xt_ev = 0, xt_err = 0, xt_maj = 0, xt_min = 0;
+		xtst_have = XTestQueryExtension(x11_dpy, &xt_ev, &xt_err, &xt_maj, &xt_min) == True;
+		if(x11_debug)
+			fprintf(stderr, "foreign-x11: XTest %s (v%d.%d)\n",
+				xtst_have ? "enabled" : "unavailable", xt_maj, xt_min);
+	}
+#endif
+
 	x11_init_menu_atoms(x11_dpy, &x11_matoms);
+#ifdef HAVE_XRES
+	{
+		int xres_ev = 0, xres_err = 0;
+		int vmaj = 1, vmin = 2;
+
+		xres_have = XResQueryExtension(x11_dpy, &xres_ev, &xres_err) == True
+			&& XResQueryVersion(x11_dpy, &vmaj, &vmin) == 1
+			&& (vmaj > 1 || (vmaj == 1 && vmin >= 2));
+	}
+#endif
 
 	/* Menu worker (no wake pipe in the X11 backend; tags are polled
 	 * by foreignsynctag on pointer activity) */
@@ -832,6 +2111,42 @@ expand_cmd_wid(const char *cmd, unsigned long wid)
 	return out;
 }
 
+/* Lowercase basename of the command's first word, for WM_CLASS matching.
+ * Skips leading VAR=val environment assignments. */
+static char*
+slot_cmdname(const char *cmd)
+{
+	char buf[256];
+	size_t i;
+	char *base, *p;
+
+	while(*cmd == ' ' || *cmd == '\t')
+		cmd++;
+	for(;;){
+		const char *t = cmd;
+
+		if(!(*t == '_' || isalpha((unsigned char)*t)))
+			break;
+		while(*t == '_' || isalnum((unsigned char)*t))
+			t++;
+		if(*t != '=')
+			break;
+		cmd = t + 1;
+		while(*cmd != '\0' && *cmd != ' ' && *cmd != '\t')
+			cmd++;
+		while(*cmd == ' ' || *cmd == '\t')
+			cmd++;
+	}
+	for(p = buf; p < buf + sizeof buf - 1 && *cmd != '\0' && *cmd != ' ' && *cmd != '\t';)
+		*p++ = *cmd++;
+	*p = '\0';
+	base = strrchr(buf, '/');
+	base = (base == NULL) ? buf : base + 1;
+	for(i = 0; base[i] != '\0'; i++)
+		base[i] = (char)tolower((unsigned char)base[i]);
+	return strdup(base);
+}
+
 static void*
 x11_spawn(const char *cmd, const char *dir, int x, int y, int w, int h,
 	int *outpid, char *err, int errsz)
@@ -853,9 +2168,13 @@ x11_spawn(const char *cmd, const char *dir, int x, int y, int w, int h,
 	s = create_slot_locked(x, y, w, h);
 	s->menu = foreign_menu_create();
 	s->owns_menu = 1;
+	s->cmdname = slot_cmdname(cmd);
 	cid = (unsigned long)s->container;
 	clock_gettime(CLOCK_MONOTONIC, &s->deadline);
 	s->deadline.tv_sec += 10;
+	/* Remember the pre-spawn desktop so later scans only see NEW windows */
+	s->nsnap = collect_windows_locked(&s->snap);
+	s->snap_cap = s->nsnap;
 	pthread_mutex_unlock(&x11_mu);
 
 	expanded = expand_cmd_wid(cmd, cid);
@@ -984,9 +2303,23 @@ x11_unfocus(void)
 	if(!x11_started)
 		return;
 	pthread_mutex_lock(&x11_mu);
-	if(x11_host != None){
+	if(x11_focus_hold){
+		struct timespec now;
+
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if(timespec_reached(&now, &x11_focus_hold_until))
+			x11_focus_hold = 0;
+	}
+	if(x11_paste_req == 0 && x11_paste_pending == 0 && !x11_focus_hold
+	&& x11_prim_copy_state == 0 && x11_host != None){
+		if(x11_debug)
+			fprintf(stderr, "foreign-x11: unfocus -> host=0x%lx\n", (unsigned long)x11_host);
 		XSetInputFocus(x11_dpy, x11_host, RevertToParent, CurrentTime);
 		XFlush(x11_dpy);
+	}else if(x11_debug && (x11_paste_req || x11_paste_pending || x11_focus_hold
+	|| x11_prim_copy_state)){
+		fprintf(stderr, "foreign-x11: unfocus suppressed (req=%d pend=%d hold=%d copy=%d)\n",
+			x11_paste_req, x11_paste_pending, x11_focus_hold, x11_prim_copy_state);
 	}
 	pthread_mutex_unlock(&x11_mu);
 }
@@ -1031,7 +2364,22 @@ x11_destroy(void *handle, int killproc)
 
 	if(s == NULL)
 		return;
+	if(x11_debug)
+		fprintf(stderr, "foreign-x11: destroy container=0x%lx child=0x%lx pid=%d killproc=%d\n",
+			(unsigned long)s->container, (unsigned long)s->child,
+			(int)s->pid, killproc);
 	pthread_mutex_lock(&x11_mu);
+	if(x11_paste_slot == s){
+		x11_paste_slot = NULL;
+		x11_paste_req = 0;
+		x11_paste_pending = 0;
+		x11_focus_hold = 0;
+		free(x11_paste_staged_buf);
+		x11_paste_staged_buf = NULL;
+		x11_paste_staged_len = 0;
+	}
+	if(x11_prim_slot == s)
+		x11_prim_slot = NULL;
 	for(pp = &x11_slots; *pp != NULL; pp = &(*pp)->next){
 		if(*pp == s){
 			*pp = s->next;
@@ -1062,6 +2410,9 @@ x11_destroy(void *handle, int killproc)
 	if(s->owns_menu && s->menu != NULL)
 		foreign_menu_destroy(s->menu);
 	free(s->last_menu_sig);
+	free(s->child_class);
+	free(s->cmdname);
+	x11_free_snapshot_locked(s);
 	free(s);
 }
 
@@ -1087,6 +2438,110 @@ foreign_x11_set_slot_menu(void *xwl_handle, void *menu)
 			(unsigned int)s->menu_win, (unsigned int)s->menu_leader);
 }
 
+static void
+x11_paste(void *handle)
+{
+	X11Slot *s = (X11Slot*)handle;
+
+	if(s == NULL || !x11_started)
+		return;
+	if(x11_debug)
+		fprintf(stderr, "foreign-x11: x11_paste child=0x%lx clip_owner=0x%lx\n",
+			(unsigned long)s->child,
+			(unsigned long)XGetSelectionOwner(x11_dpy, atom_clipboard));
+	pthread_mutex_lock(&x11_mu);
+	if(s->child != None){
+		free(x11_paste_staged_buf);
+		x11_paste_staged_buf = NULL;
+		x11_paste_staged_len = 0;
+		x11_paste_slot = s;
+		x11_paste_delete = 0;
+		x11_paste_req = 1;
+	}
+	pthread_mutex_unlock(&x11_mu);
+	x11_wake();
+}
+
+static int
+x11_get_selection(void *handle, char **out, size_t *outlen)
+{
+	X11Slot *s = (X11Slot*)handle;
+	struct timespec ts;
+	int req;
+
+	*out = NULL;
+	*outlen = 0;
+	if(s == NULL || !x11_started)
+		return -1;
+
+	pthread_mutex_lock(&x11_mu);
+	x11_prim_slot = s;
+	pthread_mutex_unlock(&x11_mu);
+
+	pthread_mutex_lock(&x11_prim_mu);
+	req = ++x11_prim_req_id;
+	pthread_mutex_unlock(&x11_prim_mu);
+	x11_wake();
+
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += 1;
+	ts.tv_nsec += 200000000L;
+	if(ts.tv_nsec >= 1000000000L){
+		ts.tv_sec += 1;
+		ts.tv_nsec -= 1000000000L;
+	}
+
+	pthread_mutex_lock(&x11_prim_mu);
+	while(x11_prim_done_id < req){
+		if(pthread_cond_timedwait(&x11_prim_cond, &x11_prim_mu, &ts) == ETIMEDOUT)
+			break;
+	}
+	if(x11_prim_done_id >= req && x11_prim_buf != NULL && x11_prim_len > 0){
+		*out = (char*)malloc(x11_prim_len + 1);
+		if(*out != NULL){
+			memcpy(*out, x11_prim_buf, x11_prim_len);
+			(*out)[x11_prim_len] = '\0';
+			*outlen = x11_prim_len;
+		}
+	}
+	pthread_mutex_unlock(&x11_prim_mu);
+	return 0;
+}
+
+static void
+x11_paste_text(void *handle, const char *text, size_t len)
+{
+	X11Slot *s = (X11Slot*)handle;
+	char *copy = NULL;
+
+	if(s == NULL || !x11_started)
+		return;
+	if(x11_debug)
+		fprintf(stderr, "foreign-x11: x11_paste_text child=0x%lx len=%zu\n",
+			(unsigned long)s->child, len);
+	if(text != NULL && len > 0){
+		if(len > ACME_CLIP_MAX)
+			len = ACME_CLIP_MAX;
+		copy = (char*)malloc(len + 1);
+		if(copy == NULL)
+			return;
+		memcpy(copy, text, len);
+		copy[len] = '\0';
+	}
+	pthread_mutex_lock(&x11_mu);
+	if(s->child != None){
+		free(x11_paste_staged_buf);
+		x11_paste_staged_buf = copy;
+		x11_paste_staged_len = copy ? len : 0;
+		x11_paste_slot = s;
+		x11_paste_delete = (copy == NULL || len == 0);
+		x11_paste_req = (copy != NULL && len > 0) ? 2 : 1;
+	}else
+		free(copy);
+	pthread_mutex_unlock(&x11_mu);
+	x11_wake();
+}
+
 ForeignBackend foreign_x11_backend = {
 	"x11",
 	x11_init,
@@ -1098,7 +2553,11 @@ ForeignBackend foreign_x11_backend = {
 	x11_unfocus,
 	x11_undock,
 	x11_destroy,
-	NULL, NULL, NULL, NULL, x11_getmenu
+	NULL, NULL, NULL, NULL,
+	x11_getmenu,
+	x11_paste,
+	x11_get_selection,
+	x11_paste_text
 };
 
 #else /* !HAVE_X11 */
@@ -1113,7 +2572,7 @@ nox11_init(unsigned long long a, void *b, void *c, double d, double e, char *err
 
 ForeignBackend foreign_x11_backend = {
 	"x11", nox11_init, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-	NULL, NULL, NULL, NULL, NULL
+	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
 
 #endif

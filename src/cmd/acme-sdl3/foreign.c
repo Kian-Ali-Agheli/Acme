@@ -399,10 +399,8 @@ foreignpaste(Window *w)
 {
 	if(w == nil || w->kind != WBForeign || w->frgn == nil)
 		return;
-	/* wl_paste expects a Wayland backend handle */
-	if(w->frgn->be != &foreign_wayland_backend)
-		return;
-	wl_paste(w->frgn->handle);
+	if(w->frgn->be != nil && w->frgn->be->paste != nil)
+		w->frgn->be->paste(w->frgn->handle);
 }
 
 int
@@ -416,10 +414,9 @@ foreigngetsel(Window *w, char **out, long *outlen)
 		*outlen = 0;
 	if(w == nil || w->kind != WBForeign || w->frgn == nil)
 		return -1;
-	/* On-demand XA_PRIMARY / zwp primary read is Wayland-only for now */
-	if(w->frgn->be != &foreign_wayland_backend)
+	if(w->frgn->be == nil || w->frgn->be->getselection == nil)
 		return -1;
-	r = wl_get_selection(w->frgn->handle, out, &n);
+	r = w->frgn->be->getselection(w->frgn->handle, out, &n);
 	if(outlen != nil)
 		*outlen = (long)n;
 	return r;
@@ -430,9 +427,8 @@ foreignpastetext(Window *w, char *text, long len)
 {
 	if(w == nil || w->kind != WBForeign || w->frgn == nil)
 		return;
-	if(w->frgn->be != &foreign_wayland_backend)
-		return;
-	wl_paste_text(w->frgn->handle, text, (size_t)(len > 0 ? len : 0));
+	if(w->frgn->be != nil && w->frgn->be->pastetext != nil)
+		w->frgn->be->pastetext(w->frgn->handle, text, (size_t)(len > 0 ? len : 0));
 }
 
 void
