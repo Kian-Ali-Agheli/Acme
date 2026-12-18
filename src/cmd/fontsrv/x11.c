@@ -26,27 +26,45 @@ loadfonts(void)
 #if defined(_WIN32)
 	/*
 	 * Load embedded fontconfig config programmatically so we don't
-	 * need a fonts.conf file on disk next to the binary.
+	 * need a fonts.conf file on disk next to the binary.  The
+	 * per-user fonts directory is expanded here because fontconfig
+	 * does not expand environment variables in <dir> elements;
+	 * non-admin font installs live there.
 	 */
 	{
-		static const FcChar8 embedded_conf[] =
+		static const char confhead[] =
 			"<?xml version=\"1.0\"?>\n"
 			"<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n"
 			"<fontconfig>\n"
 			"  <dir>C:\\Windows\\Fonts</dir>\n"
-			"  <dir>WINDOWSFONTDIR</dir>\n"
+			"  <dir>WINDOWSFONTDIR</dir>\n";
+		static const char conftail[] =
 			"  <cachedir>LOCAL_APPDATA_FONTCONFIG_CACHE</cachedir>\n"
 			"  <match target=\"pattern\">\n"
 			"    <test qual=\"any\" name=\"family\"><string>mono</string></test>\n"
 			"    <edit name=\"family\" mode=\"assign\" binding=\"same\"><string>Consolas</string></edit>\n"
 			"  </match>\n"
 			"</fontconfig>\n";
+		const char *la;
+		char *userdir, *conf;
+
+		la = getenv("LOCALAPPDATA");
+		userdir = NULL;
+		if(la != NULL && la[0] != '\0')
+			userdir = smprint("%s\\Microsoft\\Windows\\Fonts", la);
+		if(userdir != NULL)
+			conf = smprint("%s  <dir>%s</dir>\n%s", confhead, userdir, conftail);
+		else
+			conf = smprint("%s%s", confhead, conftail);
+		free(userdir);
 		fc = FcConfigCreate();
-		if(fc == NULL || !FcConfigParseAndLoadFromMemory(fc, embedded_conf, FcTrue)
+		if(fc == NULL || conf == NULL
+		  || !FcConfigParseAndLoadFromMemory(fc, (const FcChar8*)conf, FcTrue)
 		  || !FcConfigBuildFonts(fc)){
 			fprint(2, "fontconfig initialization failed\n");
 			exits("fontconfig failed");
 		}
+		free(conf);
 		FcConfigSetCurrent(fc);
 	}
 #else

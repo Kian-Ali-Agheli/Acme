@@ -50,6 +50,7 @@ struct HbFace {
 	FT_Fixed   axis_coords[MAX_HBAXES]; /* active quantized coords */
 	FT_Face    ft;
 	hb_font_t *hb;
+	const char *path;	/* font file, for diagnostics */
 	ulong      last_used;
 	int        valid;
 };
@@ -257,6 +258,7 @@ get_hbface(int xidx, int pxsize, const HbMod *mods, int nmods, HbFace *pin)
 	hf->xidx = xidx;
 	hf->pxsize = pxsize;
 	hf->face_idx = face_idx;
+	hf->path = path;
 
 	if(FT_HAS_MULTIPLE_MASTERS(ft) && FT_Get_MM_Var(ft, &mm) == 0) {
 		FT_Fixed *ft_coords;
@@ -307,6 +309,53 @@ face_has_axis(const HbFace *hf, u32int tag)
 		if(hf->axis_tags[i] == tag)
 			return 1;
 	return 0;
+}
+
+static int
+face_has_feature(HbFace *hf, u32int tag)
+{
+	hb_face_t *face;
+	hb_tag_t buf[128];
+	uint cnt, i;
+
+	face = hb_font_get_face(hf->hb);
+	if(face == nil)
+		return 1;	/* cannot tell; assume present */
+	cnt = nelem(buf);
+	hb_ot_layout_table_get_feature_tags(face, HB_OT_TAG_GSUB, 0, &cnt, buf);
+	for(i = 0; i < cnt; i++)
+		if((u32int)buf[i] == tag)
+			return 1;
+	cnt = nelem(buf);
+	hb_ot_layout_table_get_feature_tags(face, HB_OT_TAG_GPOS, 0, &cnt, buf);
+	for(i = 0; i < cnt; i++)
+		if((u32int)buf[i] == tag)
+			return 1;
+	return 0;
+}
+
+/* One-time unknown-modifier-tag notices, keyed by (face, tag). */
+enum { MAX_TAGWARNS = 64 };
+static struct { int xidx; u32int tag; } g_tagwarns[MAX_TAGWARNS];
+static int g_ntagwarns;
+
+static void
+hb_warn_unknown_tag(HbFace *hf, u32int tag)
+{
+	int i;
+
+	for(i = 0; i < g_ntagwarns; i++)
+		if(g_tagwarns[i].xidx == hf->xidx && g_tagwarns[i].tag == tag)
+			return;
+	if(g_ntagwarns < MAX_TAGWARNS){
+		g_tagwarns[g_ntagwarns].xidx = hf->xidx;
+		g_tagwarns[g_ntagwarns].tag = tag;
+		g_ntagwarns++;
+	}
+	fprint(2, "fontpipe: %s: modifier tag %c%c%c%c matches no fvar axis, GSUB or GPOS feature\n",
+		hf->path != nil ? hf->path : "(font)",
+		(int)((tag>>24)&0xff), (int)((tag>>16)&0xff),
+		(int)((tag>>8)&0xff), (int)(tag&0xff));
 }
 
 static int
@@ -379,6 +428,8 @@ get_hbstyle(const char *fontname)
 	/* Option A classification against primary's fvar axes */
 	for(i = 0; i < nmods; i++) {
 		if(mods[i].kind == HB_MOD_FEAT) {
+			if(!face_has_feature(primary, mods[i].tag) && !face_has_axis(primary, mods[i].tag))
+				hb_warn_unknown_tag(primary, mods[i].tag);
 			if(st->nfeats < MAX_HBMODS) {
 				hb_feature_t *f = &st->feats[st->nfeats++];
 				f->tag   = mods[i].tag;
@@ -390,6 +441,8 @@ get_hbstyle(const char *fontname)
 			if(is_std_fwd_axis(mods[i].tag) && st->nfwd_axes < MAX_HBAXES)
 				st->fwd_axes[st->nfwd_axes++] = mods[i];
 		} else if(!mods[i].isfloat && mods[i].val >= 0.0 && mods[i].val <= 65535.0) {
+			if(!face_has_feature(primary, mods[i].tag))
+				hb_warn_unknown_tag(primary, mods[i].tag);
 			if(st->nfeats < MAX_HBMODS) {
 				hb_feature_t *f = &st->feats[st->nfeats++];
 				f->tag   = mods[i].tag;
@@ -397,6 +450,9 @@ get_hbstyle(const char *fontname)
 				f->start = HB_FEATURE_GLOBAL_START;
 				f->end   = HB_FEATURE_GLOBAL_END;
 			}
+		} else {
+			/* float or out-of-range value with no matching axis */
+			hb_warn_unknown_tag(primary, mods[i].tag);
 		}
 	}
 

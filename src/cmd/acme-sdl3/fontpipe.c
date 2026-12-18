@@ -211,7 +211,7 @@ static int
 parsemods(const char *s, FontMods *mods, const char *fullpath)
 {
 	const char *p, *comma, *tokend;
-	int toklen, isdel;
+	int toklen;
 	FontMod m;
 
 	mods->nmod = 0;
@@ -229,12 +229,9 @@ parsemods(const char *s, FontMods *mods, const char *fullpath)
 		comma = strchr(p, ':');
 		tokend = comma ? comma : p + strlen(p);
 		toklen = (int)(tokend - p);
-		if(parsetoken(p, toklen, &m, &isdel, fullpath) < 0)
+		if(parsetoken(p, toklen, &m, nil, fullpath) < 0)
 			return -1;
-		if(isdel)
-			delmod(mods, m.tag);
-		else
-			putmod(mods, m);
+		putmod(mods, m);
 		p = tokend;
 	}
 	return 0;
