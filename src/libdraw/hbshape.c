@@ -18,14 +18,16 @@ extern int fontpipe_lookup_mods(const char *fontname, int *pxsize, int *antialia
                                 int maxmods, int *nmods);
 extern const char *fontpipe_filepath(int xidx, int *face_index);
 extern int fontpipe_fallbacks(int *out, int maxout);
+extern int fontpipe_find_fallback(Rune r);
 
 enum {
 	HB_MOD_FEAT   = 0,
 	HB_MOD_ASSIGN = 1,
 	MAX_HBMODS    = 32,
 	MAX_HBAXES    = 16,
-	MAX_HBFACES   = 128,
+	MAX_HBFACES   = 256,
 	MAX_HBSTYLES  = 64,
+	FB_CACHE_SIZE = 4096,	/* power of 2 */
 };
 
 typedef struct HbMod HbMod;
@@ -42,6 +44,7 @@ struct HbFace {
 	int        xidx;
 	int        pxsize;
 	int        face_idx;
+	int        primary_h;	/* 0 for primary faces; fallbacks fit to it */
 	int        naxes;
 	u32int     axis_tags[MAX_HBAXES];
 	FT_Fixed   axis_min[MAX_HBAXES];
@@ -76,6 +79,17 @@ static int        g_nfaces;
 static HbStyle    g_styles[MAX_HBSTYLES];
 static ulong      g_use_clock;
 static int        g_disabled = -1;
+
+/* Rune -> fallback xfont index cache (xidx -1 = no fallback covers it) */
+typedef struct FbCacheEnt FbCacheEnt;
+struct FbCacheEnt {
+	Rune rune;
+	int  xidx;	/* >= 0: fallback xfont index; -1: uncovered */
+	int  valid;
+};
+
+static FbCacheEnt g_fbcache[FB_CACHE_SIZE];
+static ulong      g_pin_floor;
 
 /* --- Shelf-packed GREY8 Image* atlas (zero devdraw protocol changes) --- */
 #define ATLAS_W       1024
@@ -185,6 +199,8 @@ alloc_hbface_slot(HbFace *pin)
 	for(i = 0; i < g_nfaces; i++) {
 		if(&g_faces[i] == pin)
 			continue;
+		if(g_pin_floor != 0 && g_faces[i].last_used >= g_pin_floor)
+			continue;
 		if(g_faces[i].last_used < best) {
 			best = g_faces[i].last_used;
 			victim = i;
@@ -208,7 +224,7 @@ alloc_hbface_slot(HbFace *pin)
 }
 
 static HbFace*
-get_hbface(int xidx, int pxsize, const HbMod *mods, int nmods, HbFace *pin)
+get_hbface(int xidx, int pxsize, const HbMod *mods, int nmods, HbFace *pin, int primary_h)
 {
 	int i, face_idx = 0, naxes = 0, changed = 0;
 	const char *path;
@@ -236,6 +252,7 @@ get_hbface(int xidx, int pxsize, const HbMod *mods, int nmods, HbFace *pin)
 		for(i = 0; i < g_nfaces; i++) {
 			if(g_faces[i].valid && g_faces[i].xidx == xidx &&
 			   g_faces[i].pxsize == pxsize &&
+			   g_faces[i].primary_h == primary_h &&
 			   coords_equal(g_faces[i].axis_coords, target, proto->naxes)) {
 				g_faces[i].last_used = ++g_use_clock;
 				return &g_faces[i];
@@ -249,6 +266,26 @@ get_hbface(int xidx, int pxsize, const HbMod *mods, int nmods, HbFace *pin)
 
 	FT_Set_Char_Size(ft, 0, (FT_F26Dot6)pxsize << 6, 96, 96);
 
+	/*
+	 * Fit oversized fallback faces to the primary's line box so tall
+	 * scripts (e.g. Tamil vowel loops) sit inside the band instead of
+	 * being trimmed at the edges.  Primary faces are untouched.  The
+	 * rescale goes through FT_Set_Char_Size (not Set_Pixel_Sizes) to
+	 * stay in the same point-size domain as the initial setup.
+	 */
+	if(primary_h > 0) {
+		int fb_h = (int)((ft->size->metrics.ascender - ft->size->metrics.descender + 63) >> 6);
+		if(fb_h > primary_h) {
+			int scaled = (pxsize * primary_h) / fb_h;
+			if(scaled < (pxsize * 2) / 3)
+				scaled = (pxsize * 2) / 3;
+			if(scaled < 6)
+				scaled = 6;
+			if(scaled != pxsize)
+				FT_Set_Char_Size(ft, 0, (FT_F26Dot6)scaled << 6, 96, 96);
+		}
+	}
+
 	hf = alloc_hbface_slot(pin);
 	if(hf == nil) {
 		FT_Done_Face(ft);
@@ -258,6 +295,7 @@ get_hbface(int xidx, int pxsize, const HbMod *mods, int nmods, HbFace *pin)
 	hf->xidx = xidx;
 	hf->pxsize = pxsize;
 	hf->face_idx = face_idx;
+	hf->primary_h = primary_h;
 	hf->path = path;
 
 	if(FT_HAS_MULTIPLE_MASTERS(ft) && FT_Get_MM_Var(ft, &mm) == 0) {
@@ -405,7 +443,7 @@ get_hbstyle(const char *fontname)
 		mods[i].isfloat = isf[i];
 	}
 
-	primary = get_hbface(xidx, pxsize, mods, nmods, nil);
+	primary = get_hbface(xidx, pxsize, mods, nmods, nil, 0);
 	if(primary == nil)
 		return nil;
 
@@ -575,19 +613,33 @@ get_glyph(Display *d, HbFace *hf, uint gid, int aa)
 static HbFace*
 resolve_rune_face(HbStyle *style, Rune r)
 {
-	int fbs[512], nfbs, i;
+	uint slot;
+	int xidx, ph;
+	HbFace *fb;
 
 	if(FT_Get_Char_Index(style->primary->ft, (FT_ULong)r) != 0)
 		return style->primary;
 
-	nfbs = fontpipe_fallbacks(fbs, 512);
-	for(i = 0; i < nfbs; i++) {
-		HbFace *fb = get_hbface(fbs[i], style->pxsize,
-		                        style->fwd_axes, style->nfwd_axes,
-		                        style->primary);
-		if(fb != nil && FT_Get_Char_Index(fb->ft, (FT_ULong)r) != 0)
-			return fb;
+	slot = ((uint)r * 2654435761u) & (FB_CACHE_SIZE - 1);
+	if(g_fbcache[slot].valid && g_fbcache[slot].rune == r) {
+		xidx = g_fbcache[slot].xidx;
+	} else {
+		xidx = fontpipe_find_fallback(r);
+		g_fbcache[slot].rune  = r;
+		g_fbcache[slot].xidx  = xidx;
+		g_fbcache[slot].valid = 1;
 	}
+
+	if(xidx < 0)
+		return style->primary;
+
+	ph = (int)((style->primary->ft->size->metrics.ascender
+	            - style->primary->ft->size->metrics.descender + 63) >> 6);
+	fb = get_hbface(xidx, style->pxsize,
+	                style->fwd_axes, style->nfwd_axes,
+	                style->primary, ph);
+	if(fb != nil && FT_Get_Char_Index(fb->ft, (FT_ULong)r) != 0)
+		return fb;
 	return style->primary;
 }
 
@@ -679,17 +731,23 @@ shape_runs_dir(Font *f, const Rune *r, int nr, int base_rtl, ShapeCb cb, void *a
 	FontSubRun fruns_stack[64], *fruns;
 	int ndruns, dcap, m, i;
 	int base_cls = base_rtl ? BIDI_RTL : BIDI_LTR;
+	ulong prev_pin;
+
+	prev_pin = g_pin_floor;
+	if(g_pin_floor == 0)
+		g_pin_floor = ++g_use_clock;
 
 	if(r == nil || nr <= 0)
-		return;
+		goto out;
 	style = get_hbstyle(f->name);
 	if(style == nil)
-		return;
+		goto out;
 	primary = style->primary;
+	primary->last_used = ++g_use_clock;
 
 	cls = (nr <= (int)nelem(cls_stack)) ? cls_stack : malloc(nr);
 	if(cls == nil)
-		return;
+		goto out;
 
 	for(i = 0; i < nr; i++)
 		cls[i] = (uchar)classify_bidi(r[i]);
@@ -827,6 +885,9 @@ shape_runs_dir(Font *f, const Rune *r, int nr, int base_rtl, ShapeCb cb, void *a
 		free(druns);
 	if(cls != cls_stack)
 		free(cls);
+
+out:
+	g_pin_floor = prev_pin;
 }
 
 int
@@ -872,19 +933,40 @@ draw_cb(void *aux, HbFace *hf, int run_start, int run_len,
 			Rectangle r = Rect(gx, gy, gx + g->bw, gy + g->bh);
 			Point mp = Pt(g->ax, g->ay);
 			Point sp = c->sp;
+			int band_left = c->origin.x;
+			int band_top = c->origin.y;
+			int band_bot = c->origin.y + c->f->height;
 
-			if(c->clip_en) {
-				if(r.max.x <= c->clip_x0 || r.min.x >= c->clip_x1)
-					goto next;
-				if(r.min.x < c->clip_x0) {
-					int dx = c->clip_x0 - r.min.x;
-					r.min.x = c->clip_x0;
-					mp.x += dx;
-					sp.x += dx;
-				}
-				if(r.max.x > c->clip_x1)
-					r.max.x = c->clip_x1;
+			/*
+			 * Keep every glyph inside its own line band: no
+			 * fallback glyph or combining mark may ever paint
+			 * onto the tag bar, the previous line, or past the
+			 * background fill's left edge (Plan 9 subfont
+			 * invariant).  Advance the mask (and source) point
+			 * when clipping an edge.
+			 */
+			if(c->clip_en && c->clip_x0 > band_left)
+				band_left = c->clip_x0;
+
+			if(r.min.x < band_left) {
+				int dx = band_left - r.min.x;
+				r.min.x = band_left;
+				mp.x += dx;
+				sp.x += dx;
 			}
+			if(c->clip_en && r.max.x > c->clip_x1)
+				r.max.x = c->clip_x1;
+			if(r.min.y < band_top) {
+				int dy = band_top - r.min.y;
+				r.min.y = band_top;
+				mp.y += dy;
+				sp.y += dy;
+			}
+			if(r.max.y > band_bot)
+				r.max.y = band_bot;
+			if(r.min.x >= r.max.x || r.min.y >= r.max.y)
+				goto next;
+
 			gendrawop(c->dst, r, c->src, sp, g_atlas, mp, c->op);
 		}
 	next:
@@ -901,12 +983,18 @@ hb_drawrunes_dir(Image *dst, Point pt, Image *src, Point sp,
 	DrawCtx ctx;
 	HbStyle *style;
 	int w;
+	ulong prev_pin;
 
 	if(nr <= 0)
 		return pt;
+	prev_pin = g_pin_floor;
+	if(g_pin_floor == 0)
+		g_pin_floor = ++g_use_clock;
 	style = get_hbstyle(f->name);
-	if(style == nil)
+	if(style == nil){
+		g_pin_floor = prev_pin;
 		return pt;
+	}
 
 	if(bg != nil) {
 		w = hb_runeswidth_dir(f, r, nr, base_rtl);
@@ -923,6 +1011,7 @@ hb_drawrunes_dir(Image *dst, Point pt, Image *src, Point sp,
 	ctx.op     = op;
 
 	shape_runs_dir(f, r, nr, base_rtl, draw_cb, &ctx);
+	g_pin_floor = prev_pin;
 	return Pt(pt.x + ((ctx.pen_x + 32) >> 6), pt.y);
 }
 
@@ -1213,16 +1302,24 @@ fontdrawclip_dir(Image *dst, Point pt, Image *src, Point sp,
 	DrawCtx ctx;
 	HbStyle *style;
 	int nr;
+	ulong prev_pin;
 
 	if(s == nil || s[0] == '\0' || clip_x0 >= clip_x1)
 		return;
+	prev_pin = g_pin_floor;
+	if(g_pin_floor == 0)
+		g_pin_floor = ++g_use_clock;
 	style = get_hbstyle(f->name);
-	if(style == nil)
+	if(style == nil){
+		g_pin_floor = prev_pin;
 		return;
+	}
 
 	rbuf = utf8_to_runes(s, stack, nelem(stack), &nr);
-	if(rbuf == nil)
+	if(rbuf == nil){
+		g_pin_floor = prev_pin;
 		return;
+	}
 
 	memset(&ctx, 0, sizeof(ctx));
 	ctx.dst     = dst;
@@ -1237,6 +1334,7 @@ fontdrawclip_dir(Image *dst, Point pt, Image *src, Point sp,
 	ctx.clip_x1 = clip_x1;
 
 	shape_runs_dir(f, rbuf, nr, base_rtl, draw_cb, &ctx);
+	g_pin_floor = prev_pin;
 	if(rbuf != stack)
 		free(rbuf);
 }
