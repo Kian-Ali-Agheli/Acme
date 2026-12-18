@@ -1461,18 +1461,46 @@ xkill(Text *et, Text *_1, Text *argt, int _2, int _3, Rune *arg, int narg)
 	}
 }
 
+extern char	*fontpipe_patchfont(const char*, const char*);
+extern char	*fontpipe_describefont(const char*);
+
 static Rune Lfix[] = { 'f', 'i', 'x', 0 };
 static Rune Lvar[] = { 'v', 'a', 'r', 0 };
+
+static void
+collectfonttoks(Rune *arg, int narg, Rune **flagp, char **toks, int *ntoksp, int maxtoks)
+{
+	Rune *a, *r;
+	int na, len;
+
+	arg = skipbl(arg, narg, &narg);
+	for(;;){
+		a = findbl(arg, narg, &na);
+		if(a == arg)
+			break;
+		len = narg - na;
+		r = runemalloc(len + 1);
+		runemove(r, arg, len);
+		if(runeeq(r, len, Lfix, 3) || runeeq(r, len, Lvar, 3)){
+			free(*flagp);
+			*flagp = r;
+		}else{
+			if(*ntoksp < maxtoks)
+				toks[(*ntoksp)++] = runetobyte(r, len);
+			free(r);
+		}
+		arg = skipbl(a, na, &narg);
+	}
+}
 
 void
 fontx(Text *et, Text *t, Text *argt, int _0, int _1, Rune *arg, int narg)
 {
-	Rune *a, *r, *flag, *file;
-	int na, nf;
-	char *aa;
+	Rune *r, *flag;
+	char *toks[32], *aa, *desc;
+	int ntoks, na, i, fix, isfullpath;
 	Reffont *newfont;
 	Dirlist *dp;
-	int i, fix;
 
 	USED(_0);
 	USED(_1);
@@ -1481,50 +1509,61 @@ fontx(Text *et, Text *t, Text *argt, int _0, int _1, Rune *arg, int narg)
 		return;
 	t = &et->w->body;
 	flag = nil;
-	file = nil;
-	/* loop condition: *arg is not a blank */
-	nf = 0;
-	for(;;){
-		a = findbl(arg, narg, &na);
-		if(a == arg)
-			break;
-		r = runemalloc(narg-na+1);
-		runemove(r, arg, narg-na);
-		if(runeeq(r, narg-na, Lfix, 3) || runeeq(r, narg-na, Lvar, 3)){
-			free(flag);
-			flag = r;
-		}else{
-			free(file);
-			file = r;
-			nf = narg-na;
-		}
-		arg = skipbl(a, na, &narg);
-	}
+	ntoks = 0;
+
+	collectfonttoks(arg, narg, &flag, toks, &ntoks, nelem(toks));
 	getarg(argt, FALSE, TRUE, &r, &na);
-	if(r)
-		if(runeeq(r, na, Lfix, 3) || runeeq(r, na, Lvar, 3)){
-			free(flag);
-			flag = r;
-		}else{
-			free(file);
-			file = r;
-			nf = na;
-		}
-	fix = 1;
-	if(flag)
-		fix = runeeq(flag, runestrlen(flag), Lfix, 3);
-	else if(file == nil){
-		newfont = rfget(FALSE, FALSE, FALSE, nil);
-		if(newfont)
-			fix = strcmp(newfont->f->name, t->fr.font->name)==0;
+	if(r != nil){
+		collectfonttoks(r, na, &flag, toks, &ntoks, nelem(toks));
+		free(r);
 	}
-	if(file){
-		aa = runetobyte(file, nf);
-		newfont = rfget(fix, flag!=nil, FALSE, aa);
-		free(aa);
-	}else
+
+	/* Font ? [Name]: inspect active window font or named font in +Errors */
+	if(ntoks > 0 && strcmp(toks[0], "?") == 0){
+		desc = fontpipe_describefont(ntoks > 1 ? toks[1] : t->fr.font->name);
+		if(desc != nil){
+			warning(nil, "%s", desc);
+			free(desc);
+		}
+		goto Cleanup;
+	}
+
+	fix = 1;
+	if(flag != nil)
+		fix = runeeq(flag, runestrlen(flag), Lfix, 3);
+	else if(ntoks == 0){
+		newfont = rfget(FALSE, FALSE, FALSE, nil);
+		if(newfont != nil)
+			fix = strcmp(newfont->f->name, t->fr.font->name) == 0;
+	}
+
+	if(ntoks > 0){
+		isfullpath = (ntoks == 1 && (strchr(toks[0], '/') != nil || access(toks[0], AEXIST) == 0));
+		if(isfullpath){
+			newfont = rfget(fix, flag != nil, FALSE, toks[0]);
+		}else{
+			Fmt fmt;
+			char *patchargs;
+
+			fmtstrinit(&fmt);
+			for(i = 0; i < ntoks; i++)
+				fmtprint(&fmt, "%s%s", i > 0 ? " " : "", toks[i]);
+			patchargs = fmtstrflush(&fmt);
+
+			aa = fontpipe_patchfont(t->fr.font->name, patchargs);
+			free(patchargs);
+			if(aa == nil){
+				warning(nil, "Font: %r\n");
+				goto Cleanup;
+			}
+			newfont = rfget(fix, flag != nil, FALSE, aa);
+			free(aa);
+		}
+	}else{
 		newfont = rfget(fix, FALSE, FALSE, nil);
-	if(newfont){
+	}
+
+	if(newfont != nil){
 		draw(screen, t->w->r, textcols[BACK], nil, ZP);
 		rfclose(t->reffont);
 		t->reffont = newfont;
@@ -1542,7 +1581,10 @@ fontx(Text *et, Text *t, Text *argt, int _0, int _1, Rune *arg, int narg)
 		/* avoid shrinking of window due to quantization */
 		colgrow(t->w->col, t->w, -1);
 	}
-	free(file);
+
+Cleanup:
+	for(i = 0; i < ntoks; i++)
+		free(toks[i]);
 	free(flag);
 }
 

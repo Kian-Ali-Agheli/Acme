@@ -15,6 +15,9 @@
 #include <thread.h>
 #include <memdraw.h>
 #include "../fontsrv/a.h"
+#ifdef HAVE_HARFBUZZ
+#include <hbshape.h>
+#endif
 
 /* These are declared extern in a.h but defined in fontsrv/main.c
  * which we don't compile. Define them here. */
@@ -29,10 +32,24 @@ int fontcmp(const void*, const void*);
 static void
 fontsrv_init(void)
 {
+	int i, out;
+
 	qlock(&fontsrv_lk);
 	if(!fontsrv_ready){
 		loadfonts();
 		qsort(xfont, nxfont, sizeof xfont[0], fontcmp);
+		out = 0;
+		for(i = 0; i < nxfont; i++){
+			if(out > 0 && strcmp(xfont[out-1].name, xfont[i].name) == 0){
+				free(xfont[i].name);
+				free(xfont[i].fontfile);
+				continue;
+			}
+			if(out != i)
+				xfont[out] = xfont[i];
+			out++;
+		}
+		nxfont = out;
 		fontsrv_ready = 1;
 	}
 	qunlock(&fontsrv_lk);
@@ -42,10 +59,270 @@ int
 fontcmp(const void *va, const void *vb)
 {
 	XFont *a, *b;
+	int c;
 
 	a = (XFont*)va;
 	b = (XFont*)vb;
-	return strcmp(a->name, b->name);
+	c = strcmp(a->name, b->name);
+	if(c != 0)
+		return c;
+	if(a->rank != b->rank)
+		return b->rank - a->rank;
+	return a->index - b->index;
+}
+
+typedef struct FontSpec FontSpec;
+struct FontSpec
+{
+	char     name[256];
+	int      scale;
+	int      size;
+	int      antialias;
+	int      issubfont;
+	int      range;
+	FontMods mods;
+};
+
+static int
+validtag4(const char *s)
+{
+	int i;
+	uchar c;
+
+	for(i = 0; i < 4; i++){
+		c = (uchar)s[i];
+		if(c < 0x21 || c > 0x7E || c == ',' || c == ':' || c == '/' || c == '=')
+			return 0;
+	}
+	return 1;
+}
+
+static u32int
+packtag4(const char *s)
+{
+	return ((u32int)(uchar)s[0] << 24) |
+	       ((u32int)(uchar)s[1] << 16) |
+	       ((u32int)(uchar)s[2] << 8)  |
+	       (u32int)(uchar)s[3];
+}
+
+static void
+putmod(FontMods *mods, FontMod m)
+{
+	int i;
+
+	/* Later tokens override earlier tokens for the same tag */
+	for(i = 0; i < mods->nmod; i++){
+		if(mods->mod[i].tag == m.tag){
+			mods->mod[i] = m;
+			return;
+		}
+	}
+	if(mods->nmod < MaxFontMods)
+		mods->mod[mods->nmod++] = m;
+}
+
+static void
+delmod(FontMods *mods, u32int tag)
+{
+	int i;
+
+	for(i = 0; i < mods->nmod; i++){
+		if(mods->mod[i].tag == tag){
+			memmove(&mods->mod[i], &mods->mod[i+1],
+				(mods->nmod - i - 1) * sizeof(mods->mod[0]));
+			mods->nmod--;
+			return;
+		}
+	}
+}
+
+/*
+ * Parse one Option A modifier token: +tag, -tag, tag=val, or (if allow_del) tag=.
+ * Sets *isdel=1 when tag= is parsed.
+ */
+static int
+parsetoken(const char *p, int toklen, FontMod *m, int *isdel, const char *ctx)
+{
+	char numbuf[64], *endp;
+	const char *vstr;
+	int vlen, i, isf;
+	double val;
+
+	memset(m, 0, sizeof *m);
+	if(isdel != nil)
+		*isdel = 0;
+
+	if(toklen <= 0){
+		werrstr("empty modifier in '%s'", ctx);
+		return -1;
+	}
+	if(p[0] == '+' || p[0] == '-'){
+		if(toklen != 5 || !validtag4(p + 1)){
+			werrstr("bad feature modifier '%.*s' in '%s': expected +tag or -tag",
+				toklen, p, ctx);
+			return -1;
+		}
+		m->tag = packtag4(p + 1);
+		m->val = (p[0] == '+') ? 1.0 : 0.0;
+		m->kind = FontModFeat;
+		m->isfloat = 0;
+		return 0;
+	}
+	if(toklen == 5 && p[4] == '=' && validtag4(p) && isdel != nil){
+		m->tag = packtag4(p);
+		*isdel = 1;
+		return 0;
+	}
+	if(toklen >= 6 && p[4] == '=' && validtag4(p)){
+		vstr = p + 5;
+		vlen = toklen - 5;
+		if(vlen <= 0 || vlen >= (int)sizeof(numbuf) ||
+		   vstr[0] == ' ' || vstr[0] == '\t'){
+			werrstr("bad value in modifier '%.*s' in '%s'", toklen, p, ctx);
+			return -1;
+		}
+		memmove(numbuf, vstr, vlen);
+		numbuf[vlen] = '\0';
+		val = strtod(numbuf, &endp);
+		/* Reject partial parses, NaN, and Inf without needing <math.h> */
+		if(endp != numbuf + vlen || !(val == val) || (val - val != 0.0)){
+			werrstr("bad numeric value in modifier '%.*s' in '%s'", toklen, p, ctx);
+			return -1;
+		}
+		isf = 0;
+		for(i = 0; i < vlen; i++){
+			if(numbuf[i] == '.' || numbuf[i] == 'e' || numbuf[i] == 'E' || numbuf[i] == '-')
+				isf = 1;
+		}
+		m->tag = packtag4(p);
+		m->val = val;
+		m->kind = FontModAssign;
+		m->isfloat = (uchar)isf;
+		return 0;
+	}
+
+	werrstr("bad font modifier '%.*s' in '%s': expected +tag, -tag, or tag=val",
+		toklen, p, ctx);
+	return -1;
+}
+
+static int
+parsemods(const char *s, FontMods *mods, const char *fullpath)
+{
+	const char *p, *comma, *tokend;
+	int toklen, isdel;
+	FontMod m;
+
+	mods->nmod = 0;
+	if(*s == '\0')
+		return 0;
+	if(*s != ':'){
+		werrstr("bad size modifier '%s' in font path '%s': expected colon-separated tags, e.g. 13a:wght=450:+calt",
+			s, fullpath);
+		return -1;
+	}
+
+	p = s;
+	while(*p == ':'){
+		p++;
+		comma = strchr(p, ':');
+		tokend = comma ? comma : p + strlen(p);
+		toklen = (int)(tokend - p);
+		if(parsetoken(p, toklen, &m, &isdel, fullpath) < 0)
+			return -1;
+		if(isdel)
+			delmod(mods, m.tag);
+		else
+			putmod(mods, m);
+		p = tokend;
+	}
+	return 0;
+}
+
+static int
+parsefontspec(const char *path, FontSpec *out)
+{
+	const char *p, *q, *s1, *s2;
+	char sizebuf[512];
+	char *endp;
+	int nlen, slen, sz;
+
+	memset(out, 0, sizeof *out);
+	out->scale = 1;
+	if(path == nil)
+		return -1;
+
+	p = path;
+	if(strncmp(p, "/mnt/font/", 10) == 0)
+		p += 10;
+	q = p;
+	while('0' <= *q && *q <= '9')
+		q++;
+	if(q > p && *q == '*'){
+		out->scale = atoi((char*)p);
+		if(out->scale < 1)
+			out->scale = 1;
+		p = q + 1;
+	}
+
+	s1 = strchr(p, '/');
+	if(s1 == nil){
+		werrstr("bad font path '%s': expected Name/Size/font, e.g. DejaVuSansMono/13a/font", path);
+		return -1;
+	}
+	nlen = (int)(s1 - p);
+	if(nlen <= 0 || nlen >= (int)sizeof(out->name)){
+		werrstr("bad font name in '%s'", path);
+		return -1;
+	}
+	memmove(out->name, p, nlen);
+	out->name[nlen] = '\0';
+
+	s2 = strchr(s1 + 1, '/');
+	if(s2 == nil){
+		werrstr("bad font path '%s': expected Name/Size/font, e.g. DejaVuSansMono/13a/font", path);
+		return -1;
+	}
+	slen = (int)(s2 - (s1 + 1));
+	if(slen <= 0 || slen >= (int)sizeof(sizebuf)){
+		werrstr("bad size segment in '%s'", path);
+		return -1;
+	}
+	memmove(sizebuf, s1 + 1, slen);
+	sizebuf[slen] = '\0';
+
+	sz = (int)strtol(sizebuf, &endp, 10);
+	if(sz <= 0){
+		werrstr("bad size '%s' in font path '%s': expected points, e.g. 13 or 13a (antialiased)",
+			sizebuf, path);
+		return -1;
+	}
+	out->size = sz;
+	if(*endp == 'a'){
+		out->antialias = 1;
+		endp++;
+	}
+	if(parsemods(endp, &out->mods, path) < 0)
+		return -1;
+
+	q = s2 + 1;
+	if(strcmp(q, "font") == 0){
+		out->issubfont = 0;
+		out->range = 0;
+	}else if(q[0] == 'x' && strlen(q) > 7 && strcmp(q + 7, ".bit") == 0){
+		out->range = (int)strtoul(q + 1, &endp, 16);
+		if(endp != q + 7 || out->range % SubfontSize != 0){
+			werrstr("bad subfont file '%s' in font path '%s'", q, path);
+			return -1;
+		}
+		out->range /= SubfontSize;
+		out->issubfont = 1;
+	}else{
+		werrstr("bad font path '%s': last element must be 'font', e.g. DejaVuSansMono/13a/font", path);
+		return -1;
+	}
+	return 0;
 }
 
 static int
@@ -113,6 +390,280 @@ fontsrv_listfonts(void)
 		print("%s\n", xfont[i].name);
 }
 
+static int
+parsesizetok(const char *p, int len, int *szp, int *aap)
+{
+	char buf[32], *endp;
+	long sz;
+
+	if(len <= 0 || len >= (int)sizeof(buf) || p[0] < '0' || p[0] > '9')
+		return 0;
+	memmove(buf, p, len);
+	buf[len] = '\0';
+	sz = strtol(buf, &endp, 10);
+	if(sz <= 0 || sz > 1000)
+		return 0;
+	if(*endp == 'a' && endp[1] == '\0'){
+		*szp = (int)sz;
+		*aap = 1;
+		return 1;
+	}
+	if(*endp == '\0'){
+		*szp = (int)sz;
+		*aap = 0;
+		return 1;
+	}
+	return 0;
+}
+
+static char*
+patchonefont(const char *entry, int elen, const char *args, int scale_ratio_num, int scale_ratio_den)
+{
+	char *ebuf;
+	const char *p, *q, *prefix_end;
+	FontSpec spec;
+	Fmt fmt;
+	int i, has_mnt, has_scale;
+
+	ebuf = malloc(elen + 1);
+	if(ebuf == nil)
+		return nil;
+	memmove(ebuf, entry, elen);
+	ebuf[elen] = '\0';
+
+	if(parsefontspec(ebuf, &spec) < 0 || spec.issubfont){
+		werrstr("cannot patch non-scalable font '%s'", ebuf);
+		free(ebuf);
+		return nil;
+	}
+
+	/* Detect prefixes so reconstructed path matches libdraw conventions */
+	p = ebuf;
+	has_mnt = (strncmp(p, "/mnt/font/", 10) == 0);
+	if(has_mnt)
+		p += 10;
+	q = p;
+	while('0' <= *q && *q <= '9')
+		q++;
+	has_scale = (q > p && *q == '*');
+	prefix_end = has_scale ? q + 1 : p;
+	USED(prefix_end);
+	free(ebuf);
+
+	if(!fontsrv_ready)
+		fontsrv_init();
+
+	/* Apply whitespace-separated patch tokens left to right */
+	p = args;
+	while(*p){
+		const char *tok;
+		int tlen, sz, aa, isdel, idx;
+		FontMod m;
+		char fbuf[256];
+
+		while(*p == ' ' || *p == '\t' || *p == '\n')
+			p++;
+		if(*p == '\0')
+			break;
+		tok = p;
+		while(*p && *p != ' ' && *p != '\t' && *p != '\n')
+			p++;
+		tlen = (int)(p - tok);
+
+		if(tlen == 5 && strncmp(tok, "reset", 5) == 0){
+			spec.mods.nmod = 0;
+			continue;
+		}
+		if(parsesizetok(tok, tlen, &sz, &aa)){
+			if(scale_ratio_den > 0)
+				sz = (sz * scale_ratio_num + scale_ratio_den/2) / scale_ratio_den;
+			if(sz < 1)
+				sz = 1;
+			spec.size = sz;
+			spec.antialias = aa;
+			continue;
+		}
+		if(parsetoken(tok, tlen, &m, &isdel, args) == 0){
+			if(isdel)
+				delmod(&spec.mods, m.tag);
+			else
+				putmod(&spec.mods, m);
+			continue;
+		}
+		/* Allow bare installed font name to switch family while keeping size/AA */
+		if(tlen < (int)sizeof(fbuf)){
+			memmove(fbuf, tok, tlen);
+			fbuf[tlen] = '\0';
+			idx = findxfont(fbuf);
+			if(idx >= 0){
+				snprint(spec.name, sizeof(spec.name), "%s", xfont[idx].name);
+				spec.mods.nmod = 0;
+				continue;
+			}
+		}
+		return nil;	/* werrstr already set by parsetoken */
+	}
+
+	fmtstrinit(&fmt);
+	if(has_mnt)
+		fmtprint(&fmt, "/mnt/font/");
+	if(has_scale)
+		fmtprint(&fmt, "%d*", spec.scale);
+	fmtprint(&fmt, "%s/%d%s", spec.name, spec.size, spec.antialias ? "a" : "");
+	for(i = 0; i < spec.mods.nmod; i++){
+		u32int tag = spec.mods.mod[i].tag;
+		if(spec.mods.mod[i].kind == FontModFeat){
+			fmtprint(&fmt, ":%c%c%c%c%c",
+				spec.mods.mod[i].val != 0.0 ? '+' : '-',
+				(tag>>24)&0xff, (tag>>16)&0xff, (tag>>8)&0xff, tag&0xff);
+		}else{
+			fmtprint(&fmt, ":%c%c%c%c=%g",
+				(tag>>24)&0xff, (tag>>16)&0xff, (tag>>8)&0xff, tag&0xff,
+				spec.mods.mod[i].val);
+		}
+	}
+	fmtprint(&fmt, "/font");
+	return fmtstrflush(&fmt);
+}
+
+char*
+fontpipe_patchfont(const char *curfont, const char *args)
+{
+	const char *p, *comma;
+	int first_scale = 0, first = 1;
+	Fmt fmt;
+
+	if(curfont == nil || args == nil)
+		return nil;
+
+	fmtstrinit(&fmt);
+	p = curfont;
+	while(*p){
+		int elen, sc = 1;
+		const char *q;
+		char *one;
+
+		comma = strchr(p, ',');
+		elen = comma ? (int)(comma - p) : (int)strlen(p);
+
+		q = p;
+		if(elen > 10 && strncmp(q, "/mnt/font/", 10) == 0)
+			q += 10;
+		{
+			const char *r = q;
+			while(r < p + elen && '0' <= *r && *r <= '9')
+				r++;
+			if(r > q && r < p + elen && *r == '*'){
+				sc = atoi((char*)q);
+				if(sc < 1)
+					sc = 1;
+			}
+		}
+		if(first)
+			first_scale = sc;
+
+		one = patchonefont(p, elen, args, sc, first ? 0 : first_scale);
+		if(one == nil){
+			free(fmtstrflush(&fmt));
+			return nil;
+		}
+		if(!first)
+			fmtprint(&fmt, ",");
+		fmtprint(&fmt, "%s", one);
+		free(one);
+		first = 0;
+
+		if(comma == nil)
+			break;
+		p = comma + 1;
+	}
+	return fmtstrflush(&fmt);
+}
+
+char*
+fontpipe_describefont(const char *spec)
+{
+	char first[512];
+	const char *comma;
+	FontSpec fs;
+	int idx, is_spec;
+	char *desc, *out;
+
+	if(spec == nil || spec[0] == '\0')
+		return smprint("no font specified\n");
+
+	fontsrv_init();
+
+	comma = strchr(spec, ',');
+	if(comma != nil){
+		int n = (int)(comma - spec);
+		if(n >= (int)sizeof(first))
+			n = sizeof(first) - 1;
+		memmove(first, spec, n);
+		first[n] = '\0';
+	}else
+		snprint(first, sizeof(first), "%s", spec);
+
+	is_spec = (strchr(first, '/') != nil);
+	if(is_spec){
+		if(parsefontspec(first, &fs) < 0)
+			return smprint("current: %s\n  (bitmap / non-FreeType font; no OpenType tables)\n", spec);
+		idx = findxfont(fs.name);
+	}else{
+		idx = findxfont(first);
+	}
+
+	if(idx < 0)
+		return smprint("font '%s' is not installed ('acme --fonts' lists all)\n",
+			is_spec ? fs.name : first);
+
+#ifdef HAVE_HARFBUZZ
+	desc = hb_describe_font(xfont[idx].fontfile, xfont[idx].index, xfont[idx].name);
+#else
+	desc = smprint("%s (%s)\n  (built without HarfBuzz; OpenType inspection unavailable)\n",
+		xfont[idx].name, xfont[idx].fontfile);
+#endif
+	if(is_spec){
+		out = smprint("current: %s\n%s", spec, desc);
+		free(desc);
+		return out;
+	}
+	return desc;
+}
+
+void
+fontsrv_describefont(char *name)
+{
+	char *desc;
+	int i, shown;
+
+	fontsrv_init();
+
+	/* Accept either a bare font name or a full Name/Size/font spec */
+	if(strchr(name, '/') == nil && findxfont(name) < 0){
+		fprint(2, "acme: font '%s' is not installed\n", name);
+		shown = 0;
+		for(i = 0; i < nxfont; i++){
+			if(cistrstr(xfont[i].name, name) != nil){
+				if(shown == 0)
+					fprint(2, "	matching installed fonts:\n");
+				if(shown < 12)
+					fprint(2, "	  %s\n", xfont[i].name);
+				shown++;
+			}
+		}
+		if(shown > 12)
+			fprint(2, "	  ... (%d total matches)\n", shown);
+		threadexitsall("font");
+	}
+
+	desc = fontpipe_describefont(name);
+	if(desc != nil){
+		print("%s", desc);
+		free(desc);
+	}
+}
+
 /*
  * Resolve a font path before the display is opened.  A path naming
  * an existing file (a Plan 9 bitmap font) is returned unchanged.
@@ -125,53 +676,47 @@ fontsrv_listfonts(void)
 char*
 fontsrv_resolvefont(char *path, int userspecified)
 {
-	char *p, *q, *buf, *slash, *sub, *new;
+	FontSpec spec;
+	char *p, *q, *slash, *sub, *new;
 
-	if(access(path, AEXIST) == 0)	/* a font file on disk */
+	if(access(path, AEXIST) == 0)	/* a Plan 9 bitmap font file on disk */
 		return path;
 
-	p = path;
-	if(strncmp(p, "/mnt/font/", 10) == 0)
-		p += 10;
-	q = p;	/* skip scale prefix NN* */
-	while('0' <= *q && *q <= '9')
-		q++;
-	if(q > p && *q == '*')
-		p = q+1;
-
-	buf = strdup(p);
-	if(buf == nil)
-		sysfatal("out of memory");
-	slash = strchr(buf, '/');
-	if(slash == nil){
-		if(!userspecified){
-			free(buf);
+	if(parsefontspec(path, &spec) < 0 || spec.issubfont){
+		if(!userspecified)
 			return path;
-		}
-		fprint(2, "acme: bad font '%s': not a font file, and not of the form Name/Size/font\n", path);
-		fprint(2, "	example: -f 'DejaVuSansMono/13a/font' (Size in pixels; trailing 'a' = antialiased)\n");
+		fprint(2, "acme: %r\n");
+		fprint(2, "	example: -f 'DejaVuSansMono/13a/font' or 'CascadiaCode-Regular/13a:wght=450:+calt/font'\n");
 		fprint(2, "	run 'acme --fonts' to list installed font names, 'acme --help' for details\n");
 		threadexitsall("font");
 	}
-	*slash = '\0';
 
 	fontsrv_init();
-	if(findxfont(buf) >= 0){
-		free(buf);
+	if(findxfont(spec.name) >= 0)
 		return path;
-	}
 
-	sub = matchmono(buf);
+	/* Locate tail after Name/ so fallback substitution preserves Size+modifiers/font */
+	p = path;
+	if(strncmp(p, "/mnt/font/", 10) == 0)
+		p += 10;
+	q = p;
+	while('0' <= *q && *q <= '9')
+		q++;
+	if(q > p && *q == '*')
+		p = q + 1;
+	slash = strchr(p, '/');
+
+	sub = matchmono(spec.name);
 	if(sub == nil){
-		fprint(2, "acme: font '%s' is not installed and fontconfig found no monospace substitute\n", buf);
+		fprint(2, "acme: font '%s' is not installed and fontconfig found no monospace substitute\n", spec.name);
 		threadexitsall("font");
 	}
 
 	if(userspecified){
-		fprint(2, "acme: font '%s' is not installed (fontconfig has no font by that name)\n", buf);
+		fprint(2, "acme: font '%s' is not installed (fontconfig has no font by that name)\n", spec.name);
 		fprint(2, "	run 'acme --fonts' to list installed font names\n");
 		fprint(2, "	closest installed monospace font: try -f '%s/%s'\n", sub, slash+1);
-		if(strcmp(buf, "DejaVuSansMono") == 0)
+		if(strcmp(spec.name, "DejaVuSansMono") == 0)
 			fprint(2, "	on Fedora, 'sudo dnf install dejavu-sans-mono-fonts' installs it\n");
 		fprint(2, "	fonts are set with -f, -F or $font; run 'acme --help' for details\n");
 		threadexitsall("font");
@@ -180,13 +725,12 @@ fontsrv_resolvefont(char *path, int userspecified)
 	new = smprint("%.*s%s/%s", (int)(p-path), path, sub, slash+1);
 	if(new == nil)
 		sysfatal("out of memory");
-	fprint(2, "acme: default font %s is not installed; using %s instead\n", buf, sub);
-	if(strcmp(buf, "DejaVuSansMono") == 0)
+	fprint(2, "acme: default font %s is not installed; using %s instead\n", spec.name, sub);
+	if(strcmp(spec.name, "DejaVuSansMono") == 0)
 		fprint(2, "	(on Fedora, 'sudo dnf install dejavu-sans-mono-fonts' restores it;\n"
 			"	or choose a font with -f or $font — run 'acme --help' for details)\n");
 	else
 		fprint(2, "	(install it, or choose a font with -f or $font — run 'acme --help' for details)\n");
-	free(buf);
 	return new;
 }
 
@@ -228,6 +772,7 @@ struct Fontarg
 	int	antialias;
 	int	issubfont;	/* 0 = font header, 1 = subfont bitmap */
 	int	range;		/* subfont range index */
+	FontMods mods;
 };
 
 static int g_fbs[512];
@@ -674,8 +1219,8 @@ writesubfontfile(Fontarg *a)
 	f = &xfont[a->fontidx];
 	qlock(&fontsrv_lk);
 	load(f);
-	sf = mksubfont(f, f->name, a->range*SubfontSize,
-		((a->range+1)*SubfontSize)-1, a->size, a->antialias);
+	sf = mksubfont_mods(f, f->name, a->range*SubfontSize,
+		((a->range+1)*SubfontSize)-1, a->size, a->antialias, &a->mods);
 	qunlock(&fontsrv_lk);
 
 	if(sf == nil)
@@ -726,46 +1271,50 @@ fontproc(void *v)
 
 #ifdef HAVE_HARFBUZZ
 /*
- * Resolve a Font->name ("Brill-Roman/12a/font") to its xfont index,
- * pixel size, and antialias flag. Returns -1 for bitmap/non-FT fonts.
+ * Resolve a Font->name ("Brill-Roman/12a/font" or
+ * "CascadiaCode-Regular/13a:wght=450:+calt/font") to its xfont index,
+ * pixel size, antialias flag, and modifier list. Returns -1 for
+ * bitmap/non-FT fonts.
  */
+int
+fontpipe_lookup_mods(const char *fontname, int *pxsize, int *antialias,
+                     u32int *tags, double *vals, uchar *kinds, uchar *isfloat,
+                     int maxmods, int *nmods)
+{
+	FontSpec spec;
+	int i, n;
+
+	if(nmods != nil)
+		*nmods = 0;
+	if(!fontsrv_ready)
+		fontsrv_init();
+	if(parsefontspec(fontname, &spec) < 0)
+		return -1;
+	i = findxfont(spec.name);
+	if(i < 0)
+		return -1;
+
+	*pxsize = spec.size;
+	*antialias = spec.antialias;
+	if(nmods != nil && tags != nil && vals != nil && kinds != nil && isfloat != nil){
+		n = spec.mods.nmod;
+		if(n > maxmods)
+			n = maxmods;
+		for(int j = 0; j < n; j++){
+			tags[j]    = spec.mods.mod[j].tag;
+			vals[j]    = spec.mods.mod[j].val;
+			kinds[j]   = spec.mods.mod[j].kind;
+			isfloat[j] = spec.mods.mod[j].isfloat;
+		}
+		*nmods = n;
+	}
+	return i;
+}
+
 int
 fontpipe_lookup(const char *fontname, int *pxsize, int *antialias)
 {
-	char name[256], *p, *q;
-	int i, sz;
-	int scale = 1;
-
-	if(fontname == nil)
-		return -1;
-	/* Strip optional /mnt/font/ prefix */
-	if(strncmp(fontname, "/mnt/font/", 10) == 0)
-		fontname += 10;
-	q = (char*)fontname;
-	while('0' <= *q && *q <= '9')
-		q++;
-	if(q > fontname && *q == '*'){
-		scale = atoi(fontname);
-		if(scale < 1)
-			scale = 1;
-		fontname = q + 1;
-	}
-	p = strchr(fontname, '/');
-	if(p == nil || (size_t)(p - fontname) >= sizeof(name))
-		return -1;
-	memmove(name, fontname, p - fontname);
-	name[p - fontname] = '\0';
-
-	sz = strtol(p + 1, &q, 10);
-	if(sz <= 0)
-		return -1;
-	*pxsize = sz;
-	*antialias = (*q == 'a');
-
-	for(i = 0; i < nxfont; i++)
-		if(strcmp(xfont[i].name, name) == 0)
-			return i;
-	return -1;
+	return fontpipe_lookup_mods(fontname, pxsize, antialias, nil, nil, nil, nil, 0, nil);
 }
 
 const char*
@@ -796,83 +1345,28 @@ fontpipe_fallbacks(int *out, int maxout)
 static int
 parsefontpath(char *name, Fontarg *a)
 {
-	char *buf, *fontname, *sizep, *filep, *p;
-	int size, antialias;
+	FontSpec spec;
+	char *p;
 
-	buf = strdup(name);
-	if(buf == nil)
+	if(parsefontspec(name, &spec) < 0)
 		return -1;
 
-	/* split into fontname/size/file */
-	fontname = buf;
-	sizep = strchr(fontname, '/');
-	if(sizep == nil){
-		werrstr("bad font path '%s': expected Name/Size/font, e.g. DejaVuSansMono/13a/font", name);
-		free(buf);
-		return -1;
-	}
-	*sizep++ = '\0';
-
-	filep = strchr(sizep, '/');
-	if(filep == nil){
-		werrstr("bad font path '%s': expected Name/Size/font, e.g. DejaVuSansMono/13a/font", name);
-		free(buf);
-		return -1;
-	}
-	*filep++ = '\0';
-
-	/* parse size and antialias flag */
-	size = strtol(sizep, &p, 10);
-	if(size <= 0){
-		werrstr("bad size '%s' in font path '%s': expected pixels, e.g. 13 or 13a (antialiased)", sizep, name);
-		free(buf);
-		return -1;
-	}
-	antialias = 0;
-	if(*p == 'a'){
-		antialias = 1;
-		p++;
-	}
-	if(*p != '\0'){
-		werrstr("bad size '%s' in font path '%s': expected pixels, e.g. 13 or 13a (antialiased)", sizep, name);
-		free(buf);
-		return -1;
-	}
-
-	/* find font by name */
-	a->fontidx = findxfont(fontname);
+	a->fontidx = findxfont(spec.name);
 	if(a->fontidx < 0){
-		p = matchmono(fontname);
+		p = matchmono(spec.name);
 		if(p != nil)
-			werrstr("font '%s' is not installed; closest monospace font is '%s' ('acme --fonts' lists all)", fontname, p);
+			werrstr("font '%s' is not installed; closest monospace font is '%s' ('acme --fonts' lists all)",
+				spec.name, p);
 		else
-			werrstr("font '%s' is not installed ('acme --fonts' lists installed fonts)", fontname);
-		free(buf);
+			werrstr("font '%s' is not installed ('acme --fonts' lists installed fonts)", spec.name);
 		return -1;
 	}
 
-	a->size = size;
-	a->antialias = antialias;
-
-	if(strcmp(filep, "font") == 0){
-		a->issubfont = 0;
-		a->range = 0;
-	}else if(filep[0] == 'x' && strlen(filep) > 7 && strcmp(filep+7, ".bit") == 0){
-		a->range = strtoul(filep+1, &p, 16);
-		if(p != filep+7 || a->range % SubfontSize != 0){
-			werrstr("bad subfont file '%s' in font path '%s'", filep, name);
-			free(buf);
-			return -1;
-		}
-		a->range /= SubfontSize;
-		a->issubfont = 1;
-	}else{
-		werrstr("bad font path '%s': last element must be 'font', e.g. DejaVuSansMono/13a/font", name);
-		free(buf);
-		return -1;
-	}
-
-	free(buf);
+	a->size = spec.size;
+	a->antialias = spec.antialias;
+	a->issubfont = spec.issubfont;
+	a->range = spec.range;
+	a->mods = spec.mods;
 	return 0;
 }
 

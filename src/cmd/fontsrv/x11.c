@@ -4,6 +4,7 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_MULTIPLE_MASTERS_H
 
 #include <libc.h>
 #include <draw.h>
@@ -66,22 +67,37 @@ loadfonts(void)
 	xfont = emalloc9p(sysfonts->nfont*sizeof xfont[0]);
 	memset(xfont, 0, sysfonts->nfont*sizeof xfont[0]);
 	for(i=0; i<sysfonts->nfont; i++) {
-		FcChar8 *fullname, *fontfile;
-		int index;
+		FcChar8 *fullname, *fontfile, *fmt;
+		FcBool scalable, variable;
+		int index, rank;
 		FcPattern *pat = sysfonts->fonts[i];
 
+		scalable = FcFalse;
+		if(FcPatternGetBool(pat, FC_SCALABLE, 0, &scalable) != FcResultMatch || !scalable)
+			continue;
 		if(FcPatternGetString(pat, FC_POSTSCRIPT_NAME, 0, &fullname) != FcResultMatch ||
 		   FcPatternGetString(pat, FC_FILE, 0, &fontfile) != FcResultMatch     ||
 		   FcPatternGetInteger(pat, FC_INDEX, 0, &index) != FcResultMatch)
 			continue;
 
+		rank = 1;
+		if(FcPatternGetString(pat, FC_FONTFORMAT, 0, &fmt) == FcResultMatch){
+			if(strcmp((char*)fmt, "TrueType") == 0 || strcmp((char*)fmt, "CFF") == 0)
+				rank = 4;
+			else if(strcmp((char*)fmt, "Type 1") == 0)
+				rank = 2;
+		}
+		variable = FcFalse;
+		if(FcPatternGetBool(pat, FC_VARIABLE, 0, &variable) == FcResultMatch && variable)
+			rank += 1;
+
 		xfont[nxfont].name     = strdup((char*)fullname);
 		xfont[nxfont].fontfile = strdup((char*)fontfile);
 		xfont[nxfont].index    = index;
+		xfont[nxfont].rank     = rank;
 		nxfont++;
 	}
-
-	FcFontSetDestroy(sysfonts);
+	/* Do NOT call FcFontSetDestroy(sysfonts): FcConfigGetFonts() owns it. */
 }
 
 void
@@ -145,8 +161,93 @@ iscombining(int r)
 		(r >= 0xFE20 && r <= 0xFE2F);
 }
 
+static FT_Fixed
+quantize_coord(double dv, FT_Fixed minv, FT_Fixed maxv)
+{
+	double dmin, dmax;
+	long q;
+	FT_Fixed v;
+
+	dmin = (double)minv / 65536.0;
+	dmax = (double)maxv / 65536.0;
+	if(dv < dmin)
+		dv = dmin;
+	if(dv > dmax)
+		dv = dmax;
+	/* Quantize to 1/16 design unit without shifting negative ints */
+	q = (long)(dv * 16.0 + (dv >= 0.0 ? 0.5 : -0.5));
+	v = (FT_Fixed)(q * 4096L);
+	if(v < minv)
+		v = minv;
+	if(v > maxv)
+		v = maxv;
+	return v;
+}
+
+static void
+applyaxes(FT_Face face, int face_index, int size, const FontMods *mods)
+{
+	FT_MM_Var *mm;
+	FT_Fixed *coords;
+	int i, j, has_opsz, changed;
+
+	if(!FT_HAS_MULTIPLE_MASTERS(face))
+		return;
+	if(FT_Get_MM_Var(face, &mm) != 0)
+		return;
+
+	coords = malloc(mm->num_axis * sizeof(FT_Fixed));
+	if(coords == nil){
+		FT_Done_MM_Var(lib, mm);
+		return;
+	}
+
+	/* Seed defaults or the named instance already selected by face_index */
+	if(FT_Get_Var_Design_Coordinates(face, mm->num_axis, coords) != 0){
+		for(i = 0; i < (int)mm->num_axis; i++)
+			coords[i] = mm->axis[i].def;
+	}
+
+	has_opsz = 0;
+	changed = 0;
+	if(mods != nil){
+		for(j = 0; j < mods->nmod; j++){
+			if(mods->mod[j].kind != FontModAssign)
+				continue;
+			for(i = 0; i < (int)mm->num_axis; i++){
+				if(mm->axis[i].tag == mods->mod[j].tag){
+					coords[i] = quantize_coord(mods->mod[j].val,
+						mm->axis[i].minimum, mm->axis[i].maximum);
+					changed = 1;
+					if(mm->axis[i].tag == FT_MAKE_TAG('o','p','s','z'))
+						has_opsz = 1;
+					break;
+				}
+			}
+		}
+	}
+
+	/* Auto-bind opsz to logical point size unless pinned or using a named instance */
+	if(!has_opsz && (face_index >> 16) == 0){
+		for(i = 0; i < (int)mm->num_axis; i++){
+			if(mm->axis[i].tag == FT_MAKE_TAG('o','p','s','z')){
+				coords[i] = quantize_coord((double)size,
+					mm->axis[i].minimum, mm->axis[i].maximum);
+				changed = 1;
+				break;
+			}
+		}
+	}
+
+	if(changed)
+		FT_Set_Var_Design_Coordinates(face, mm->num_axis, coords);
+
+	free(coords);
+	FT_Done_MM_Var(lib, mm);
+}
+
 Memsubfont*
-mksubfont(XFont *xf, char *name, int lo, int hi, int size, int antialias)
+mksubfont_mods(XFont *xf, char *name, int lo, int hi, int size, int antialias, const FontMods *mods)
 {
 	int e;
 	Memimage *m, *mc, *m1;
@@ -171,6 +272,7 @@ mksubfont(XFont *xf, char *name, int lo, int hi, int size, int antialias)
 		FT_Done_Face(face);
 		return nil;
 	}
+	applyaxes(face, xf->index, size, mods);
 
 	pixel_size = (dpi*size)/72.0;
 	w = x = (int)((face->max_advance_width) * pixel_size/xf->unit + 0.99999999);
@@ -301,4 +403,10 @@ mksubfont(XFont *xf, char *name, int lo, int hi, int size, int antialias)
 	sf->bits = m1;
 
 	return sf;
+}
+
+Memsubfont*
+mksubfont(XFont *xf, char *name, int lo, int hi, int size, int antialias)
+{
+	return mksubfont_mods(xf, name, lo, hi, size, antialias, nil);
 }

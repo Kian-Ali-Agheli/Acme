@@ -7,6 +7,28 @@ enum {
 	MaxSubfont = (Runemax+1)/SubfontSize,
 };
 
+enum {
+	FontModFeat   = 0,	/* +tag (val=1) or -tag (val=0) */
+	FontModAssign = 1,	/* tag=value (fvar axis float or feature uint) */
+	MaxFontMods   = 32,
+};
+
+typedef struct FontMod FontMod;
+struct FontMod
+{
+	u32int	tag;
+	double	val;
+	uchar	kind;
+	uchar	isfloat;
+};
+
+typedef struct FontMods FontMods;
+struct FontMods
+{
+	FontMod	mod[MaxFontMods];
+	int	nmod;
+};
+
 struct XFont
 {
 	char *name;
@@ -24,11 +46,13 @@ struct XFont
 	// fontconfig workarround, as FC_FULLNAME does not work for matching fonts.
 	char *fontfile;
 	int  index;
+	int  rank;	/* format priority for deduplication (SFNT > Type 1) */
 };
 
 void	loadfonts(void);
 void	load(XFont*);
 Memsubfont*	mksubfont(XFont*, char*, int, int, int, int);
+Memsubfont*	mksubfont_mods(XFont*, char*, int, int, int, int, const FontMods*);
 
 extern XFont *xfont;
 extern int nxfont;

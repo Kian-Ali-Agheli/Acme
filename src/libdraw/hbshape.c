@@ -8,26 +8,72 @@
 #include <string.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_MULTIPLE_MASTERS_H
 #include <hb.h>
 #include <hb-ft.h>
+#include <hb-ot.h>
 
-extern int fontpipe_lookup(const char *fontname, int *pxsize, int *antialias);
+extern int fontpipe_lookup_mods(const char *fontname, int *pxsize, int *antialias,
+                                u32int *tags, double *vals, uchar *kinds, uchar *isfloat,
+                                int maxmods, int *nmods);
 extern const char *fontpipe_filepath(int xidx, int *face_index);
 extern int fontpipe_fallbacks(int *out, int maxout);
 
-/* --- Per-(xidx, pxsize) FT_Face + hb_font_t cache --- */
+enum {
+	HB_MOD_FEAT   = 0,
+	HB_MOD_ASSIGN = 1,
+	MAX_HBMODS    = 32,
+	MAX_HBAXES    = 16,
+	MAX_HBFACES   = 128,
+	MAX_HBSTYLES  = 64,
+};
+
+typedef struct HbMod HbMod;
+struct HbMod {
+	u32int tag;
+	double val;
+	uchar  kind;
+	uchar  isfloat;
+};
+
+/* --- Per-(xidx, pxsize, quantized axis coords) FT_Face + hb_font_t cache --- */
 typedef struct HbFace HbFace;
 struct HbFace {
 	int        xidx;
 	int        pxsize;
+	int        face_idx;
+	int        naxes;
+	u32int     axis_tags[MAX_HBAXES];
+	FT_Fixed   axis_min[MAX_HBAXES];
+	FT_Fixed   axis_max[MAX_HBAXES];
+	FT_Fixed   axis_base[MAX_HBAXES];   /* defaults or named-instance coords */
+	FT_Fixed   axis_coords[MAX_HBAXES]; /* active quantized coords */
 	FT_Face    ft;
 	hb_font_t *hb;
+	ulong      last_used;
+	int        valid;
 };
 
-#define MAX_HBFACES 128
+/* --- Per-Font->name style cache (separates features from glyph-atlas HbFace) --- */
+typedef struct HbStyle HbStyle;
+struct HbStyle {
+	char         name[512];
+	HbFace      *primary;
+	int          pxsize;
+	int          aa;
+	hb_feature_t feats[MAX_HBMODS];
+	int          nfeats;
+	HbMod        fwd_axes[MAX_HBAXES];
+	int          nfwd_axes;
+	ulong        last_used;
+	int          valid;
+};
+
 static FT_Library g_ftlib;
 static HbFace     g_faces[MAX_HBFACES];
 static int        g_nfaces;
+static HbStyle    g_styles[MAX_HBSTYLES];
+static ulong      g_use_clock;
 static int        g_disabled = -1;
 
 /* --- Shelf-packed GREY8 Image* atlas (zero devdraw protocol changes) --- */
@@ -60,23 +106,141 @@ hb_enabled(void)
 	return !g_disabled;
 }
 
-static HbFace*
-get_hbface(int xidx, int pxsize)
+void hb_flush_atlas(void);
+
+static FT_Fixed
+hb_quantize_coord(double dv, FT_Fixed minv, FT_Fixed maxv)
 {
-	int i, face_idx = 0;
+	double dmin = (double)minv / 65536.0;
+	double dmax = (double)maxv / 65536.0;
+	long q;
+	FT_Fixed v;
+
+	if(dv < dmin) dv = dmin;
+	if(dv > dmax) dv = dmax;
+	q = (long)(dv * 16.0 + (dv >= 0.0 ? 0.5 : -0.5));
+	v = (FT_Fixed)(q * 4096L);
+	if(v < minv) v = minv;
+	if(v > maxv) v = maxv;
+	return v;
+}
+
+static int
+compute_target_coords(int naxes, const u32int *tags,
+                      const FT_Fixed *mins, const FT_Fixed *maxs,
+                      const FT_Fixed *base, int face_idx, int pxsize,
+                      const HbMod *mods, int nmods, FT_Fixed *out)
+{
+	int i, j, has_opsz = 0, changed = 0;
+
+	for(i = 0; i < naxes; i++)
+		out[i] = base[i];
+
+	for(j = 0; j < nmods; j++) {
+		if(mods[j].kind != HB_MOD_ASSIGN)
+			continue;
+		for(i = 0; i < naxes; i++) {
+			if(tags[i] == mods[j].tag) {
+				out[i] = hb_quantize_coord(mods[j].val, mins[i], maxs[i]);
+				changed = 1;
+				if(tags[i] == FT_MAKE_TAG('o','p','s','z'))
+					has_opsz = 1;
+				break;
+			}
+		}
+	}
+
+	if(!has_opsz && (face_idx >> 16) == 0) {
+		for(i = 0; i < naxes; i++) {
+			if(tags[i] == FT_MAKE_TAG('o','p','s','z')) {
+				out[i] = hb_quantize_coord((double)pxsize, mins[i], maxs[i]);
+				changed = 1;
+				break;
+			}
+		}
+	}
+	return changed;
+}
+
+static int
+coords_equal(const FT_Fixed *a, const FT_Fixed *b, int n)
+{
+	int i;
+	for(i = 0; i < n; i++)
+		if(a[i] != b[i])
+			return 0;
+	return 1;
+}
+
+static HbFace*
+alloc_hbface_slot(HbFace *pin)
+{
+	int i, victim = -1;
+	ulong best = ~(ulong)0;
+
+	if(g_nfaces < MAX_HBFACES)
+		return &g_faces[g_nfaces++];
+
+	for(i = 0; i < g_nfaces; i++) {
+		if(&g_faces[i] == pin)
+			continue;
+		if(g_faces[i].last_used < best) {
+			best = g_faces[i].last_used;
+			victim = i;
+		}
+	}
+	if(victim < 0)
+		return nil;
+
+	/* Invalidate styles and atlas entries referencing the evicted HbFace */
+	for(i = 0; i < MAX_HBSTYLES; i++)
+		if(g_styles[i].valid && g_styles[i].primary == &g_faces[victim])
+			g_styles[i].valid = 0;
+	hb_flush_atlas();
+
+	if(g_faces[victim].hb != nil)
+		hb_font_destroy(g_faces[victim].hb);
+	if(g_faces[victim].ft != nil)
+		FT_Done_Face(g_faces[victim].ft);
+	memset(&g_faces[victim], 0, sizeof(HbFace));
+	return &g_faces[victim];
+}
+
+static HbFace*
+get_hbface(int xidx, int pxsize, const HbMod *mods, int nmods, HbFace *pin)
+{
+	int i, face_idx = 0, naxes = 0, changed = 0;
 	const char *path;
+	HbFace *proto = nil, *hf;
 	FT_Face ft;
-	HbFace *hf;
+	FT_MM_Var *mm = nil;
+	FT_Fixed target[MAX_HBAXES];
 
 	if(g_ftlib == nil && FT_Init_FreeType(&g_ftlib) != 0)
 		return nil;
 
-	for(i = 0; i < g_nfaces; i++)
-		if(g_faces[i].xidx == xidx && g_faces[i].pxsize == pxsize)
-			return &g_faces[i];
-
-	if(g_nfaces >= MAX_HBFACES)
-		return nil;
+	/* Fast RAM-only check if we already loaded metadata for this xidx */
+	for(i = 0; i < g_nfaces; i++) {
+		if(g_faces[i].valid && g_faces[i].xidx == xidx) {
+			proto = &g_faces[i];
+			break;
+		}
+	}
+	if(proto != nil) {
+		if(proto->naxes > 0)
+			compute_target_coords(proto->naxes, proto->axis_tags,
+			                      proto->axis_min, proto->axis_max,
+			                      proto->axis_base, proto->face_idx,
+			                      pxsize, mods, nmods, target);
+		for(i = 0; i < g_nfaces; i++) {
+			if(g_faces[i].valid && g_faces[i].xidx == xidx &&
+			   g_faces[i].pxsize == pxsize &&
+			   coords_equal(g_faces[i].axis_coords, target, proto->naxes)) {
+				g_faces[i].last_used = ++g_use_clock;
+				return &g_faces[i];
+			}
+		}
+	}
 
 	path = fontpipe_filepath(xidx, &face_idx);
 	if(path == nil || FT_New_Face(g_ftlib, path, face_idx, &ft) != 0)
@@ -84,13 +248,161 @@ get_hbface(int xidx, int pxsize)
 
 	FT_Set_Char_Size(ft, 0, (FT_F26Dot6)pxsize << 6, 96, 96);
 
-	hf = &g_faces[g_nfaces++];
+	hf = alloc_hbface_slot(pin);
+	if(hf == nil) {
+		FT_Done_Face(ft);
+		return nil;
+	}
+	memset(hf, 0, sizeof(*hf));
 	hf->xidx = xidx;
 	hf->pxsize = pxsize;
+	hf->face_idx = face_idx;
+
+	if(FT_HAS_MULTIPLE_MASTERS(ft) && FT_Get_MM_Var(ft, &mm) == 0) {
+		FT_Fixed *ft_coords;
+		int total = (int)mm->num_axis;
+		naxes = (total < MAX_HBAXES) ? total : MAX_HBAXES;
+		hf->naxes = naxes;
+
+		ft_coords = malloc(mm->num_axis * sizeof(FT_Fixed));
+		if(ft_coords != nil) {
+			if(FT_Get_Var_Design_Coordinates(ft, mm->num_axis, ft_coords) != 0) {
+				for(i = 0; i < total; i++)
+					ft_coords[i] = mm->axis[i].def;
+			}
+			for(i = 0; i < naxes; i++) {
+				hf->axis_tags[i] = (u32int)mm->axis[i].tag;
+				hf->axis_min[i]  = mm->axis[i].minimum;
+				hf->axis_max[i]  = mm->axis[i].maximum;
+				hf->axis_base[i] = ft_coords[i];
+			}
+			changed = compute_target_coords(naxes, hf->axis_tags,
+			                                hf->axis_min, hf->axis_max,
+			                                hf->axis_base, face_idx,
+			                                pxsize, mods, nmods, hf->axis_coords);
+			if(changed) {
+				for(i = 0; i < naxes; i++)
+					ft_coords[i] = hf->axis_coords[i];
+				FT_Set_Var_Design_Coordinates(ft, mm->num_axis, ft_coords);
+			}
+			free(ft_coords);
+		}
+		FT_Done_MM_Var(g_ftlib, mm);
+	}
+
 	hf->ft = ft;
 	hf->hb = hb_ft_font_create_referenced(ft);
 	hb_ft_font_set_load_flags(hf->hb, FT_LOAD_DEFAULT);
+	hb_ft_font_changed(hf->hb);
+	hf->last_used = ++g_use_clock;
+	hf->valid = 1;
 	return hf;
+}
+
+static int
+face_has_axis(const HbFace *hf, u32int tag)
+{
+	int i;
+	for(i = 0; i < hf->naxes; i++)
+		if(hf->axis_tags[i] == tag)
+			return 1;
+	return 0;
+}
+
+static int
+is_std_fwd_axis(u32int tag)
+{
+	return tag == FT_MAKE_TAG('w','g','h','t') ||
+	       tag == FT_MAKE_TAG('w','d','t','h') ||
+	       tag == FT_MAKE_TAG('s','l','n','t') ||
+	       tag == FT_MAKE_TAG('i','t','a','l') ||
+	       tag == FT_MAKE_TAG('o','p','s','z');
+}
+
+static HbStyle*
+get_hbstyle(const char *fontname)
+{
+	u32int tags[MAX_HBMODS];
+	double vals[MAX_HBMODS];
+	uchar kinds[MAX_HBMODS], isf[MAX_HBMODS];
+	HbMod mods[MAX_HBMODS];
+	int i, xidx, pxsize, aa, nmods = 0, slot = -1;
+	ulong best = ~(ulong)0;
+	HbFace *primary;
+	HbStyle *st;
+
+	if(fontname == nil || strlen(fontname) >= sizeof(g_styles[0].name))
+		return nil;
+
+	for(i = 0; i < MAX_HBSTYLES; i++) {
+		if(g_styles[i].valid && strcmp(g_styles[i].name, fontname) == 0) {
+			g_styles[i].last_used = ++g_use_clock;
+			g_styles[i].primary->last_used = g_use_clock;
+			return &g_styles[i];
+		}
+		if(!g_styles[i].valid && slot < 0)
+			slot = i;
+	}
+
+	xidx = fontpipe_lookup_mods(fontname, &pxsize, &aa,
+	                            tags, vals, kinds, isf, MAX_HBMODS, &nmods);
+	if(xidx < 0)
+		return nil;
+
+	for(i = 0; i < nmods; i++) {
+		mods[i].tag = tags[i];
+		mods[i].val = vals[i];
+		mods[i].kind = kinds[i];
+		mods[i].isfloat = isf[i];
+	}
+
+	primary = get_hbface(xidx, pxsize, mods, nmods, nil);
+	if(primary == nil)
+		return nil;
+
+	if(slot < 0) {
+		for(i = 0; i < MAX_HBSTYLES; i++) {
+			if(g_styles[i].last_used < best) {
+				best = g_styles[i].last_used;
+				slot = i;
+			}
+		}
+	}
+
+	st = &g_styles[slot];
+	memset(st, 0, sizeof(*st));
+	strcpy(st->name, fontname);
+	st->primary = primary;
+	st->pxsize  = pxsize;
+	st->aa      = aa;
+
+	/* Option A classification against primary's fvar axes */
+	for(i = 0; i < nmods; i++) {
+		if(mods[i].kind == HB_MOD_FEAT) {
+			if(st->nfeats < MAX_HBMODS) {
+				hb_feature_t *f = &st->feats[st->nfeats++];
+				f->tag   = mods[i].tag;
+				f->value = (mods[i].val != 0.0) ? 1u : 0u;
+				f->start = HB_FEATURE_GLOBAL_START;
+				f->end   = HB_FEATURE_GLOBAL_END;
+			}
+		} else if(face_has_axis(primary, mods[i].tag)) {
+			if(is_std_fwd_axis(mods[i].tag) && st->nfwd_axes < MAX_HBAXES)
+				st->fwd_axes[st->nfwd_axes++] = mods[i];
+		} else if(!mods[i].isfloat && mods[i].val >= 0.0 && mods[i].val <= 65535.0) {
+			if(st->nfeats < MAX_HBMODS) {
+				hb_feature_t *f = &st->feats[st->nfeats++];
+				f->tag   = mods[i].tag;
+				f->value = (uint32_t)(long)(mods[i].val + 0.5);
+				f->start = HB_FEATURE_GLOBAL_START;
+				f->end   = HB_FEATURE_GLOBAL_END;
+			}
+		}
+	}
+
+	st->last_used = ++g_use_clock;
+	st->valid = 1;
+	return st;
 }
 
 void
@@ -205,20 +517,22 @@ get_glyph(Display *d, HbFace *hf, uint gid, int aa)
 
 /* --- Multi-font run itemizer --- */
 static HbFace*
-resolve_rune_face(HbFace *primary, int pxsize, Rune r)
+resolve_rune_face(HbStyle *style, Rune r)
 {
 	int fbs[512], nfbs, i;
 
-	if(FT_Get_Char_Index(primary->ft, (FT_ULong)r) != 0)
-		return primary;
+	if(FT_Get_Char_Index(style->primary->ft, (FT_ULong)r) != 0)
+		return style->primary;
 
 	nfbs = fontpipe_fallbacks(fbs, 512);
 	for(i = 0; i < nfbs; i++) {
-		HbFace *fb = get_hbface(fbs[i], pxsize);
+		HbFace *fb = get_hbface(fbs[i], style->pxsize,
+		                        style->fwd_axes, style->nfwd_axes,
+		                        style->primary);
 		if(fb != nil && FT_Get_Char_Index(fb->ft, (FT_ULong)r) != 0)
 			return fb;
 	}
-	return primary;
+	return style->primary;
 }
 
 static int
@@ -301,7 +615,7 @@ typedef void (*ShapeCb)(void *aux, HbFace *hf, int run_start, int run_len,
 static void
 shape_runs_dir(Font *f, const Rune *r, int nr, int base_rtl, ShapeCb cb, void *aux)
 {
-	int xidx, pxsize, aa;
+	HbStyle *style;
 	HbFace *primary;
 	hb_buffer_t *buf;
 	uchar cls_stack[256], *cls;
@@ -312,12 +626,10 @@ shape_runs_dir(Font *f, const Rune *r, int nr, int base_rtl, ShapeCb cb, void *a
 
 	if(r == nil || nr <= 0)
 		return;
-	xidx = fontpipe_lookup(f->name, &pxsize, &aa);
-	if(xidx < 0)
+	style = get_hbstyle(f->name);
+	if(style == nil)
 		return;
-	primary = get_hbface(xidx, pxsize);
-	if(primary == nil)
-		return;
+	primary = style->primary;
 
 	cls = (nr <= (int)nelem(cls_stack)) ? cls_stack : malloc(nr);
 	if(cls == nil)
@@ -394,7 +706,7 @@ shape_runs_dir(Font *f, const Rune *r, int nr, int base_rtl, ShapeCb cb, void *a
 
 		fruns = fruns_stack;
 		start = d_start;
-		cur_face = resolve_rune_face(primary, pxsize, r[d_start]);
+		cur_face = resolve_rune_face(style, r[d_start]);
 
 		for(i = d_start + 1; i <= d_end; i++) {
 			HbFace *next_face = nil;
@@ -402,7 +714,7 @@ shape_runs_dir(Font *f, const Rune *r, int nr, int base_rtl, ShapeCb cb, void *a
 				if(is_combining_rune(r[i]) && FT_Get_Char_Index(cur_face->ft, (FT_ULong)r[i]) != 0)
 					next_face = cur_face;
 				else
-					next_face = resolve_rune_face(primary, pxsize, r[i]);
+					next_face = resolve_rune_face(style, r[i]);
 			}
 			if(next_face != cur_face) {
 				if(nfruns >= fcap) {
@@ -440,7 +752,10 @@ shape_runs_dir(Font *f, const Rune *r, int nr, int base_rtl, ShapeCb cb, void *a
 			                    rlen, 0, rlen);
 			hb_buffer_guess_segment_properties(buf);
 			hb_buffer_set_direction(buf, dir);
-			hb_shape(fruns[fk].hf->hb, buf, nil, 0);
+			if(fruns[fk].hf == style->primary && style->nfeats > 0)
+				hb_shape(fruns[fk].hf->hb, buf, style->feats, style->nfeats);
+			else
+				hb_shape(fruns[fk].hf->hb, buf, nil, 0);
 
 			info = hb_buffer_get_glyph_infos(buf, &ng);
 			pos  = hb_buffer_get_glyph_positions(buf, &ng);
@@ -461,10 +776,9 @@ shape_runs_dir(Font *f, const Rune *r, int nr, int base_rtl, ShapeCb cb, void *a
 int
 hb_font_supported(Font *f)
 {
-	int px, aa;
 	if(!hb_enabled() || f == nil || f->name == nil)
 		return 0;
-	return fontpipe_lookup(f->name, &px, &aa) >= 0;
+	return get_hbstyle(f->name) != nil;
 }
 
 /* --- Drawing --- */
@@ -529,10 +843,13 @@ hb_drawrunes_dir(Image *dst, Point pt, Image *src, Point sp,
                  Image *bg, Point bgp, Drawop op, int base_rtl)
 {
 	DrawCtx ctx;
-	int xidx, pxsize, aa, w;
+	HbStyle *style;
+	int w;
 
-	xidx = fontpipe_lookup(f->name, &pxsize, &aa);
-	if(xidx < 0 || nr <= 0)
+	if(nr <= 0)
+		return pt;
+	style = get_hbstyle(f->name);
+	if(style == nil)
 		return pt;
 
 	if(bg != nil) {
@@ -546,7 +863,7 @@ hb_drawrunes_dir(Image *dst, Point pt, Image *src, Point sp,
 	ctx.sp     = sp;
 	ctx.f      = f;
 	ctx.origin = pt;
-	ctx.aa     = aa;
+	ctx.aa     = style->aa;
 	ctx.op     = op;
 
 	shape_runs_dir(f, r, nr, base_rtl, draw_cb, &ctx);
@@ -838,12 +1155,13 @@ fontdrawclip_dir(Image *dst, Point pt, Image *src, Point sp,
 {
 	Rune stack[256], *rbuf;
 	DrawCtx ctx;
-	int xidx, pxsize, aa, nr;
+	HbStyle *style;
+	int nr;
 
 	if(s == nil || s[0] == '\0' || clip_x0 >= clip_x1)
 		return;
-	xidx = fontpipe_lookup(f->name, &pxsize, &aa);
-	if(xidx < 0)
+	style = get_hbstyle(f->name);
+	if(style == nil)
 		return;
 
 	rbuf = utf8_to_runes(s, stack, nelem(stack), &nr);
@@ -856,7 +1174,7 @@ fontdrawclip_dir(Image *dst, Point pt, Image *src, Point sp,
 	ctx.sp      = sp;
 	ctx.f       = f;
 	ctx.origin  = pt;
-	ctx.aa      = aa;
+	ctx.aa      = style->aa;
 	ctx.op      = SoverD;
 	ctx.clip_en = 1;
 	ctx.clip_x0 = clip_x0;
@@ -920,7 +1238,7 @@ fontcharofx_dir(Font *f, const char *s, int xtarget, int base_rtl)
 			return 0;
 		idx = 0;
 		while(*p) {
-			int l = chartorune(&r, p);
+			int l = chartorune(&r, (char*)p);
 			x += stringnwidth(f, (char *)p, 1);
 			if(x > target)
 				break;
@@ -959,8 +1277,8 @@ fontfitrunes(Font *f, const char *s, int maxw)
 		int x = 0;
 		n = 0;
 		while(*p) {
-			int l = chartorune(&r, p);
-			int w = stringnwidth(f, p, 1);
+			int l = chartorune(&r, (char*)p);
+			int w = stringnwidth(f, (char *)p, 1);
 			if(x + w > maxw)
 				break;
 			x += w;
@@ -977,6 +1295,255 @@ fontfitrunes(Font *f, const char *s, int maxw)
 	if(rbuf != stack)
 		free(rbuf);
 	return n;
+}
+
+static const char*
+ot_feature_fallback_name(hb_tag_t tag)
+{
+	static const struct { hb_tag_t tag; const char *name; } known[] = {
+		{ HB_TAG('a','a','l','t'), "Access All Alternates" },
+		{ HB_TAG('c','2','s','c'), "Capitals to Small Capitals" },
+		{ HB_TAG('c','a','l','t'), "Contextual Alternates" },
+		{ HB_TAG('c','a','s','e'), "Case-Sensitive Forms" },
+		{ HB_TAG('c','c','m','p'), "Glyph Composition/Decomposition" },
+		{ HB_TAG('c','l','i','g'), "Contextual Ligatures" },
+		{ HB_TAG('c','p','s','p'), "Capital Spacing" },
+		{ HB_TAG('d','l','i','g'), "Discretionary Ligatures" },
+		{ HB_TAG('f','r','a','c'), "Fractions" },
+		{ HB_TAG('h','i','s','t'), "Historical Forms" },
+		{ HB_TAG('h','l','i','g'), "Historical Ligatures" },
+		{ HB_TAG('k','e','r','n'), "Kerning" },
+		{ HB_TAG('l','i','g','a'), "Standard Ligatures" },
+		{ HB_TAG('l','n','u','m'), "Lining Figures" },
+		{ HB_TAG('l','o','c','l'), "Localized Forms" },
+		{ HB_TAG('m','a','r','k'), "Mark Positioning" },
+		{ HB_TAG('m','k','m','k'), "Mark-to-Mark Positioning" },
+		{ HB_TAG('o','n','u','m'), "Oldstyle Figures" },
+		{ HB_TAG('o','r','d','n'), "Ordinals" },
+		{ HB_TAG('p','c','a','p'), "Petite Capitals" },
+		{ HB_TAG('p','n','u','m'), "Proportional Figures" },
+		{ HB_TAG('r','l','i','g'), "Required Ligatures" },
+		{ HB_TAG('s','a','l','t'), "Stylistic Alternates" },
+		{ HB_TAG('s','m','c','p'), "Small Capitals" },
+		{ HB_TAG('s','u','b','s'), "Subscript" },
+		{ HB_TAG('s','u','p','s'), "Superscript" },
+		{ HB_TAG('s','w','s','h'), "Swash" },
+		{ HB_TAG('t','i','t','l'), "Titling" },
+		{ HB_TAG('t','n','u','m'), "Tabular Figures" },
+		{ HB_TAG('z','e','r','o'), "Slashed Zero" },
+	};
+	int i;
+	for(i = 0; i < (int)nelem(known); i++)
+		if(known[i].tag == tag)
+			return known[i].name;
+	return nil;
+}
+
+typedef struct DescFeat DescFeat;
+struct DescFeat {
+	hb_tag_t tag;
+	char     label[128];
+};
+
+static int
+descfeat_cmp(const void *va, const void *vb)
+{
+	const DescFeat *a = va;
+	const DescFeat *b = vb;
+	if(a->tag < b->tag) return -1;
+	if(a->tag > b->tag) return 1;
+	return 0;
+}
+
+static void
+collect_table_feats(hb_face_t *face, hb_tag_t tbl,
+                    DescFeat **listp, int *np, int *capp)
+{
+	uint total, cnt, i;
+	hb_tag_t *tags;
+
+	total = hb_ot_layout_table_get_feature_tags(face, tbl, 0, nil, nil);
+	if(total == 0)
+		return;
+	tags = malloc(total * sizeof(hb_tag_t));
+	if(tags == nil)
+		return;
+	cnt = total;
+	hb_ot_layout_table_get_feature_tags(face, tbl, 0, &cnt, tags);
+
+	for(i = 0; i < cnt; i++) {
+		char lbuf[128];
+		hb_ot_name_id_t lid = HB_OT_NAME_ID_INVALID;
+		int j, found = -1;
+
+		lbuf[0] = '\0';
+		if(hb_ot_layout_feature_get_name_ids(face, tbl, i, &lid,
+		                                     nil, nil, nil, nil) &&
+		   lid != HB_OT_NAME_ID_INVALID) {
+			uint lsz = sizeof(lbuf);
+			if(hb_ot_name_get_utf8(face, lid, HB_LANGUAGE_INVALID, &lsz, lbuf) == 0)
+				lbuf[0] = '\0';
+		}
+
+		for(j = 0; j < *np; j++) {
+			if((*listp)[j].tag == tags[i]) {
+				found = j;
+				break;
+			}
+		}
+		if(found >= 0) {
+			if((*listp)[found].label[0] == '\0' && lbuf[0] != '\0')
+				snprint((*listp)[found].label, sizeof((*listp)[found].label), "%s", lbuf);
+			continue;
+		}
+		if(*np >= *capp) {
+			int ncap = (*capp == 0) ? 32 : (*capp * 2);
+			DescFeat *nl = realloc(*listp, ncap * sizeof(DescFeat));
+			if(nl == nil)
+				break;
+			*listp = nl;
+			*capp = ncap;
+		}
+		(*listp)[*np].tag = tags[i];
+		snprint((*listp)[*np].label, sizeof((*listp)[*np].label), "%s", lbuf);
+		(*np)++;
+	}
+	free(tags);
+}
+
+char*
+hb_describe_font(const char *path, int face_index, const char *name)
+{
+	hb_blob_t *blob;
+	hb_face_t *face;
+	Fmt fmt;
+	uint ttc_idx = (uint)(face_index & 0xFFFF);
+	int inst_idx = (face_index >> 16) - 1;
+	uint naxes = 0, ninst = 0, i, j;
+	hb_ot_var_axis_info_t axes[MAX_HBAXES];
+	float active_coords[MAX_HBAXES];
+	int has_active = 0;
+	DescFeat *feats = nil;
+	int nfeats = 0, fcap = 0;
+
+	if(path == nil)
+		return smprint("%s: missing font file path\n", name ? name : "(unknown)");
+
+	blob = hb_blob_create_from_file(path);
+	if(blob == nil || hb_blob_get_length(blob) == 0) {
+		if(blob != nil)
+			hb_blob_destroy(blob);
+		return smprint("%s (%s): could not read font file\n",
+		               name ? name : path, path);
+	}
+	face = hb_face_create(blob, ttc_idx);
+	hb_blob_destroy(blob);
+
+	fmtstrinit(&fmt);
+	fmtprint(&fmt, "%s (%s", name ? name : path, path);
+	if(ttc_idx != 0)
+		fmtprint(&fmt, " #%ud", ttc_idx);
+	fmtprint(&fmt, ")\n");
+
+	/* Variable axes and named instances */
+	if(hb_ot_var_has_data(face)) {
+		uint acnt = MAX_HBAXES;
+		hb_ot_var_get_axis_infos(face, 0, &acnt, axes);
+		naxes = acnt;
+
+		if(inst_idx >= 0) {
+			uint icnt = naxes;
+			if(hb_ot_var_named_instance_get_design_coords(face, (uint)inst_idx,
+			                                              &icnt, active_coords) > 0 &&
+			   icnt == naxes)
+				has_active = 1;
+		}
+
+		if(naxes > 0) {
+			fmtprint(&fmt, "  axes:\n");
+			for(i = 0; i < naxes; i++) {
+				char nbuf[128];
+				uint nsz = sizeof(nbuf);
+				nbuf[0] = '\0';
+				if(axes[i].name_id != HB_OT_NAME_ID_INVALID &&
+				   hb_ot_name_get_utf8(face, axes[i].name_id,
+				                       HB_LANGUAGE_INVALID, &nsz, nbuf) == 0)
+					nbuf[0] = '\0';
+
+				fmtprint(&fmt, "    %c%c%c%c  %g..%g  (",
+				         (axes[i].tag>>24)&0xff, (axes[i].tag>>16)&0xff,
+				         (axes[i].tag>>8)&0xff,  axes[i].tag&0xff,
+				         (double)axes[i].min_value, (double)axes[i].max_value);
+				if(has_active && active_coords[i] != axes[i].default_value)
+					fmtprint(&fmt, "instance %g, default %g",
+					         (double)active_coords[i], (double)axes[i].default_value);
+				else
+					fmtprint(&fmt, "default %g", (double)axes[i].default_value);
+				fmtprint(&fmt, ")");
+				if(nbuf[0] != '\0')
+					fmtprint(&fmt, "  %s", nbuf);
+				if(axes[i].flags & HB_OT_VAR_AXIS_FLAG_HIDDEN)
+					fmtprint(&fmt, " [hidden]");
+				fmtprint(&fmt, "\n");
+			}
+		}
+
+		ninst = hb_ot_var_get_named_instance_count(face);
+		if(ninst > 0 && naxes > 0) {
+			fmtprint(&fmt, "  instances:\n");
+			for(i = 0; i < ninst; i++) {
+				char nbuf[128];
+				uint nsz = sizeof(nbuf);
+				float coords[MAX_HBAXES];
+				uint ccnt = naxes;
+				hb_ot_name_id_t sid;
+
+				nbuf[0] = '\0';
+				sid = hb_ot_var_named_instance_get_subfamily_name_id(face, i);
+				if(sid != HB_OT_NAME_ID_INVALID &&
+				   hb_ot_name_get_utf8(face, sid, HB_LANGUAGE_INVALID, &nsz, nbuf) == 0)
+					nbuf[0] = '\0';
+				hb_ot_var_named_instance_get_design_coords(face, i, &ccnt, coords);
+
+				fmtprint(&fmt, "    %s (", nbuf[0] ? nbuf : "(unnamed)");
+				for(j = 0; j < ccnt && j < naxes; j++) {
+					if(j > 0)
+						fmtprint(&fmt, " ");
+					fmtprint(&fmt, "%c%c%c%c=%g",
+					         (axes[j].tag>>24)&0xff, (axes[j].tag>>16)&0xff,
+					         (axes[j].tag>>8)&0xff,  axes[j].tag&0xff,
+					         (double)coords[j]);
+				}
+				fmtprint(&fmt, ")%s\n", ((int)i == inst_idx) ? " *" : "");
+			}
+		}
+	}
+
+	/* OpenType GSUB + GPOS features */
+	collect_table_feats(face, HB_OT_TAG_GSUB, &feats, &nfeats, &fcap);
+	collect_table_feats(face, HB_OT_TAG_GPOS, &feats, &nfeats, &fcap);
+	if(nfeats > 0) {
+		qsort(feats, nfeats, sizeof(DescFeat), descfeat_cmp);
+		fmtprint(&fmt, "  features:\n");
+		for(i = 0; i < (uint)nfeats; i++) {
+			const char *lbl = feats[i].label[0]
+			                ? feats[i].label
+			                : ot_feature_fallback_name(feats[i].tag);
+			fmtprint(&fmt, "    %c%c%c%c",
+			         (feats[i].tag>>24)&0xff, (feats[i].tag>>16)&0xff,
+			         (feats[i].tag>>8)&0xff,  feats[i].tag&0xff);
+			if(lbl != nil)
+				fmtprint(&fmt, "  %s", lbl);
+			fmtprint(&fmt, "\n");
+		}
+		free(feats);
+	}
+
+	if(naxes == 0 && nfeats == 0)
+		fmtprint(&fmt, "  (no OpenType variable axes or features)\n");
+
+	hb_face_destroy(face);
+	return fmtstrflush(&fmt);
 }
 
 #endif

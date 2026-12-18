@@ -61,6 +61,7 @@ static int	shutdown(void*, char*);
 /* embedded fontsrv (acme-sdl3/fontpipe.c) */
 extern char	*fontsrv_resolvefont(char*, int);
 extern void	fontsrv_listfonts(void);
+extern void	fontsrv_describefont(char*);
 
 /* embedded Wayland clipboard bridge (acme-sdl3/foreign-wayland.c) */
 extern void	wl_clipboard_push(const char*, size_t);
@@ -89,13 +90,17 @@ help(void)
 	"	-S		disable autoscroll in Win windows by default\n"
 	"	-W size		window size/position: WIDTHxHEIGHT or WIDTHxHEIGHT@X,Y\n"
 	"	-D		libthread debugging\n"
-	"	--fonts		list the names of all installed fonts and exit\n"
+	"	--fonts [name]	list installed fonts, or show axes and OpenType features for name\n"
 	"	-h, --help	print this message and exit\n"
 	"\n"
 	"Fonts:\n"
-	"	A font is written Name/Size/font, e.g. DejaVuSansMono/13a/font:\n"
-	"	Name is a font name as listed by 'acme --fonts', Size is the\n"
-	"	height in pixels, and a trailing 'a' turns on antialiasing.\n"
+	"	A font is written Name/Size[:mod...]/font, e.g. DejaVuSansMono/13a/font\n"
+	"	or CascadiaCode-Regular/13a:wght=550:+calt/font.  Name is a font name\n"
+	"	as listed by 'acme --fonts', Size is in points (96 DPI), trailing 'a'\n"
+	"	enables antialiasing, and optional colon-separated modifiers set\n"
+	"	variable axes (wght=550) or OpenType features (+calt, -zero, cv02=1).\n"
+	"	In a window tag, 'Font ?' lists available axes/features and\n"
+	"	'Font -calt wght=450' patches the current font incrementally.\n"
 	"	The path of a Plan 9 bitmap font file also works.\n"
 	"\n"
 	"	The font is chosen by, in decreasing precedence:\n"
@@ -132,7 +137,7 @@ threadmain(int argc, char *argv[])
 	for(i=1; i<argc; i++){
 #if defined(_WIN32) && !defined(__CYGWIN__)
 		if(strcmp(argv[i], "-h")==0 || strcmp(argv[i], "--help")==0
-		|| strcmp(argv[i], "--fonts")==0)
+		|| strcmp(argv[i], "--fonts")==0 || strncmp(argv[i], "--fonts=", 8)==0)
 			winattachconsole();
 #endif
 		if(strcmp(argv[i], "-h")==0 || strcmp(argv[i], "--help")==0){
@@ -140,7 +145,17 @@ threadmain(int argc, char *argv[])
 			threadexitsall(nil);
 		}
 		if(strcmp(argv[i], "--fonts")==0){
-			fontsrv_listfonts();
+			if(i+1 < argc && argv[i+1][0] != '-')
+				fontsrv_describefont(argv[i+1]);
+			else
+				fontsrv_listfonts();
+			threadexitsall(nil);
+		}
+		if(strncmp(argv[i], "--fonts=", 8)==0){
+			if(argv[i][8] != '\0')
+				fontsrv_describefont(argv[i]+8);
+			else
+				fontsrv_listfonts();
 			threadexitsall(nil);
 		}
 	}
