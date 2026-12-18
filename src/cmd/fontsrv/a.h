@@ -47,12 +47,16 @@ struct XFont
 	char *fontfile;
 	int  index;
 	int  rank;	/* format priority for deduplication (SFNT > Type 1) */
+	void *charset;	/* FcCharSet* for O(1) in-RAM coverage checks */
 };
 
 void	loadfonts(void);
 void	load(XFont*);
 Memsubfont*	mksubfont(XFont*, char*, int, int, int, int);
 Memsubfont*	mksubfont_mods(XFont*, char*, int, int, int, int, const FontMods*);
+
+int	xfont_has_rune(XFont*, Rune);
+void	xfont_free_charset(XFont*);
 
 extern XFont *xfont;
 extern int nxfont;

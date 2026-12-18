@@ -86,6 +86,7 @@ loadfonts(void)
 	memset(xfont, 0, sysfonts->nfont*sizeof xfont[0]);
 	for(i=0; i<sysfonts->nfont; i++) {
 		FcChar8 *fullname, *fontfile, *fmt;
+		FcCharSet *cs;
 		FcBool scalable, variable;
 		int index, rank;
 		FcPattern *pat = sysfonts->fonts[i];
@@ -109,6 +110,16 @@ loadfonts(void)
 		if(FcPatternGetBool(pat, FC_VARIABLE, 0, &variable) == FcResultMatch && variable)
 			rank += 1;
 
+		/*
+		 * Keep the charset for O(1) in-RAM coverage checks; the
+		 * copy is a refcount bump, not a deep copy.
+		 */
+		cs = nil;
+		if(FcPatternGetCharSet(pat, FC_CHARSET, 0, &cs) == FcResultMatch && cs != nil)
+			xfont[nxfont].charset = FcCharSetCopy(cs);
+		else
+			xfont[nxfont].charset = nil;
+
 		xfont[nxfont].name     = strdup((char*)fullname);
 		xfont[nxfont].fontfile = strdup((char*)fontfile);
 		xfont[nxfont].index    = index;
@@ -116,6 +127,23 @@ loadfonts(void)
 		nxfont++;
 	}
 	/* Do NOT call FcFontSetDestroy(sysfonts): FcConfigGetFonts() owns it. */
+}
+
+int
+xfont_has_rune(XFont *xf, Rune r)
+{
+	if(xf == nil || xf->charset == nil)
+		return 0;
+	return FcCharSetHasChar((FcCharSet*)xf->charset, (FcChar32)r) ? 1 : 0;
+}
+
+void
+xfont_free_charset(XFont *xf)
+{
+	if(xf != nil && xf->charset != nil){
+		FcCharSetDestroy((FcCharSet*)xf->charset);
+		xf->charset = nil;
+	}
 }
 
 void

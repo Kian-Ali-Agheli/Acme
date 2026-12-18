@@ -43,6 +43,7 @@ fontsrv_init(void)
 			if(out > 0 && strcmp(xfont[out-1].name, xfont[i].name) == 0){
 				free(xfont[i].name);
 				free(xfont[i].fontfile);
+				xfont_free_charset(&xfont[i]);
 				continue;
 			}
 			if(out != i)
@@ -1332,6 +1333,26 @@ fontpipe_fallbacks(int *out, int maxout)
 	int n = g_nfbs < maxout ? g_nfbs : maxout;
 	memmove(out, g_fbs, n * sizeof(int));
 	return n;
+}
+
+/*
+ * Find the fallback font (from the fontpipe_fallbacks list) whose
+ * charset covers r, using the in-RAM fontconfig charsets.  Returns
+ * -1 when no fallback covers r.
+ */
+int
+fontpipe_find_fallback(Rune r)
+{
+	int fbs[512], nfbs, i;
+
+	if(!fontsrv_ready)
+		fontsrv_init();
+	nfbs = fontpipe_fallbacks(fbs, nelem(fbs));
+	for(i = 0; i < nfbs; i++){
+		if(xfont_has_rune(&xfont[fbs[i]], r))
+			return fbs[i];
+	}
+	return -1;
 }
 #endif
 
