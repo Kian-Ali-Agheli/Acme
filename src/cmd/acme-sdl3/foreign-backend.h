@@ -49,4 +49,7 @@ int	wl_get_selection(void *handle, char **out, size_t *outlen);
 void	wl_paste_text(void *handle, const char *text, size_t len);
 void	wl_shutdown(void);
 
+/* X11 shield teardown (foreign-x11.c) */
+void	x11_shutdown(void);
+
 #endif

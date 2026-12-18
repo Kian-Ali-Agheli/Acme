@@ -811,8 +811,16 @@ mousethread(void *v)
 				goto Continue;
 			}
 			if(m.buttons){
-				if(w == nil || w->kind != WBForeign || t->what != Body)
-					foreignunfocus();
+				if(w == nil || w->kind != WBForeign || t->what != Body){
+					/*
+					 * Buttons 2/3 in a foreign window's own tag bar
+					 * (Paste, |, <, >) must not steal X11 focus from
+					 * the embedded app; button 1 there returns focus
+					 * to Acme for typing.
+					 */
+					if(!(w != nil && w->kind == WBForeign && t->what == Tag && but != 1))
+						foreignunfocus();
+				}
 				if(w)
 					winlock(w, 'M');
 				if(w != nil && w->kind == WBGraphic && t->what == Body){

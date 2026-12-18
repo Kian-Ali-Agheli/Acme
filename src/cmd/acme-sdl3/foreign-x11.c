@@ -98,6 +98,7 @@ static Atom		atom_incr;
 static Atom		atom_acme_prim;
 static Atom		atom_acme_clip;
 static Window		x11_sel_win;
+static Window		x11_shield = None;
 static int		x11_wake_pipe[2] = { -1, -1 };
 #ifdef HAVE_XTST
 static int		xtst_have;
@@ -155,6 +156,17 @@ x11_wake(void)
 		ssize_t r = write(x11_wake_pipe[1], &b, 1);
 		(void)r;
 	}
+}
+
+static void
+add_event_mask_locked(Window w, long mask)
+{
+	XWindowAttributes wa;
+
+	if(w == None)
+		return;
+	if(XGetWindowAttributes(x11_dpy, w, &wa))
+		XSelectInput(x11_dpy, w, wa.your_event_mask | mask);
 }
 
 static int
@@ -576,6 +588,7 @@ struct X11MenuAtoms
 static X11MenuAtoms x11_matoms;
 
 static void x11_inspect_window_menu(Display*, X11Slot*, const X11MenuAtoms*, Window);
+static void x11_sync_shield_locked(void);
 
 static void
 attach_child_locked(X11Slot *s, Window child, int do_reparent)
@@ -611,6 +624,7 @@ attach_child_locked(X11Slot *s, Window child, int do_reparent)
 			s->child_class ? s->child_class : "-");
 
 	XSelectInput(x11_dpy, child, StructureNotifyMask | PropertyChangeMask);
+	add_event_mask_locked(child, FocusChangeMask);
 	XSetWindowBorderWidth(x11_dpy, child, 0);
 	if(do_reparent){
 		wait_for_withdraw_locked(child);
@@ -641,6 +655,7 @@ attach_child_locked(X11Slot *s, Window child, int do_reparent)
 	 * catching a post-attach MapNotify */
 	if(s->menu_win == 0)
 		x11_inspect_window_menu(x11_dpy, s, &x11_matoms, child);
+	x11_sync_shield_locked();
 	XFlush(x11_dpy);
 
 	s->poke_pending = 1;
@@ -648,14 +663,45 @@ attach_child_locked(X11Slot *s, Window child, int do_reparent)
 	timespec_add_ms(&s->poke_at, 150);
 }
 
+static int
+window_is_descendant_locked(Window w, Window ancestor)
+{
+	int depth;
+
+	if(w == None || ancestor == None)
+		return 0;
+	if(w == ancestor)
+		return 1;
+	for(depth = 0; depth < 32 && w != None; depth++){
+		Window root = None, parent = None, *children = NULL;
+		unsigned int nchildren = 0;
+		if(!XQueryTree(x11_dpy, w, &root, &parent, &children, &nchildren))
+			break;
+		if(children != NULL)
+			XFree(children);
+		if(parent == ancestor)
+			return 1;
+		if(parent == None || parent == root || parent == w)
+			break;
+		w = parent;
+	}
+	return 0;
+}
+
 static void
 focus_slot_locked(X11Slot *s)
 {
+	Window cur = None;
+	int rev = 0;
 	Atom *protos = NULL;
 	int n = 0, i, wants_take = 0;
 
 	if(s == NULL || s->child == None || !s->visible)
 		return;
+	XGetInputFocus(x11_dpy, &cur, &rev);
+	if(window_is_descendant_locked(cur, s->child))
+		return;
+
 	XSetInputFocus(x11_dpy, s->child, RevertToParent, CurrentTime);
 	if(atom_wm_take_focus != None
 	&& XGetWMProtocols(x11_dpy, s->child, &protos, &n) && protos != NULL){
@@ -783,9 +829,9 @@ x11_inspect_window_menu(Display *dpy, X11Slot *slot,
 		return;
 
 	leader = x11_get_window_prop(dpy, w, a->client_leader);
-	XSelectInput(dpy, w, StructureNotifyMask | PropertyChangeMask);
+	add_event_mask_locked(w, StructureNotifyMask | PropertyChangeMask);
 	if(leader != 0 && leader != w)
-		XSelectInput(dpy, leader, PropertyChangeMask);
+		add_event_mask_locked(leader, PropertyChangeMask);
 
 	slot->menu_win = w;
 	slot->menu_leader = leader;
@@ -1700,7 +1746,40 @@ x11_watcher_thread(void *arg)
 					x11_clip_handle_notify_locked(&ev.xselection);
 				break;
 
+			case FocusIn:
+			case FocusOut:
+				if(x11_debug){
+					Window cur = None;
+					int rev = 0;
+					XGetInputFocus(x11_dpy, &cur, &rev);
+					fprintf(stderr, "foreign-x11: %s win=0x%lx mode=%d detail=%d cur_focus=0x%lx (host=0x%lx)\n",
+						ev.type == FocusIn ? "FocusIn" : "FocusOut",
+						(unsigned long)ev.xfocus.window,
+						ev.xfocus.mode, ev.xfocus.detail,
+						(unsigned long)cur, (unsigned long)x11_host);
+				}
+				break;
+
+			case EnterNotify:
+				if(ev.xcrossing.mode == NotifyNormal && ev.xcrossing.detail != NotifyInferior){
+					X11Slot *s;
+					for(s = x11_slots; s != NULL; s = s->next){
+						if(s->container == ev.xcrossing.window){
+							if(s->child != None && s->visible)
+								focus_slot_locked(s);
+							break;
+						}
+					}
+				}
+				break;
+
 			case ConfigureNotify:
+				if(ev.xconfigure.window == x11_host && x11_shield != None
+				&& ev.xconfigure.width > 0 && ev.xconfigure.height > 0){
+					XResizeWindow(x11_dpy, x11_shield,
+						(unsigned int)ev.xconfigure.width,
+						(unsigned int)ev.xconfigure.height);
+				}
 				for(s = x11_slots; s != NULL; s = s->next){
 					if(s->child == ev.xconfigure.window
 					&& s->visible && s->w > 0 && s->h > 0){
@@ -1979,6 +2058,7 @@ x11_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 		return -1;
 	}
 	x11_host = (Window)x11win;
+	add_event_mask_locked(x11_host, FocusChangeMask | StructureNotifyMask);
 	x11_sx = scalex > 0 ? scalex : 1.0;
 	x11_sy = scaley > 0 ? scaley : 1.0;
 
@@ -2050,6 +2130,47 @@ x11_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 	return 0;
 }
 
+static void
+x11_sync_shield_locked(void)
+{
+	X11Slot *s;
+	int any_visible = 0;
+
+	if(x11_host == None)
+		return;
+	for(s = x11_slots; s != NULL; s = s->next){
+		if(s->visible && s->container != None){
+			any_visible = 1;
+			break;
+		}
+	}
+	if(!any_visible){
+		if(x11_shield != None)
+			XUnmapWindow(x11_dpy, x11_shield);
+		return;
+	}
+	if(x11_shield == None){
+		Window root = None;
+		int x = 0, y = 0;
+		unsigned int w = 1, h = 1, bw = 0, depth = 0;
+		XSetWindowAttributes swa;
+
+		XGetGeometry(x11_dpy, x11_host, &root, &x, &y, &w, &h, &bw, &depth);
+		if(w == 0) w = 1;
+		if(h == 0) h = 1;
+		memset(&swa, 0, sizeof swa);
+		swa.event_mask = NoEventMask;
+		swa.do_not_propagate_mask = NoEventMask;
+		x11_shield = XCreateWindow(x11_dpy, x11_host, 0, 0, w, h, 0,
+			0, InputOnly, CopyFromParent,
+			CWEventMask | CWDontPropagate, &swa);
+	}
+	if(x11_shield != None){
+		XLowerWindow(x11_dpy, x11_shield);
+		XMapWindow(x11_dpy, x11_shield);
+	}
+}
+
 static X11Slot*
 create_slot_locked(int x, int y, int w, int h)
 {
@@ -2074,6 +2195,8 @@ create_slot_locked(int x, int y, int w, int h)
 	s->visible = 1;
 	s->next = x11_slots;
 	x11_slots = s;
+	add_event_mask_locked(s->container, EnterWindowMask);
+	x11_sync_shield_locked();
 	XSync(x11_dpy, False);
 	return s;
 }
@@ -2264,6 +2387,7 @@ x11_resize(void *handle, int x, int y, int w, int h, int visible)
 		XMapWindow(x11_dpy, s->container);
 		XMapWindow(x11_dpy, s->child);
 	}
+	x11_sync_shield_locked();
 	XFlush(x11_dpy);
 	pthread_mutex_unlock(&x11_mu);
 }
@@ -2281,6 +2405,7 @@ x11_setvisible(void *handle, int visible)
 		XMapWindow(x11_dpy, s->container);
 	else
 		XUnmapWindow(x11_dpy, s->container);
+	x11_sync_shield_locked();
 	XFlush(x11_dpy);
 	pthread_mutex_unlock(&x11_mu);
 }
@@ -2297,6 +2422,23 @@ x11_focus(void *handle)
 	pthread_mutex_unlock(&x11_mu);
 }
 
+static int
+any_slot_focused_locked(void)
+{
+	Window cur = None;
+	int rev = 0;
+	X11Slot *s;
+
+	XGetInputFocus(x11_dpy, &cur, &rev);
+	if(cur == None || cur == x11_host)
+		return 0;
+	for(s = x11_slots; s != NULL; s = s->next){
+		if(s->child != None && window_is_descendant_locked(cur, s->child))
+			return 1;
+	}
+	return 0;
+}
+
 static void
 x11_unfocus(void)
 {
@@ -2311,7 +2453,8 @@ x11_unfocus(void)
 			x11_focus_hold = 0;
 	}
 	if(x11_paste_req == 0 && x11_paste_pending == 0 && !x11_focus_hold
-	&& x11_prim_copy_state == 0 && x11_host != None){
+	&& x11_prim_copy_state == 0 && x11_host != None
+	&& any_slot_focused_locked()){
 		if(x11_debug)
 			fprintf(stderr, "foreign-x11: unfocus -> host=0x%lx\n", (unsigned long)x11_host);
 		XSetInputFocus(x11_dpy, x11_host, RevertToParent, CurrentTime);
@@ -2320,6 +2463,19 @@ x11_unfocus(void)
 	|| x11_prim_copy_state)){
 		fprintf(stderr, "foreign-x11: unfocus suppressed (req=%d pend=%d hold=%d copy=%d)\n",
 			x11_paste_req, x11_paste_pending, x11_focus_hold, x11_prim_copy_state);
+	}
+	pthread_mutex_unlock(&x11_mu);
+}
+
+void
+x11_shutdown(void)
+{
+	if(!x11_started)
+		return;
+	pthread_mutex_lock(&x11_mu);
+	if(x11_shield != None){
+		XDestroyWindow(x11_dpy, x11_shield);
+		x11_shield = None;
 	}
 	pthread_mutex_unlock(&x11_mu);
 }
@@ -2340,6 +2496,7 @@ undock_locked(X11Slot *s)
 	XReparentWindow(x11_dpy, s->child, root, rx, ry);
 	XMapWindow(x11_dpy, s->child);
 	s->child = None;
+	x11_sync_shield_locked();
 	XFlush(x11_dpy);
 }
 
@@ -2400,6 +2557,7 @@ x11_destroy(void *handle, int killproc)
 		XDestroyWindow(x11_dpy, s->container);
 		XFlush(x11_dpy);
 	}
+	x11_sync_shield_locked();
 	pthread_mutex_unlock(&x11_mu);
 
 	if(pid > 0){
@@ -2574,5 +2732,7 @@ ForeignBackend foreign_x11_backend = {
 	"x11", nox11_init, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
 	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
+
+void x11_shutdown(void) { }
 
 #endif
