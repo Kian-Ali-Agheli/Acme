@@ -121,8 +121,20 @@ frselectpaint(Frame *f, Point p0, Point p1, Image *col)
 	 * LTR geometry only: the rtl paths of frinsert and frdelete
 	 * repaint whole lines (_frredrawlines) and never call this.
 	 */
-	if(n == 0)
-		draw(f->b, Rpt(p0, q1), col, nil, ZP);
+	if(n == 0){
+		/*
+		 * Same-line paint: normalize the horizontal endpoints so
+		 * an inverted range (p0.x > p1.x, possible when the anchor
+		 * sits inside an RTL-shaped run) never reaches draw() as
+		 * an empty rectangle.
+		 */
+		int x0 = p0.x, x1 = q1.x;
+		if(x0 > x1){
+			x0 = q1.x;
+			x1 = p0.x;
+		}
+		draw(f->b, Rect(x0, p0.y, x1, q1.y), col, nil, ZP);
+	}
 	else{
 		if(p0.x >= f->r.max.x)
 			p0.x = f->r.max.x-1;

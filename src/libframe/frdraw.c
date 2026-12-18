@@ -141,38 +141,40 @@ frdrawsel0(Frame *f, Point pt, ulong p0, ulong p1, Image *back, Image *text)
 			nr -= (p+nr)-p1;
 			trim = 1;
 		}
-#ifdef HAVE_HARFBUZZ
-		x0 = 0;
-#endif
-		if(b->nrune<0 || nr==b->nrune)
+		if(b->nrune < 0 || nr == b->nrune){
 			w = b->wid;
-		else{
+			x = pt.x + w;
+			if(x > f->r.max.x)
+				x = f->r.max.x;
+			draw(f->b, Rect(pt.x, pt.y, x, pt.y+f->font->height), back, nil, pt);
+			if(b->nrune >= 0)
+				stringnbg(f->b, pt, text, ZP, f->font, ptr, nr, back, ZP);
+			pt.x += w;
+		}else{
 #ifdef HAVE_HARFBUZZ
 			if(hb_font_supported(f->font)){
 				int off1 = off0 + nr;
-				int x1;
+				int box_left;
 				x0 = off0 > 0 ? fontxofchar(f->font, (char*)b->ptr, off0) : 0;
-				x1 = off1 < b->nrune ? fontxofchar(f->font, (char*)b->ptr, off1) : b->wid;
-				w = x1 - x0;
-				if(w < 0)
-					w = 0;
+				box_left = pt.x - x0;
+				fontdrawsel(f->b, Pt(box_left, pt.y), text, ZP, back,
+				            f->font, (char*)b->ptr, off0, off1, f->r.max.x);
+				if(trim)
+					pt.x = box_left + fontxofchar(f->font, (char*)b->ptr, off1);
+				else
+					pt.x = box_left + b->wid;
 			}else
 #endif
+			{
 				w = stringnwidth(f->font, ptr, nr);
-		}
-		x = pt.x+w;
-		if(x > f->r.max.x)
-			x = f->r.max.x;
-		draw(f->b, Rect(pt.x, pt.y, x, pt.y+f->font->height), back, nil, pt);
-		if(b->nrune >= 0){
-#ifdef HAVE_HARFBUZZ
-			if(hb_font_supported(f->font) && nr != b->nrune)
-				fontdrawclip(f->b, Pt(pt.x - x0, pt.y), text, ZP, f->font, (char*)b->ptr, pt.x, x);
-			else
-#endif
+				x = pt.x + w;
+				if(x > f->r.max.x)
+					x = f->r.max.x;
+				draw(f->b, Rect(pt.x, pt.y, x, pt.y+f->font->height), back, nil, pt);
 				stringnbg(f->b, pt, text, ZP, f->font, ptr, nr, back, ZP);
+				pt.x += w;
+			}
 		}
-		pt.x += w;
 	    Continue:
 		b++;
 		p += nr;
@@ -226,13 +228,19 @@ _frdrawbox_rtl_seg(Frame *f, Frbox *b, int lx, int rx, int y,
 	if(sx1 > rx - lx)
 		sx1 = rx - lx;
 	seg = Rect(lx + sx0, y, lx + sx1, y + f->font->height);
-	draw(f->b, seg, back, nil, seg.min);
 #ifdef HAVE_HARFBUZZ
-	if(hb_font_supported(f->font))
-		fontdrawclip_dir(f->b, Pt(lx, y), text, ZP, f->font, (char*)b->ptr,
-		                 lx + sx0, lx + sx1, 1);
-	else
+	if(hb_font_supported(f->font)){
+		/*
+		 * Cluster-accurate highlight: per-cluster back fills and
+		 * transparent glyph redraw, correct across mixed Arabic +
+		 * Latin/digit runs inside one box (no [sx0,sx1) slice).
+		 */
+		fontdrawsel_dir(f->b, Pt(lx, y), text, ZP, back, f->font, (char*)b->ptr,
+		                off0, off1, rx, 1);
+		return;
+	}
 #endif
+	draw(f->b, seg, back, nil, seg.min);
 	{
 		oldclip = f->b->clipr;
 		if(rectclip(&seg, oldclip)){

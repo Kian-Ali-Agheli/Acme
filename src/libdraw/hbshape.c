@@ -1339,6 +1339,182 @@ fontdrawclip_dir(Image *dst, Point pt, Image *src, Point sp,
 		free(rbuf);
 }
 
+typedef struct SelSpan SelSpan;
+struct SelSpan {
+	int x0;
+	int x1;
+};
+
+enum {
+	MAX_SEL_SPANS = 64,
+};
+
+typedef struct SelCtx SelCtx;
+struct SelCtx {
+	int     origin_x;
+	int     clip_max_x;
+	int     off0;
+	int     off1;
+	int     pen_x;		/* 26.6 fixed point across runs */
+	SelSpan spans[MAX_SEL_SPANS];
+	int     nspans;
+};
+
+static void
+sel_add_span(SelCtx *sc, int x0, int x1)
+{
+	if(x0 < sc->origin_x)
+		x0 = sc->origin_x;
+	if(x1 > sc->clip_max_x)
+		x1 = sc->clip_max_x;
+	if(x0 >= x1)
+		return;
+	if(sc->nspans > 0 && sc->spans[sc->nspans - 1].x1 >= x0) {
+		if(x1 > sc->spans[sc->nspans - 1].x1)
+			sc->spans[sc->nspans - 1].x1 = x1;
+		return;
+	}
+	if(sc->nspans < MAX_SEL_SPANS) {
+		sc->spans[sc->nspans].x0 = x0;
+		sc->spans[sc->nspans].x1 = x1;
+		sc->nspans++;
+	}
+}
+
+static void
+sel_collect_cb(void *aux, HbFace *hf, int run_start, int run_len,
+               hb_direction_t dir,
+               hb_glyph_info_t *info, hb_glyph_position_t *pos, uint ng)
+{
+	SelCtx *sc = aux;
+	uint i = 0;
+	int is_rtl = (dir == HB_DIRECTION_RTL);
+	int run_end = run_start + run_len;
+
+	USED(hf);
+	while(i < ng) {
+		uint j = i + 1;
+		int pen_start = sc->pen_x;
+		int adv = pos[i].x_advance;
+		int cl_lo, cl_hi, ov0, ov1;
+
+		/* Group all glyphs sharing the same HarfBuzz cluster */
+		while(j < ng && info[j].cluster == info[i].cluster) {
+			adv += pos[j].x_advance;
+			j++;
+		}
+		sc->pen_x += adv;
+
+		/*
+		 * Logical rune range [cl_lo, cl_hi) owned by this cluster.
+		 * buf uses run-local clusters 0..run_len-1, so run_start is
+		 * added to make them box-global.
+		 */
+		cl_lo = run_start + (int)info[i].cluster;
+		if(is_rtl)
+			cl_hi = (i > 0) ? run_start + (int)info[i - 1].cluster : run_end;
+		else
+			cl_hi = (j < ng) ? run_start + (int)info[j].cluster : run_end;
+		if(cl_hi <= cl_lo)
+			cl_hi = cl_lo + 1;
+
+		ov0 = (cl_lo > sc->off0) ? cl_lo : sc->off0;
+		ov1 = (cl_hi < sc->off1) ? cl_hi : sc->off1;
+		if(ov0 < ov1) {
+			int gx0 = sc->origin_x + ((pen_start + 32) >> 6);
+			int gx1 = sc->origin_x + ((sc->pen_x + 32) >> 6);
+			int sx0, sx1;
+
+			if(ov0 == cl_lo && ov1 == cl_hi) {
+				sx0 = gx0;
+				sx1 = gx1;
+			} else if(is_rtl) {
+				/* Partial selection inside an RTL ligature (e.g. lam-alef) */
+				sx0 = gx0 + ((gx1 - gx0) * (cl_hi - ov1)) / (cl_hi - cl_lo);
+				sx1 = gx0 + ((gx1 - gx0) * (cl_hi - ov0)) / (cl_hi - cl_lo);
+			} else {
+				sx0 = gx0 + ((gx1 - gx0) * (ov0 - cl_lo)) / (cl_hi - cl_lo);
+				sx1 = gx0 + ((gx1 - gx0) * (ov1 - cl_lo)) / (cl_hi - cl_lo);
+			}
+			sel_add_span(sc, sx0, sx1);
+		}
+		i = j;
+	}
+}
+
+/*
+ * Selection highlight for a partially selected shaped box: collect the
+ * visual x spans of the shaped clusters overlapping [off0, off1), fill
+ * each span with back, then redraw the box's glyphs clipped to each
+ * span.  Cluster-accurate, so RTL runs and mixed LTR+RTL boxes get one
+ * span per visually contiguous run instead of a single [x0,x1) slice.
+ */
+void
+fontdrawsel_dir(Image *dst, Point pt, Image *text, Point sp, Image *back,
+                Font *f, const char *s, int off0, int off1, int clip_max_x, int base_rtl)
+{
+	Rune stack[256], *rbuf;
+	HbStyle *style;
+	SelCtx sc;
+	int nr, k;
+	ulong prev_pin;
+
+	if(s == nil || s[0] == '\0' || off0 >= off1)
+		return;
+	prev_pin = g_pin_floor;
+	if(g_pin_floor == 0)
+		g_pin_floor = ++g_use_clock;
+	style = get_hbstyle(f->name);
+	if(style == nil) {
+		g_pin_floor = prev_pin;
+		return;
+	}
+
+	rbuf = utf8_to_runes(s, stack, nelem(stack), &nr);
+	if(rbuf == nil) {
+		g_pin_floor = prev_pin;
+		return;
+	}
+
+	memset(&sc, 0, sizeof(sc));
+	sc.origin_x   = pt.x;
+	sc.clip_max_x = clip_max_x;
+	sc.off0       = off0;
+	sc.off1       = off1;
+	shape_runs_dir(f, rbuf, nr, base_rtl, sel_collect_cb, &sc);
+
+	for(k = 0; k < sc.nspans; k++) {
+		Rectangle r = Rect(sc.spans[k].x0, pt.y, sc.spans[k].x1, pt.y + f->height);
+		draw(dst, r, back, nil, r.min);
+	}
+	for(k = 0; k < sc.nspans; k++) {
+		DrawCtx ctx;
+		memset(&ctx, 0, sizeof(ctx));
+		ctx.dst     = dst;
+		ctx.src     = text;
+		ctx.sp      = sp;
+		ctx.f       = f;
+		ctx.origin  = pt;
+		ctx.aa      = style->aa;
+		ctx.op      = SoverD;
+		ctx.clip_en = 1;
+		ctx.clip_x0 = sc.spans[k].x0;
+		ctx.clip_x1 = sc.spans[k].x1;
+		shape_runs_dir(f, rbuf, nr, base_rtl, draw_cb, &ctx);
+	}
+
+	g_pin_floor = prev_pin;
+	if(rbuf != stack)
+		free(rbuf);
+}
+
+void
+fontdrawsel(Image *dst, Point pt, Image *text, Point sp, Image *back,
+            Font *f, const char *s, int off0, int off1, int clip_max_x)
+{
+	fontdrawsel_dir(dst, pt, text, sp, back, f, s, off0, off1, clip_max_x, 0);
+}
+
 void
 fontdrawclip(Image *dst, Point pt, Image *src, Point sp,
              Font *f, const char *s, int clip_x0, int clip_x1)

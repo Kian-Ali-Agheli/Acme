@@ -26,6 +26,10 @@ extern void fontdrawclip(Image *dst, Point pt, Image *src, Point sp,
                          Font *f, const char *s, int clip_x0, int clip_x1);
 extern void fontdrawclip_dir(Image *dst, Point pt, Image *src, Point sp,
                              Font *f, const char *s, int clip_x0, int clip_x1, int base_rtl);
+void fontdrawsel(Image *dst, Point pt, Image *text, Point sp, Image *back,
+                 Font *f, const char *s, int off0, int off1, int clip_max_x);
+void fontdrawsel_dir(Image *dst, Point pt, Image *text, Point sp, Image *back,
+                     Font *f, const char *s, int off0, int off1, int clip_max_x, int base_rtl);
 char *hb_describe_font(const char *path, int face_index, const char *name);
 #endif
 
