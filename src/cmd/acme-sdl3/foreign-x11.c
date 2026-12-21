@@ -751,6 +751,7 @@ static void
 attach_child_locked(X11Slot *s, Window child, int do_reparent)
 {
 	int sx, sy, sw, sh;
+	unsigned int btn;
 
 	s->reacquiring = 0;
 	s->scan_over = 0;
@@ -808,8 +809,12 @@ attach_child_locked(X11Slot *s, Window child, int do_reparent)
 	if(s->visible && s->w > 0 && s->h > 0)
 		send_configure_and_expose_locked(child, sw, sh);
 
-	XGrabButton(x11_dpy, AnyButton, AnyModifier, s->container, True,
-		ButtonPressMask, GrabModeSync, GrabModeAsync, None, None);
+	/* Grab only buttons 1-3: wheel events (and any other buttons) must
+	 * bypass the synchronous grab entirely and go straight to the
+	 * embedded app. */
+	for(btn = Button1; btn <= Button3; btn++)
+		XGrabButton(x11_dpy, btn, AnyModifier, s->container, True,
+			ButtonPressMask, GrabModeSync, GrabModeAsync, None, None);
 
 	send_xembed(child, XEMBED_EMBEDDED_NOTIFY, 0, (long)s->container, XEMBED_VERSION);
 	send_xembed(child, XEMBED_WINDOW_ACTIVATE, 0, 0, 0);
@@ -850,21 +855,30 @@ window_is_descendant_locked(Window w, Window ancestor)
 	return 0;
 }
 
+/*
+ * The embedded child we believe holds the X input focus, tracked from
+ * FocusIn/FocusOut (attach_child_locked subscribes FocusChangeMask on
+ * every child) so focus_slot_locked and EnterNotify need no
+ * XGetInputFocus/XQueryTree round-trips per event.  FocusOut with
+ * detail NotifyInferior means focus moved to a descendant of the child
+ * (e.g. GTK's internal focus window), so the slot still owns it.
+ */
+static Window	x11_focus_child;
+
 static void
 focus_slot_locked(X11Slot *s)
 {
-	Window cur = None;
-	int rev = 0;
 	Atom *protos = NULL;
 	int n = 0, i, wants_take = 0;
 
 	if(s == NULL || s->child == None || !s->visible)
 		return;
-	XGetInputFocus(x11_dpy, &cur, &rev);
-	if(window_is_descendant_locked(cur, s->child))
+	if(x11_focus_child == s->child)
 		return;
 
 	XSetInputFocus(x11_dpy, s->child, RevertToParent, CurrentTime);
+	/* Optimistic: the FocusIn on s->child confirms it. */
+	x11_focus_child = s->child;
 	/* The embedded child just took input: drop any phantom modifier
 	 * or button state SDL3 tracked while Acme owned the keyboard. */
 	sdl3_reset_input_state();
@@ -2063,14 +2077,18 @@ x11_watcher_thread(void *arg)
 			XNextEvent(x11_dpy, &ev);
 			switch(ev.type){
 			case ButtonPress:
+				/* Release the synchronous pointer grab before any
+				 * focus work: focus_slot_locked's Xlib round-trips
+				 * (XGetWMProtocols, XGetWindowProperty, XFlush)
+				 * must not extend the pointer freeze. */
+				XAllowEvents(x11_dpy, ReplayPointer, ev.xbutton.time);
+				XFlush(x11_dpy);
 				for(s = x11_slots; s != NULL; s = s->next){
 					if(s->container == ev.xbutton.window){
 						focus_slot_locked(s);
 						break;
 					}
 				}
-				XAllowEvents(x11_dpy, ReplayPointer, ev.xbutton.time);
-				XFlush(x11_dpy);
 				break;
 
 			case CreateNotify:
@@ -2170,8 +2188,19 @@ x11_watcher_thread(void *arg)
 
 			case FocusIn:
 			case FocusOut:
-				if(ev.type == FocusOut && ev.xfocus.window == x11_host)
+				if(ev.type == FocusOut && ev.xfocus.window == x11_host){
 					sdl3_reset_input_state();
+					x11_focus_child = None;
+				}
+				for(s = x11_slots; s != NULL; s = s->next){
+					if(s->child == ev.xfocus.window){
+						if(ev.type == FocusIn)
+							x11_focus_child = s->child;
+						else if(ev.xfocus.detail != NotifyInferior)
+							x11_focus_child = None;
+						break;
+					}
+				}
 				if(x11_debug){
 					Window cur = None;
 					int rev = 0;
@@ -3141,13 +3170,16 @@ undock_locked(X11Slot *s)
 {
 	Window root, dummy;
 	int rx = 64, ry = 64, sx, sy, sw, sh;
+	int i;
 
 	if(s->child == None)
 		return;
 	root = DefaultRootWindow(x11_dpy);
 	scale_rect(s->x, s->y, s->w, s->h, &sx, &sy, &sw, &sh);
 	XTranslateCoordinates(x11_dpy, x11_host, root, sx, sy, &rx, &ry, &dummy);
-	XUngrabButton(x11_dpy, AnyButton, AnyModifier, s->container);
+	/* Mirror attach_child_locked: release only the buttons 1-3 grabs. */
+	for(i = Button1; i <= Button3; i++)
+		XUngrabButton(x11_dpy, i, AnyModifier, s->container);
 	XUnmapWindow(x11_dpy, s->container);
 	/* An undocked window lives on the desktop now; never re-adopt it */
 	ignore_window_locked(s->child);
