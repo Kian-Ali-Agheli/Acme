@@ -111,11 +111,83 @@ shellquote(const char *s)
 }
 
 /* Trim whitespace and convert a Rune slice (or 2-1 chord selection) to UTF-8. */
+/*
+ * Unquote a single- or double-quoted Rune slice in place into `out`.
+ * Supports '...' (with Plan 9 '' and POSIX '\'' escapes) and "..."
+ * (with \" and, on POSIX, \\ escapes). Returns the unquoted length, or
+ * -1 if the slice is not a single quoted string.
+ */
+static int
+unquoterunes(const Rune *rp, int nr, Rune *out)
+{
+	int k, n;
+
+	if(nr < 2)
+		return -1;
+
+	if(rp[0] == '\'' && rp[nr-1] == '\''){
+		n = 0;
+		for(k = 1; k < nr; ){
+			if(rp[k] != '\''){
+				out[n++] = rp[k++];
+				continue;
+			}
+			if(k == nr - 1)
+				return n;
+			/* Plan 9 / rc-style escaped apostrophe: '' */
+			if(k + 1 < nr - 1 && rp[k+1] == '\''){
+				out[n++] = '\'';
+				k += 2;
+				continue;
+			}
+			/* POSIX sh-style escaped apostrophe: '\'' */
+			if(k + 3 < nr && rp[k+1] == '\\' && rp[k+2] == '\'' && rp[k+3] == '\''){
+				out[n++] = '\'';
+				k += 4;
+				continue;
+			}
+			return -1;
+		}
+		return -1;
+	}
+
+	if(rp[0] == '"' && rp[nr-1] == '"'){
+		n = 0;
+		for(k = 1; k < nr; ){
+			if(rp[k] == '\\' && k + 1 < nr - 1){
+#ifdef _WIN32
+				if(rp[k+1] == '"'){
+					out[n++] = '"';
+					k += 2;
+					continue;
+				}
+#else
+				if(rp[k+1] == '"' || rp[k+1] == '\\'){
+					out[n++] = rp[k+1];
+					k += 2;
+					continue;
+				}
+#endif
+			}
+			if(rp[k] == '"'){
+				if(k == nr - 1)
+					return n;
+				return -1;
+			}
+			out[n++] = rp[k++];
+		}
+		return -1;
+	}
+
+	return -1;
+}
+
+/* Trim whitespace, strip matching outer quotes, and convert to UTF-8. */
 static char*
 extractarg(Text *argt, Rune *arg, int narg)
 {
-	Rune *r, *rp;
-	int nr, i;
+	Rune *r, *rp, *uq;
+	int nr, un, i;
 	char *s;
 
 	r = nil;
@@ -144,11 +216,24 @@ extractarg(Text *argt, Rune *arg, int narg)
 		return nil;
 	}
 
+	uq = emalloc((nr + 1) * sizeof(Rune));
+	un = unquoterunes(rp, nr, uq);
+	if(un >= 0){
+		rp = uq;
+		nr = un;
+		if(nr == 0){
+			free(uq);
+			free(r);
+			return nil;
+		}
+	}
+
 	s = emalloc(nr * UTFmax + 1);
 	i = 0;
 	for(int k = 0; k < nr; k++)
 		i += runetochar(s + i, &rp[k]);
 	s[i] = '\0';
+	free(uq);
 	free(r);
 	return s;
 }

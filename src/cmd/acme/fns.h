@@ -51,6 +51,7 @@ void	embedcmd(Text*, Text*, Text*, int, int, Rune*, int);
 void	foreigncmd(Text*, Text*, Text*, int, int, Rune*, int);
 void	foreigndraw(Window*);
 void	flushforeign(void);
+int	foreignlaunch(char*, char*);
 void	foreignhover(Text*, Mouse);
 void	foreignmouse(Window*, Mouse);
 int	foreigngrabbed(Mouse);
