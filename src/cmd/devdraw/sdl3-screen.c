@@ -77,22 +77,39 @@ static int kbuttons;
 typedef int (*SdlKeyIntercept)(int scancode, int pressed, int repeat);
 static SdlKeyIntercept keyintercept;
 
+static int resetinputpending;
+
+void
+sdl3_reset_input_state(void)
+{
+	__atomic_store_n(&resetinputpending, 1, __ATOMIC_RELEASE);
+}
+
 void
 sdl3_set_key_intercept(SdlKeyIntercept fn)
 {
-	__atomic_store_n(&keyintercept, fn, __ATOMIC_RELEASE);
+	SdlKeyIntercept prev = __atomic_exchange_n(&keyintercept, fn, __ATOMIC_ACQ_REL);
+	if(prev != fn)
+		sdl3_reset_input_state();
 }
 /*
  * Modifier state we track ourselves from KEY_DOWN/KEY_UP events:
- * bit 0=shift, 1=ctrl, 2=alt.  Must not consult SDL_GetModState() or
- * ev.key.mod for mouse mapping: on Alt-Tab the key-up is delivered
- * to whichever window took the focus, never to us, so SDL's state
- * stays stale and the next click here would look like Alt-click
- * (button 3).  Cleared on focus loss, like the X11 backend's kstate.
+ * separate bits for left/right shift, ctrl, and alt.  Must not consult
+ * SDL_GetModState() or ev.key.mod for mouse mapping: on Alt-Tab the
+ * key-up is delivered to whichever window took the focus, never to us,
+ * so SDL's state stays stale and the next click here would look like
+ * Alt-click (button 3).  Cleared on focus loss, like the X11 backend's
+ * kstate.
  */
-enum { KShift = 1, KCtrl = 2, KAlt = 4 };
+enum {
+	KLShift = 1, KRShift = 2,
+	KLCtrl  = 4, KRCtrl  = 8,
+	KLAlt   = 16, KRAlt  = 32,
+	KShift  = KLShift | KRShift,
+	KCtrl   = KLCtrl  | KRCtrl,
+	KAlt    = KLAlt   | KRAlt,
+};
 static int kstate;
-static int downbtn[8];
 static int altdown;
 static Uint64 focusgainedns;
 enum { Focusaltns = 100*1000*1000 }; /* ignore Alt synthesized on focus gain */
@@ -297,7 +314,21 @@ sdlattach(Client *client, char *label, char *winsize)
 	 * drawing happens in memdraw, and the renderer only uploads the
 	 * finished image to a texture and presents it.
 	 */
+#ifdef _WIN32
+	/*
+	 * On Windows 10/11, SDL3's default D3D11/D3D12 renderer uses a DXGI
+	 * flip-model swapchain that draws over WS_CHILD windows used by Embed,
+	 * bypassing WS_CLIPCHILDREN.  The software renderer blits via GDI,
+	 * which honors WS_CLIPCHILDREN cleanly.  Respect SDL_RENDER_DRIVER
+	 * if explicitly overridden.
+	 */
+	if(SDL_GetHint(SDL_HINT_RENDER_DRIVER) == nil)
+		w->renderer = SDL_CreateRenderer(w->win, "software");
+	if(w->renderer == nil)
+		w->renderer = SDL_CreateRenderer(w->win, nil);
+#else
 	w->renderer = SDL_CreateRenderer(w->win, nil);
+#endif
 	if(w->renderer == nil) {
 		fprint(2, "sdl3: default renderer failed (%s); using software\n",
 			SDL_GetError());
@@ -479,9 +510,42 @@ static uint mousems;
  */
 enum { Nsdlbut = 8, Debouncens = 40*1000*1000 };
 static int sdlbutmap[Nsdlbut];
+static Uint64 sdlbutdown[Nsdlbut];
 static Uint64 sdlbutup[Nsdlbut];
+static Uint64 lastbutdown;
 static int debugmouse;
 static int debugkbd;
+
+static int
+recalcbuttons(void)
+{
+	int i, mask = 0;
+
+	for(i = 0; i < Nsdlbut; i++)
+		mask |= sdlbutmap[i];
+	return mask;
+}
+
+/*
+ * Apply a pending input-state reset (requested via
+ * sdl3_reset_input_state when an embedded child took the focus).
+ * Phantom modifier/button state cannot survive the focus change.
+ */
+static void
+drainresetinput(void)
+{
+	if(!__atomic_exchange_n(&resetinputpending, 0, __ATOMIC_ACQ_REL))
+		return;
+	kstate = 0;
+	altdown = 0;
+	if(buttons || kbuttons) {
+		memset(sdlbutmap, 0, sizeof sdlbutmap);
+		buttons = 0;
+		kbuttons = 0;
+		if(windows != nil)
+			gfx_mousetrack(windows->client, mousex, mousey, 0, mousems);
+	}
+}
 
 /*
  * Main SDL event loop. Runs on the graphics thread.
@@ -515,9 +579,11 @@ sdlloop(void)
 		 */
 		if(!SDL_WaitEventTimeout(&ev, 10)) {
 			sdllock();
+			drainresetinput();
 			continue;
 		}
 		sdllock();
+		drainresetinput();
 
 		w = nil;
 		if(ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED
@@ -583,18 +649,36 @@ sdlloop(void)
 			if(b == 0 || sb >= Nsdlbut)
 				break;
 			/*
-			 * Drop duplicate presses. Some input stacks (reported
-			 * with a ThinkPad X230 middle button) deliver one click
-			 * twice, and acme then runs a button-2 command twice.
-			 * A press of a button already held, or within Debouncens
-			 * of its release, cannot be a new physical click. Its
-			 * release then finds sdlbutmap[sb]==0 and is dropped too.
+			 * Drop duplicate presses within Debouncens (e.g. ThinkPad
+			 * X230 double-delivered middle click).  If sdlbutmap[sb] is
+			 * still set long after the prior press, its release was lost:
+			 * clear the stale entry instead of wedging the button.
 			 */
-			if(sdlbutmap[sb] != 0
-			|| (sdlbutup[sb] != 0 && ev.button.timestamp < sdlbutup[sb] + Debouncens)) {
+			if(sdlbutmap[sb] != 0) {
+				if(ev.button.timestamp < sdlbutdown[sb] + Debouncens) {
+					if(debugmouse)
+						fprint(2, "acme: mouse down dropped as duplicate\n");
+					break;
+				}
+				sdlbutmap[sb] = 0;
+				buttons = recalcbuttons();
+				if(buttons == 0)
+					kbuttons = 0;
+			}
+			if(sdlbutup[sb] != 0 && ev.button.timestamp < sdlbutup[sb] + Debouncens) {
 				if(debugmouse)
 					fprint(2, "acme: mouse down dropped as duplicate\n");
 				break;
+			}
+			/* Clear any stale modifier bit that SDL already knows is up */
+			{
+				SDL_Keymod sm = SDL_GetModState();
+				if(!(sm & SDL_KMOD_CTRL))
+					kstate &= ~KCtrl;
+				if(!(sm & SDL_KMOD_ALT))
+					kstate &= ~KAlt;
+				if(!(sm & SDL_KMOD_SHIFT))
+					kstate &= ~KShift;
 			}
 			/* Ctrl-click = button 2, Alt-click = button 3 (only when Acme owns input) */
 			if(b == 1 && __atomic_load_n(&keyintercept, __ATOMIC_ACQUIRE) == nil) {
@@ -603,12 +687,12 @@ sdlloop(void)
 				else if(kstate & KAlt)
 					b = 4;
 			}
-			if(ev.button.button < 8)
-				downbtn[ev.button.button] = b;
 			altdown = 0;
 			gfx_abortcompose(w->client);
 			sdlbutmap[sb] = b;
-			buttons |= b;
+			sdlbutdown[sb] = ev.button.timestamp;
+			lastbutdown = ev.button.timestamp;
+			buttons = recalcbuttons();
 			mousex = (int)ev.button.x;
 			mousey = (int)ev.button.y;
 			mousems = (uint)(ev.button.timestamp / 1000000);
@@ -621,22 +705,19 @@ sdlloop(void)
 
 		case SDL_EVENT_MOUSE_BUTTON_UP: {
 			int sb = ev.button.button;
-			int b;
 			if(debugmouse)
 				fprint(2, "acme: mouse up   which=%ud button=%d x=%d y=%d t=%llud\n",
 					(uint)ev.button.which, sb, (int)ev.button.x, (int)ev.button.y,
 					(uvlong)ev.button.timestamp);
 			if(sb >= Nsdlbut || sdlbutmap[sb] == 0)
 				break;	/* release of a dropped duplicate press */
-			b = sdlbutmap[sb];
 			sdlbutmap[sb] = 0;
-			if(ev.button.button < 8 && downbtn[ev.button.button] != 0) {
-				b = downbtn[ev.button.button];
-				downbtn[ev.button.button] = 0;
-			}
 			sdlbutup[sb] = ev.button.timestamp;
 			altdown = 0;
-			buttons &= ~b;
+			buttons = recalcbuttons();
+			/* End chord emulation as soon as all real buttons are released */
+			if(buttons == 0)
+				kbuttons = 0;
 			mousex = (int)ev.button.x;
 			mousey = (int)ev.button.y;
 			mousems = (uint)(ev.button.timestamp / 1000000);
@@ -651,21 +732,29 @@ sdlloop(void)
 			mousex = (int)ev.motion.x;
 			mousey = (int)ev.motion.y;
 			mousems = (uint)(ev.motion.timestamp / 1000000);
+			/* Self-heal if a button-up was lost while the OS reports no buttons held */
+			if((buttons || kbuttons) && ev.motion.state == 0
+			&& ev.motion.timestamp >= lastbutdown + Debouncens) {
+				memset(sdlbutmap, 0, sizeof sdlbutmap);
+				buttons = 0;
+				kbuttons = 0;
+			}
 			shift = 0;
 			if(kstate & KShift)
 				shift = 5;
-			gfx_mousetrack(w->client, mousex, mousey, (buttons|kbuttons)<<shift, mousems);
+			gfx_mousetrack(w->client, mousex, mousey, (buttons ? (buttons|kbuttons) : 0)<<shift, mousems);
 			break;
 
 		case SDL_EVENT_MOUSE_WHEEL:
 			/* Scroll wheel: button 4 (up) or 5 (down) */
 			if(ev.wheel.y != 0) {
 				int b = ev.wheel.y > 0 ? 8 : 16;
+				int base = buttons ? (buttons|kbuttons) : 0;
 				shift = 0;
 				if(kstate & KShift)
 					shift = 5;
-				gfx_mousetrack(w->client, mousex, mousey, (buttons|kbuttons|b)<<shift, mousems);
-				gfx_mousetrack(w->client, mousex, mousey, (buttons|kbuttons)<<shift, mousems);
+				gfx_mousetrack(w->client, mousex, mousey, (base|b)<<shift, mousems);
+				gfx_mousetrack(w->client, mousex, mousey, base<<shift, mousems);
 			}
 			break;
 
@@ -680,20 +769,31 @@ sdlloop(void)
 			/* Track modifiers ourselves; see the comment on kstate. */
 			switch(ev.key.key) {
 			case SDLK_LALT:
+				kstate |= KLAlt;
+				if(ki == nil && !ev.key.repeat
+				&& (focusgainedns == 0 || ev.key.timestamp >= focusgainedns + Focusaltns))
+					altdown = 1;
+				break;
 			case SDLK_RALT:
-				kstate |= KAlt;
+				kstate |= KRAlt;
 				if(ki == nil && !ev.key.repeat
 				&& (focusgainedns == 0 || ev.key.timestamp >= focusgainedns + Focusaltns))
 					altdown = 1;
 				break;
 			case SDLK_LCTRL:
+				kstate |= KLCtrl;
+				altdown = 0;
+				break;
 			case SDLK_RCTRL:
-				kstate |= KCtrl;
+				kstate |= KRCtrl;
 				altdown = 0;
 				break;
 			case SDLK_LSHIFT:
+				kstate |= KLShift;
+				altdown = 0;
+				break;
 			case SDLK_RSHIFT:
-				kstate |= KShift;
+				kstate |= KRShift;
 				altdown = 0;
 				break;
 			default:
@@ -727,20 +827,18 @@ sdlloop(void)
 			} else {
 				int oldkb = kbuttons;
 				kbuttons = 0;
-				if(mod & SDL_KMOD_CTRL)
-					kbuttons |= 2;
-				if(mod & SDL_KMOD_ALT)
-					kbuttons |= 4;
-				/* Only emit button 2/3 emulation while a real mouse
-				 * button is held (chording). Otherwise a bare Ctrl/Alt
-				 * keypress (e.g. Ctrl+C/V/X) would inject a phantom
-				 * button-2 "execute" at the mouse position. */
-				if(oldkb != kbuttons && buttons) {
+				if(buttons) {
+					if(mod & SDL_KMOD_CTRL)
+						kbuttons |= 2;
+					if(mod & SDL_KMOD_ALT)
+						kbuttons |= 4;
+				}
+				if(oldkb != kbuttons) {
 					altdown = 0;
 					shift = 0;
 					if(mod & SDL_KMOD_SHIFT)
 						shift = 5;
-					gfx_mousetrack(w->client, mousex, mousey, (buttons|kbuttons)<<shift, mousems);
+					gfx_mousetrack(w->client, mousex, mousey, (buttons ? (buttons|kbuttons) : 0)<<shift, mousems);
 				}
 			}
 
@@ -771,8 +869,17 @@ sdlloop(void)
 
 			switch(ev.key.key) {
 			case SDLK_LALT:
+				kstate &= ~KLAlt;
+				/* Alt release = Kalt if no other key was pressed */
+				if(ki == nil && altdown) {
+					altdown = 0;
+					SDL_PumpEvents();
+					if(!SDL_HasEvent(SDL_EVENT_WINDOW_FOCUS_LOST))
+						gfx_keystroke(w->client, Kalt);
+				}
+				break;
 			case SDLK_RALT:
-				kstate &= ~KAlt;
+				kstate &= ~KRAlt;
 				/* Alt release = Kalt if no other key was pressed */
 				if(ki == nil && altdown) {
 					altdown = 0;
@@ -782,12 +889,16 @@ sdlloop(void)
 				}
 				break;
 			case SDLK_LCTRL:
+				kstate &= ~KLCtrl;
+				break;
 			case SDLK_RCTRL:
-				kstate &= ~KCtrl;
+				kstate &= ~KRCtrl;
 				break;
 			case SDLK_LSHIFT:
+				kstate &= ~KLShift;
+				break;
 			case SDLK_RSHIFT:
-				kstate &= ~KShift;
+				kstate &= ~KRShift;
 				break;
 			}
 
@@ -804,19 +915,17 @@ sdlloop(void)
 			&& ev.key.key != SDLK_PAGEUP && ev.key.key != SDLK_PAGEDOWN) {
 				int oldkb = kbuttons;
 				kbuttons = 0;
-				if(mod & SDL_KMOD_CTRL)
-					kbuttons |= 2;
-				if(mod & SDL_KMOD_ALT)
-					kbuttons |= 4;
-				/* Only emit button 2/3 emulation while a real mouse
-				 * button is held (chording). Otherwise a bare Ctrl/Alt
-				 * keypress (e.g. Ctrl+C/V/X) would inject a phantom
-				 * button-2 "execute" at the mouse position. */
-				if(oldkb != kbuttons && buttons) {
+				if(buttons) {
+					if(mod & SDL_KMOD_CTRL)
+						kbuttons |= 2;
+					if(mod & SDL_KMOD_ALT)
+						kbuttons |= 4;
+				}
+				if(oldkb != kbuttons) {
 					shift = 0;
 					if(mod & SDL_KMOD_SHIFT)
 						shift = 5;
-					gfx_mousetrack(w->client, mousex, mousey, (buttons|kbuttons)<<shift, mousems);
+					gfx_mousetrack(w->client, mousex, mousey, (buttons ? (buttons|kbuttons) : 0)<<shift, mousems);
 				}
 			}
 			break;
@@ -852,6 +961,8 @@ sdlloop(void)
 			if(debugkbd)
 				fprint(2, "kbd: FOCUS_GAINED t=%llud\n", (uvlong)ev.window.timestamp);
 			focusgainedns = ev.window.timestamp;
+			kstate = 0;
+			kbuttons = 0;
 			altdown = 0;
 			gfx_abortcompose(w->client);
 			break;
@@ -881,7 +992,6 @@ sdlloop(void)
 			 */
 			if(buttons){
 				memset(sdlbutmap, 0, sizeof sdlbutmap);
-				memset(downbtn, 0, sizeof downbtn);
 				buttons = 0;
 				gfx_mousetrack(w->client, mousex, mousey, 0, mousems);
 			}
@@ -1429,6 +1539,19 @@ getnativeinfocall(void *v)
 		info->x11_window = (uvlong)SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
 		info->wl_display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nil);
 		info->wl_surface = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nil);
+#ifdef _WIN32
+		/* Expose the Win32 HWND through the x11win out-parameter so
+		 * the foreign backend can reparent into it.  scalex/scaley
+		 * are filled below from the same pixel-density calculation
+		 * the X11 branch uses. */
+		if(drv != nil && strcmp(drv, "windows") == 0){
+			void *hwnd = SDL_GetPointerProperty(props,
+				SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+			if(hwnd == NULL)
+				return;
+			info->x11_window = (uvlong)(uintptr_t)hwnd;
+		}
+#endif
 	}
 	lw = lh = pw = ph = 0;
 	SDL_GetWindowSize(w->win, &lw, &lh);

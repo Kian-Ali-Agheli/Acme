@@ -48,6 +48,7 @@ typedef int (*SdlKeyIntercept)(int scancode, int pressed, int repeat);
 int	sdl3_get_native_window(char *driver, int drvsz, unsigned long long *x11win,
 		void **wldpy, void **wlsurf, double *scalex, double *scaley);
 void	sdl3_set_key_intercept(SdlKeyIntercept fn);
+void	sdl3_reset_input_state(void);
 
 /* Wayland clipboard <-> Acme snarf bridges (foreign-wayland.c) */
 void	wl_clipboard_push(const char *utf8, size_t len);

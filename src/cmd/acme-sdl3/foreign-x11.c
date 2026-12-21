@@ -865,6 +865,9 @@ focus_slot_locked(X11Slot *s)
 		return;
 
 	XSetInputFocus(x11_dpy, s->child, RevertToParent, CurrentTime);
+	/* The embedded child just took input: drop any phantom modifier
+	 * or button state SDL3 tracked while Acme owned the keyboard. */
+	sdl3_reset_input_state();
 	if(atom_wm_take_focus != None
 	&& XGetWMProtocols(x11_dpy, s->child, &protos, &n) && protos != NULL){
 		for(i = 0; i < n; i++){
@@ -2167,6 +2170,8 @@ x11_watcher_thread(void *arg)
 
 			case FocusIn:
 			case FocusOut:
+				if(ev.type == FocusOut && ev.xfocus.window == x11_host)
+					sdl3_reset_input_state();
 				if(x11_debug){
 					Window cur = None;
 					int rev = 0;
@@ -2180,7 +2185,8 @@ x11_watcher_thread(void *arg)
 				break;
 
 			case EnterNotify:
-				if(ev.xcrossing.mode == NotifyNormal && ev.xcrossing.detail != NotifyInferior){
+				if(ev.xcrossing.mode == NotifyNormal && ev.xcrossing.detail != NotifyInferior
+				&& (ev.xcrossing.state & (Button1Mask | Button2Mask | Button3Mask)) == 0){
 					X11Slot *s;
 					for(s = x11_slots; s != NULL; s = s->next){
 						if(s->container == ev.xcrossing.window){

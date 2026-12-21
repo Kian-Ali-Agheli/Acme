@@ -24,15 +24,14 @@
 /* Request Windows 10 APIs (ConPTY) before any Windows headers */
 #define _WIN32_WINNT 0x0A00
 #define WINVER 0x0A00
+#define NTDDI_VERSION 0x0A000006	/* ConPTY (RS5): must precede windows.h,
+					   which derives NTDDI_VERSION from
+					   _WIN32_WINNT (= NTDDI_WIN10, too old) */
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define NOGDI		/* avoid Rectangle/Polygon function conflicts */
 #include <windows.h>
 
-/* ConPTY APIs are in consoleapi.h but only with the right NTDDI_VERSION */
-#ifndef NTDDI_VERSION
-#define NTDDI_VERSION 0x0A000006
-#endif
 #include <consoleapi.h>
 
 #include <io.h>
