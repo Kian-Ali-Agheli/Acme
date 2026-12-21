@@ -591,6 +591,9 @@ focus_hwnd(HWND child)
 		return;
 	cur_tid = GetCurrentThreadId();
 	dst_tid = GetWindowThreadProcessId(child, NULL);
+	/* The embedded child just took input: drop any phantom modifier
+	 * or button state SDL3 tracked while Acme owned the keyboard. */
+	sdl3_reset_input_state();
 	if(dst_tid != 0 && dst_tid != cur_tid){
 		AttachThreadInput(cur_tid, dst_tid, TRUE);
 		SetFocus(child);
