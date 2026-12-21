@@ -390,6 +390,55 @@ enum
 	EXECSTACK 	= 32*1024+(NARGS+1)*sizeof(char*)+NARGCHAR
 };
 
+extern int foreignlaunch(char*, char*);
+
+static char*
+shellquote_argv(char **argv)
+{
+	size_t len = 1;
+	int i;
+	char *buf, *p;
+
+	for(i = 0; argv[i] != nil; i++){
+		const char *s = argv[i];
+		len += 3;
+		for(; *s != '\0'; s++)
+			len += (*s == '\'') ? 4 : 1;
+	}
+	buf = plumb_emalloc(len);
+	if(buf == nil)
+		return nil;
+	p = buf;
+	for(i = 0; argv[i] != nil; i++){
+		const char *s = argv[i];
+		if(i > 0)
+			*p++ = ' ';
+		*p++ = '\'';
+		for(; *s != '\0'; s++){
+			if(*s == '\''){
+				memmove(p, "'\\''", 4);
+				p += 4;
+			}else
+				*p++ = *s;
+		}
+		*p++ = '\'';
+	}
+	*p = '\0';
+	return buf;
+}
+
+static void
+freeargv(char **argv)
+{
+	int i;
+
+	if(argv == nil)
+		return;
+	for(i = 0; argv[i] != nil; i++)
+		free(argv[i]);
+	free(argv);
+}
+
 /* copy argv to stack and free the incoming strings, so we don't leak argument vectors */
 void
 stackargv(char **inargv, char *argv[NARGS+1], char args[NARGCHAR])
@@ -452,8 +501,30 @@ plumb_startup(Ruleset *rs, Exec *e)
 
 Found:
 	argv = buildargv(rs->act[i]->arg, e);
-	if(argv[0] == nil)
+	if(argv[0] == nil){
+		free(argv);
 		return "empty argument list";
+	}
+	if(strcmp(argv[0], "xdg-open") == 0){
+		/*
+		 * Route xdg-open plumbing into acme's embedded compositor:
+		 * the command launches Wayland-native and any toplevels it
+		 * opens arrive as auto-adopted Embed windows.  Arguments are
+		 * single-quoted because raw plumb expansions can contain
+		 * &, ?, spaces, or apostrophes.  Falls through to the plain
+		 * exec when there is no Wayland backend (be->launch == nil)
+		 * or the launch fails.
+		 */
+		char *cmd = shellquote_argv(argv);
+		if(cmd != nil){
+			int ok = foreignlaunch(cmd, e->msg->wdir);
+			free(cmd);
+			if(ok == 0){
+				freeargv(argv);
+				return nil;
+			}
+		}
+	}
 	threadcreate(execproc, argv, EXECSTACK);
 	return nil;
 }

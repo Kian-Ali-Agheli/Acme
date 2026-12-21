@@ -81,6 +81,9 @@ struct WlSurface
 	unsigned char		*pixels;
 	int			pix_w, pix_h, pix_cap;
 	WlFrameCb		*frame_cbs;
+	WlSurface		*tl_parent;
+	char			*title;
+	char			*app_id;
 	WlSlot			*slot;
 	WlSurface		*next;
 };
@@ -134,6 +137,10 @@ struct WlSlot
 	int			dirty;
 	int			dirty_x0, dirty_y0, dirty_x1, dirty_y1;
 	int			destroying;
+	int			auto_adopted;	/* 1 = created on demand for spawned toplevel */
+	int			ever_mapped;	/* 1 = some toplevel has bound to this slot */
+	char			*title;		/* initial name for Acme tag */
+	WlSlot			*pending_next;
 	WlSlot			*next;
 };
 
@@ -194,6 +201,7 @@ static pthread_mutex_t		slot_mu = PTHREAD_MUTEX_INITIALIZER;
 static WlCmd			*cmd_head, *cmd_tail;
 
 static WlSlot			*wl_slots;
+static WlSlot			*pending_head, *pending_tail;
 static WlSurface		*wl_surfaces;
 static WlSeatRes		*wl_pointers;
 static WlSeatRes		*wl_keyboards;
@@ -305,6 +313,8 @@ static void send_kbd_leave(WlSlot *slot);
 static void send_kbd_enter(WlSlot *slot);
 static void send_ptr_leave_surf(WlSlot *slot, WlSurface *surf);
 static void send_selection_to_client(struct wl_client *client);
+static void slot_finish(WlSlot *s, int state, const char *fallback_err);
+static int slot_grace_timer_cb(void *data);
 static void publish_surface_to_slot(WlSlot *slot, WlSurface *surf,
 	int x0, int y0, int x1, int y1, int full);
 
@@ -361,6 +371,24 @@ slot_detach_surface(WlSurface *surf)
 		}
 		if(hovered_slot == sl)
 			hovered_slot = NULL;
+		if(!sl->xwl_active && sl->ever_mapped
+		&& !__atomic_load_n(&sl->destroying, __ATOMIC_ACQUIRE)){
+			if(sl->auto_adopted){
+				slot_finish(sl, 1, NULL);
+			}else{
+				/* 300ms grace: a splash screen may swap to its
+				 * main toplevel; resident/forked apps close
+				 * promptly on Quit or kill. */
+				if(sl->wl_grace_timer != NULL)
+					wl_event_source_remove(sl->wl_grace_timer);
+				sl->wl_grace_timer = wl_event_loop_add_timer(wl_loop,
+					slot_grace_timer_cb, sl);
+				if(sl->wl_grace_timer != NULL)
+					wl_event_source_timer_update(sl->wl_grace_timer, 300);
+				else
+					slot_finish(sl, 1, NULL);
+			}
+		}
 	}
 }
 
@@ -714,6 +742,7 @@ slot_unref(WlSlot *s)
 	free(s->pixels);
 	free(s->cmd);
 	free(s->dir);
+	free(s->title);
 	if(s->menu != NULL)
 		foreign_menu_destroy(s->menu);
 	free(s);
@@ -1813,7 +1842,9 @@ xwl_slot_thread(void *arg)
 	Window managed[32];
 	int nmanaged = 0, ever_mapped = 0;
 	int app_exited_ok = 0;
+	int empty_pending = 0;
 	struct timespec app_exit_ts;
+	struct timespec empty_since;
 #endif
 
 	pthread_mutex_lock(&slot_mu);
@@ -2111,6 +2142,10 @@ xwl_slot_thread(void *arg)
 					app_exited_ok = 1;
 					clock_gettime(CLOCK_MONOTONIC, &app_exit_ts);
 				}else if(ever_mapped && nmanaged == 0){
+					pthread_mutex_lock(&slot_mu);
+					s->errlen = 0;
+					s->errbuf[0] = '\0';
+					pthread_mutex_unlock(&slot_mu);
 					slot_finish(s, 1, NULL);
 					break;
 				}
@@ -2122,6 +2157,15 @@ xwl_slot_thread(void *arg)
 				has_err = (s->errlen > 0);
 				pthread_mutex_unlock(&slot_mu);
 				slot_finish(s, has_err ? -1 : 1, NULL);
+				break;
+			}
+
+			if(ever_mapped && nmanaged == 0 && empty_pending && elapsed_ms(&empty_since) >= 500){
+				pthread_mutex_lock(&slot_mu);
+				s->errlen = 0;
+				s->errbuf[0] = '\0';
+				pthread_mutex_unlock(&slot_mu);
+				slot_finish(s, 1, NULL);
 				break;
 			}
 
@@ -2165,6 +2209,7 @@ xwl_slot_thread(void *arg)
 					if(!XGetWindowAttributes(xdpy, w, &wa) || wa.override_redirect)
 						break;
 					ever_mapped = 1;
+					empty_pending = 0;
 					transient = xwl_is_transient(xdpy, w);
 					XSetWindowBorderWidth(xdpy, w, 0);
 					if(!transient){
@@ -2303,6 +2348,11 @@ xwl_slot_thread(void *arg)
 						if(s->menu != NULL)
 							foreign_menu_clear(s->menu);
 					}
+					/* Last window gone: start the empty-slot countdown */
+					if(ever_mapped && nmanaged == 0 && !empty_pending){
+						empty_pending = 1;
+						clock_gettime(CLOCK_MONOTONIC, &empty_since);
+					}
 					break;
 				}
 				}
@@ -2310,6 +2360,10 @@ xwl_slot_thread(void *arg)
 			XFlush(xdpy);
 
 			if(ever_mapped && nmanaged == 0 && app_pid <= 0){
+				pthread_mutex_lock(&slot_mu);
+				s->errlen = 0;
+				s->errbuf[0] = '\0';
+				pthread_mutex_unlock(&slot_mu);
 				slot_finish(s, 1, NULL);
 				break;
 			}
@@ -2370,6 +2424,10 @@ xwl_cleanup:
 		close(app_err_fd);
 	}
 	s->xwl_active = 0;
+	/* Guarantee the slot never orphans with exit_state == 0 on an
+	 * abnormal exit (XIOError, Xwayland crash, XOpenDisplay failure). */
+	if(!__atomic_load_n(&s->destroying, __ATOMIC_ACQUIRE))
+		slot_finish(s, 1, NULL);
 	slot_unref(s);
 	return NULL;
 }
@@ -2435,7 +2493,13 @@ slot_grace_timer_cb(void *data)
 	if(__atomic_load_n(&s->destroying, __ATOMIC_ACQUIRE) || slot_top_surface(s) != NULL)
 		return 0;
 	pthread_mutex_lock(&slot_mu);
-	has_err = (s->errlen > 0);
+	if(s->ever_mapped){
+		s->errlen = 0;
+		s->errbuf[0] = '\0';
+		has_err = 0;
+	}else{
+		has_err = (s->errlen > 0);
+	}
 	pthread_mutex_unlock(&slot_mu);
 	slot_finish(s, has_err ? -1 : 1, NULL);
 	return 0;
@@ -2479,13 +2543,15 @@ slot_status_cb(int fd, uint32_t mask, void *data)
 
 	code = (rn == (ssize_t)sizeof status && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
 
-	if(slot_top_surface(s) != NULL){
-		/* Native Wayland client exited after mapping a window */
-		int has_err;
+	if(s->ever_mapped || slot_top_surface(s) != NULL){
+		/* Process exited or was killed after mapping a window:
+		 * close cleanly, without falling back to Xwayland or
+		 * dumping client stderr into +Errors. */
 		pthread_mutex_lock(&slot_mu);
-		has_err = (s->errlen > 0);
+		s->errlen = 0;
+		s->errbuf[0] = '\0';
 		pthread_mutex_unlock(&slot_mu);
-		slot_finish(s, (code != 0 || has_err) ? -1 : 1, NULL);
+		slot_finish(s, 1, NULL);
 		return 0;
 	}
 
@@ -2832,6 +2898,13 @@ match_slot_for_client(struct wl_client *client)
 	pid_t cpid = 0;
 	WlSlot *s, *same_client = NULL, *fallback = NULL;
 
+	/* Prefer the focused slot: primary-selection / popup requests from
+	 * a multi-window client should target the active window. */
+	if(focused_slot != NULL && !focused_slot->destroying
+	&& focused_slot->nsurfaces > 0
+	&& wl_resource_get_client(focused_slot->surfaces[0]->res) == client)
+		return focused_slot;
+
 	wl_client_get_credentials(client, &cpid, NULL, NULL);
 	pthread_mutex_lock(&slot_mu);
 	for(s = wl_slots; s != NULL; s = s->next){
@@ -3081,6 +3154,13 @@ surface_destroy_cb(struct wl_resource *res)
 	free(surf->appmenu_path);
 	surf->appmenu_service = NULL;
 	surf->appmenu_path = NULL;
+	free(surf->title);
+	free(surf->app_id);
+	surf->title = NULL;
+	surf->app_id = NULL;
+	for(WlSurface *s = wl_surfaces; s != NULL; s = s->next)
+		if(s->tl_parent == surf)
+			s->tl_parent = NULL;
 	for(pr = wl_pointers; pr != NULL; pr = pr->next){
 		if(pr->entered_surf == res)
 			pr->entered_surf = NULL;
@@ -3166,6 +3246,179 @@ static void surface_set_opaque(struct wl_client *c, struct wl_resource *r, struc
 static void surface_set_input(struct wl_client *c, struct wl_resource *r, struct wl_resource *reg)
 { (void)c; (void)r; (void)reg; }
 
+/* ---------- toplevel adoption ---------- */
+
+static void
+pick_surface_name(WlSurface *surf, pid_t cpid, char *out, size_t outsz)
+{
+	const char *name = NULL;
+	char comm[64];
+	size_t i;
+
+	if(surf->app_id != NULL && surf->app_id[0] != '\0')
+		name = surf->app_id;
+	else if(surf->title != NULL && surf->title[0] != '\0')
+		name = surf->title;
+	if(name == NULL && cpid > 0){
+		char path[64];
+		FILE *fp;
+		snprintf(path, sizeof path, "/proc/%d/comm", (int)cpid);
+		fp = fopen(path, "r");
+		if(fp != NULL){
+			if(fgets(comm, sizeof comm, fp) != NULL){
+				size_t len = strlen(comm);
+				while(len > 0 && (comm[len-1] == '\n' || comm[len-1] == '\r'))
+					comm[--len] = '\0';
+				if(len > 0)
+					name = comm;
+			}
+			fclose(fp);
+		}
+	}
+	if(name == NULL)
+		name = "window";
+	for(i = 0; name[i] != '\0' && i + 1 < outsz; i++){
+		unsigned char ch = (unsigned char)name[i];
+		out[i] = (ch <= ' ' || ch == 0x7f) ? '-' : (char)ch;
+	}
+	out[i] = '\0';
+}
+
+static WlSlot*
+alloc_adopted_slot(WlSurface *surf, pid_t cpid)
+{
+	WlSlot *s;
+	char name[128];
+
+	s = (WlSlot*)calloc(1, sizeof *s);
+	if(s == NULL)
+		return NULL;
+	pthread_mutex_init(&s->prim_mu, NULL);
+	pthread_cond_init(&s->prim_cond, NULL);
+	pthread_mutex_init(&s->pix_mu, NULL);
+	s->refs = 1;	/* transferred to Acme via wl_pollnew() */
+	s->wl_status_fd = -1;
+	s->wl_err_fd = -1;
+	s->xwl_stop_pipe[0] = -1;
+	s->xwl_stop_pipe[1] = -1;
+	s->w = 640;
+	s->h = 480;
+	s->visible = 1;
+	s->auto_adopted = 1;
+	s->menu = foreign_menu_create();
+	pick_surface_name(surf, cpid, name, sizeof name);
+	s->title = strdup(name);
+	return s;
+}
+
+/*
+ * Attach an xdg_toplevel surface to an Embed window.  Order of
+ * preference: explicit child/modal dialogs stay stacked in their
+ * parent's pane; a pre-allocated empty Embed slot matching the client's
+ * pid adopts it; otherwise the surface either joins another window of
+ * the same client or gets a fresh auto-adopted window queued for Acme.
+ */
+static void
+bind_toplevel_surface(WlSurface *surf)
+{
+	struct wl_client *client;
+	pid_t cpid = 0;
+	WlSlot *slot = NULL, *s, *empty_pid = NULL, *empty_any = NULL;
+	int from_bound_app = 0, is_new = 0;
+
+	if(surf == NULL || surf->xdg_toplevel == NULL || surf->slot != NULL)
+		return;
+	client = wl_resource_get_client(surf->res);
+	wl_client_get_credentials(client, &cpid, NULL, NULL);
+
+	/* 1. Explicit child/modal dialogs (set_parent) stay stacked in parent's pane */
+	if(surf->tl_parent != NULL && surf->tl_parent->slot != NULL
+	&& !__atomic_load_n(&surf->tl_parent->slot->destroying, __ATOMIC_ACQUIRE)
+	&& surf->tl_parent->slot->nsurfaces < 8){
+		slot = surf->tl_parent->slot;
+	}
+
+	/* 2. Match a pre-allocated empty Embed slot, or create a new Embed window */
+	if(slot == NULL){
+		pthread_mutex_lock(&slot_mu);
+		for(s = wl_slots; s != NULL; s = s->next){
+			if(s->destroying)
+				continue;
+			if(s->nsurfaces == 0){
+				if((s->xwl_pid > 0 && is_pid_descendant(cpid, s->xwl_pid))
+				|| (s->pid > 0 && is_pid_descendant(cpid, s->pid))){
+					empty_pid = s;
+					break;
+				}
+				if(empty_any == NULL && !s->auto_adopted && !s->xwl_active && !s->ever_mapped)
+					empty_any = s;
+			}else{
+				if(wl_resource_get_client(s->surfaces[0]->res) == client
+				|| (s->pid > 0 && is_pid_descendant(cpid, s->pid)))
+					from_bound_app = 1;
+			}
+		}
+		pthread_mutex_unlock(&slot_mu);
+
+		if(empty_pid != NULL){
+			slot = empty_pid;
+		}else if(from_bound_app || empty_any == NULL){
+			slot = alloc_adopted_slot(surf, cpid);
+			is_new = (slot != NULL);
+		}else{
+			slot = empty_any;
+		}
+	}
+
+	if(slot == NULL || slot->nsurfaces >= 8)
+		return;
+
+	{
+		WlSurface *prev = slot_top_surface(slot);
+		int was_focused = (focused_slot == slot);
+		if(prev != NULL){
+			if(was_focused)
+				send_kbd_leave(slot);
+			if(hovered_slot == slot)
+				send_ptr_leave_surf(slot, prev);
+		}
+		slot->surfaces[slot->nsurfaces++] = surf;
+		surf->slot = slot;
+		slot->ever_mapped = 1;
+		send_configure_surface(surf);
+		if(slot->wl_grace_timer != NULL){
+			wl_event_source_remove(slot->wl_grace_timer);
+			slot->wl_grace_timer = NULL;
+		}
+		if(slot->nsurfaces == 1 && surf->appmenu_service != NULL
+		&& surf->appmenu_path != NULL && slot->menu != NULL)
+			foreign_menu_set_dbusmenu(slot->menu,
+				surf->appmenu_service, surf->appmenu_path);
+		if(slot->nsurfaces == 1)
+			attach_surf_gtk_menu(surf);
+		if(was_focused)
+			send_kbd_enter(slot);
+	}
+
+	if(is_new){
+		pthread_mutex_lock(&slot_mu);
+		slot->next = wl_slots;
+		wl_slots = slot;
+		if(pending_tail != NULL)
+			pending_tail->pending_next = slot;
+		else
+			pending_head = slot;
+		pending_tail = slot;
+		pthread_mutex_unlock(&slot_mu);
+		notify_acme();
+	}
+
+	if(wl_debug)
+		fprintf(stderr, "foreign-wl: bound surf=%p slot=%p auto=%d pid=%d cpid=%d (%dx%d) nsurf=%d\n",
+			(void*)surf, (void*)slot, slot->auto_adopted,
+			(int)slot->pid, (int)cpid, slot->w, slot->h, slot->nsurfaces);
+}
+
 static void
 surface_commit(struct wl_client *c, struct wl_resource *r)
 {
@@ -3175,6 +3428,8 @@ surface_commit(struct wl_client *c, struct wl_resource *r)
 
 	if(surf == NULL)
 		return;
+	if(surf->xdg_toplevel != NULL && surf->slot == NULL)
+		bind_toplevel_surface(surf);
 	if(surf->xdg_toplevel != NULL && !surf->configured)
 		send_configure_surface(surf);
 
@@ -3336,15 +3591,49 @@ toplevel_destroy_cb(struct wl_resource *res)
 {
 	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(res);
 	if(surf != NULL && surf->xdg_toplevel == res){
+		WlSurface *s;
+		for(s = wl_surfaces; s != NULL; s = s->next)
+			if(s->tl_parent == surf)
+				s->tl_parent = NULL;
 		surf->xdg_toplevel = NULL;
 		slot_detach_surface(surf);
 	}
 }
 
 static void tl_destroy(struct wl_client *c, struct wl_resource *r) { (void)c; wl_resource_destroy(r); }
-static void tl_set_parent(struct wl_client *c, struct wl_resource *r, struct wl_resource *p) { (void)c;(void)r;(void)p; }
-static void tl_set_title(struct wl_client *c, struct wl_resource *r, const char *t) { (void)c;(void)r;(void)t; }
-static void tl_set_app_id(struct wl_client *c, struct wl_resource *r, const char *a) { (void)c;(void)r;(void)a; }
+
+static void
+tl_set_parent(struct wl_client *c, struct wl_resource *r, struct wl_resource *p)
+{
+	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(r);
+	WlSurface *psurf = p ? (WlSurface*)wl_resource_get_user_data(p) : NULL;
+	(void)c;
+	if(surf != NULL)
+		surf->tl_parent = psurf;
+}
+
+static void
+tl_set_title(struct wl_client *c, struct wl_resource *r, const char *t)
+{
+	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(r);
+	(void)c;
+	if(surf == NULL)
+		return;
+	free(surf->title);
+	surf->title = (t != NULL && t[0] != '\0') ? strdup(t) : NULL;
+}
+
+static void
+tl_set_app_id(struct wl_client *c, struct wl_resource *r, const char *a)
+{
+	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(r);
+	(void)c;
+	if(surf == NULL)
+		return;
+	free(surf->app_id);
+	surf->app_id = (a != NULL && a[0] != '\0') ? strdup(a) : NULL;
+}
+
 static void tl_show_menu(struct wl_client *c, struct wl_resource *r, struct wl_resource *s, uint32_t ser, int32_t x, int32_t y) { (void)c;(void)r;(void)s;(void)ser;(void)x;(void)y; }
 static void tl_move(struct wl_client *c, struct wl_resource *r, struct wl_resource *s, uint32_t ser) { (void)c;(void)r;(void)s;(void)ser; }
 static void tl_resize(struct wl_client *c, struct wl_resource *r, struct wl_resource *s, uint32_t ser, uint32_t e) { (void)c;(void)r;(void)s;(void)ser;(void)e; }
@@ -3390,6 +3679,7 @@ xdgs_get_toplevel(struct wl_client *client, struct wl_resource *res, uint32_t id
 	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(res);
 	struct wl_resource *tres;
 
+	(void)client;
 	tres = wl_resource_create(client, &xdg_toplevel_interface,
 		wl_resource_get_version(res), id);
 	if(tres == NULL){
@@ -3397,45 +3687,8 @@ xdgs_get_toplevel(struct wl_client *client, struct wl_resource *res, uint32_t id
 		return;
 	}
 	wl_resource_set_implementation(tres, &toplevel_impl, surf, toplevel_destroy_cb);
-	if(surf != NULL){
+	if(surf != NULL)
 		surf->xdg_toplevel = tres;
-		if(surf->slot == NULL){
-			WlSlot *slot = match_slot_for_client(client);
-			if(slot != NULL && slot->nsurfaces < 8){
-				WlSurface *prev = slot_top_surface(slot);
-				int was_focused = (focused_slot == slot);
-				if(prev != NULL){
-					if(was_focused)
-						send_kbd_leave(slot);
-					if(hovered_slot == slot)
-						send_ptr_leave_surf(slot, prev);
-				}
-				slot->surfaces[slot->nsurfaces++] = surf;
-				surf->slot = slot;
-				/* Configure dialogs immediately so GTK3 activates
-				 * its buttons on the first frame */
-				send_configure_surface(surf);
-				if(wl_debug)
-					fprintf(stderr, "foreign-wl: toplevel attach surf=%p n=%d\n",
-						(void*)surf, slot->nsurfaces);
-				if(slot->wl_grace_timer != NULL){
-					wl_event_source_remove(slot->wl_grace_timer);
-					slot->wl_grace_timer = NULL;
-				}
-				if(slot->nsurfaces == 1 && surf->appmenu_service != NULL
-				&& surf->appmenu_path != NULL && slot->menu != NULL)
-					foreign_menu_set_dbusmenu(slot->menu,
-						surf->appmenu_service, surf->appmenu_path);
-				if(slot->nsurfaces == 1)
-					attach_surf_gtk_menu(surf);
-				if(was_focused)
-					send_kbd_enter(slot);
-				if(wl_debug)
-					fprintf(stderr, "foreign-wl: bound client to slot pid=%d xwl=%d (%dx%d) nsurf=%d\n",
-						(int)slot->pid, (int)slot->xwl_pid, slot->w, slot->h, slot->nsurfaces);
-			}
-		}
-	}
 }
 
 static void
@@ -5520,6 +5773,8 @@ wl_spawn(const char *cmd, const char *dir, int x, int y, int w, int h,
 			"SDL_VIDEODRIVER=wayland",
 			"SDL_VIDEO_DRIVER=wayland",
 			"LIBGL_ALWAYS_SOFTWARE=1",
+			"MOZ_ENABLE_WAYLAND=1",
+			"ELECTRON_OZONE_PLATFORM_HINT=wayland",
 			NULL
 		};
 		const char *unset_k[] = { "WAYLAND_SOCKET", "DISPLAY", NULL };
@@ -5703,6 +5958,161 @@ wl_getmenu(void *handle)
 	return s != NULL ? s->menu : NULL;
 }
 
+static void*
+wl_pollnew(char *name, int namesz, int *outpid)
+{
+	for(;;){
+		WlSlot *s;
+		int dead;
+
+		pthread_mutex_lock(&slot_mu);
+		s = pending_head;
+		if(s != NULL){
+			pending_head = s->pending_next;
+			if(pending_head == NULL)
+				pending_tail = NULL;
+			s->pending_next = NULL;
+		}
+		if(s == NULL){
+			pthread_mutex_unlock(&slot_mu);
+			return NULL;
+		}
+		dead = (s->exit_state != 0 || __atomic_load_n(&s->destroying, __ATOMIC_ACQUIRE));
+		if(!dead && name != NULL && namesz > 0)
+			snprintf(name, (size_t)namesz, "%s",
+				(s->title != NULL && s->title[0] != '\0') ? s->title : "window");
+		if(!dead && outpid != NULL)
+			*outpid = 0;
+		pthread_mutex_unlock(&slot_mu);
+
+		if(dead){
+			wl_destroy(s, 0);
+			continue;
+		}
+		return s;
+	}
+}
+
+static int
+wl_launch(const char *cmd, const char *dir, char *err, int errsz)
+{
+	char wlenv[96];
+	char **envp;
+	pid_t mid, parent_pid;
+
+	if(cmd == NULL)
+		return -1;
+	while(*cmd == ' ' || *cmd == '\t')
+		cmd++;
+	if(*cmd == '\0'){
+		if(err != NULL && errsz > 0)
+			snprintf(err, (size_t)errsz, "empty command");
+		return -1;
+	}
+
+	snprintf(wlenv, sizeof wlenv, "WAYLAND_DISPLAY=%s", wl_sock_name);
+	{
+		const char *set_kv[] = {
+			wlenv,
+			"GDK_BACKEND=wayland",
+			"QT_QPA_PLATFORM=wayland",
+			"SDL_VIDEODRIVER=wayland",
+			"SDL_VIDEO_DRIVER=wayland",
+			"LIBGL_ALWAYS_SOFTWARE=1",
+			"MOZ_ENABLE_WAYLAND=1",
+			"ELECTRON_OZONE_PLATFORM_HINT=wayland",
+			NULL
+		};
+		const char *unset_k[] = {
+			"WAYLAND_SOCKET",
+			"DISPLAY",
+			"XDG_CURRENT_DESKTOP",
+			"DESKTOP_SESSION",
+			"KDE_FULL_SESSION",
+			"GNOME_DESKTOP_SESSION_ID",
+			"GIO_LAUNCHED_DESKTOP_FILE",
+			"DESKTOP_STARTUP_ID",
+			NULL
+		};
+		envp = build_child_env(set_kv, unset_k);
+	}
+	if(envp == NULL){
+		if(err != NULL && errsz > 0)
+			snprintf(err, (size_t)errsz, "out of memory");
+		return -1;
+	}
+
+	parent_pid = getpid();
+	mid = fork();
+	if(mid < 0){
+		free_child_env(envp);
+		if(err != NULL && errsz > 0)
+			snprintf(err, (size_t)errsz, "fork failed");
+		return -1;
+	}
+	if(mid == 0){
+		pid_t grand;
+
+		setpgid(0, 0);
+		prctl(PR_SET_PDEATHSIG, SIGTERM);
+		if(getppid() != parent_pid)
+			_exit(1);
+		reset_child_signals();
+
+		grand = fork();
+		if(grand < 0)
+			_exit(127);
+		if(grand == 0){
+			int devnull;
+			char *argv[4];
+
+			reset_child_signals();
+			devnull = open("/dev/null", O_RDONLY);
+			if(devnull >= 0){
+				dup2(devnull, 0);
+				if(devnull > 2)
+					close(devnull);
+			}
+			if(dir != NULL && dir[0] != '\0')
+				if(chdir(dir) != 0)
+					(void)0;
+			argv[0] = "sh";
+			argv[1] = "-c";
+			argv[2] = (char*)cmd;
+			argv[3] = NULL;
+			execve("/bin/sh", argv, envp);
+			_exit(127);
+		}
+
+		{
+			struct sigaction sa;
+			memset(&sa, 0, sizeof sa);
+			sa.sa_handler = mon_term_handler;
+			sigemptyset(&sa.sa_mask);
+			sigaction(SIGTERM, &sa, NULL);
+		}
+		for(;;){
+			if(waitpid(grand, NULL, 0) >= 0)
+				break;
+			if(errno == EINTR){
+				if(mon_got_term){
+					signal(SIGTERM, SIG_IGN);
+					kill(-getpid(), SIGTERM);
+					usleep(200000);
+					kill(-getpid(), SIGKILL);
+					_exit(143);
+				}
+				continue;
+			}
+			break;
+		}
+		_exit(0);
+	}
+
+	free_child_env(envp);
+	return 0;
+}
+
 ForeignBackend foreign_wayland_backend = {
 	"wayland",
 	wl_init,
@@ -5721,7 +6131,9 @@ ForeignBackend foreign_wayland_backend = {
 	wl_getmenu,
 	wl_paste,
 	wl_get_selection,
-	wl_paste_text
+	wl_paste_text,
+	wl_pollnew,
+	wl_launch
 };
 
 #else /* !HAVE_WAYLAND */
@@ -5736,7 +6148,7 @@ nowl_init(unsigned long long a, void *b, void *c, double d, double e, char *err,
 
 ForeignBackend foreign_wayland_backend = {
 	"wayland", nowl_init, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
 
 void wl_clipboard_push(const char *utf8, size_t len) { (void)utf8; (void)len; }

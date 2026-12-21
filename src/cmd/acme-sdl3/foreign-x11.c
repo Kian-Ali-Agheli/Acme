@@ -28,6 +28,9 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 #define XEMBED_VERSION		0
 #define XEMBED_EMBEDDED_NOTIFY	0
@@ -64,6 +67,19 @@ struct X11Slot
 	int		scan_over;	/* acquisition scan window elapsed; no more attempts */
 	int		exited;		/* child process has been reaped */
 	struct timespec	exit_at;	/* grace deadline after child process exit */
+	pid_t		child_pid;	/* host PID of attached child window */
+	Window		child_leader;	/* WM_CLIENT_LEADER of attached child */
+	int		auto_adopted;	/* 1 = opened automatically for child/launched window */
+	int		owns_pid;	/* 1 = s->pid belongs to this slot */
+	int		ever_mapped;	/* 1 = a child window has been attached */
+	unsigned long	attach_serial;	/* NextRequest after attach; ignores our own unmap */
+	int		unmap_pending;	/* client-initiated UnmapNotify grace active */
+	struct timespec	unmap_at;
+	int		exit_state;	/* 0=running, 1=closed cleanly, -1=failed */
+	int		exit_code;	/* monitor exit code when reaped */
+	char		errbuf[256];
+	char		*title;		/* initial name for auto-adopted Acme tag */
+	X11Slot		*pending_next;	/* queue for x11_pollnew() */
 	X11Slot		*next;
 };
 
@@ -98,6 +114,43 @@ static Atom		atom_incr;
 static Atom		atom_acme_prim;
 static Atom		atom_acme_clip;
 static Window		x11_sel_win;
+static Atom		atom_net_wm_name;
+static Atom		atom_net_wm_window_type_dialog;
+static Atom		atom_net_wm_window_type_utility;
+static Atom		atom_net_wm_window_type_splash;
+static Atom		atom_net_wm_window_type_menu;
+static Atom		atom_net_wm_window_type_popup_menu;
+static Atom		atom_net_wm_window_type_dropdown_menu;
+static Atom		atom_net_wm_window_type_tooltip;
+
+static int		x11_notify_pipe[2] = { -1, -1 };
+static X11Slot		*x11_pending_head, *x11_pending_tail;
+
+typedef struct X11Launch X11Launch;
+struct X11Launch
+{
+	pid_t		pid;
+	struct timespec	deadline;
+	int		exited;
+	struct timespec	exit_at;
+	Window		*snap;
+	int		nsnap;
+	int		snap_cap;
+	X11Launch	*next;
+};
+static X11Launch	*x11_launches;
+
+/* Pre-existing desktop windows and undocked windows that must never be auto-adopted */
+static Window		*x11_ignored;
+static int		x11_nignored;
+static int		x11_ignored_cap;
+
+/* Exited/detached monitor PIDs still running secondary windows */
+#define MAX_ORPHAN_PIDS 64
+static pid_t		x11_orphan_pids[MAX_ORPHAN_PIDS];
+static int		x11_norphan_pids;
+
+static volatile sig_atomic_t x11_mon_got_term;
 static Window		x11_shield = None;
 static int		x11_wake_pipe[2] = { -1, -1 };
 #ifdef HAVE_XTST
@@ -156,6 +209,62 @@ x11_wake(void)
 		ssize_t r = write(x11_wake_pipe[1], &b, 1);
 		(void)r;
 	}
+}
+
+static void
+x11_notify_acme(void)
+{
+	char b = 'x';
+
+	if(x11_notify_pipe[1] >= 0){
+		ssize_t r = write(x11_notify_pipe[1], &b, 1);
+		(void)r;
+	}
+}
+
+static void
+x11_slot_finish_locked(X11Slot *s, int state, const char *err)
+{
+	if(s == NULL || s->exit_state != 0)
+		return;
+	s->exit_state = state;
+	if(state < 0 && err != NULL && err[0] != '\0')
+		snprintf(s->errbuf, sizeof s->errbuf, "%s", err);
+	else
+		s->errbuf[0] = '\0';
+	x11_notify_acme();
+}
+
+static void
+x11_track_orphan_pid_locked(pid_t pid)
+{
+	if(pid <= 0)
+		return;
+	if(waitpid(pid, NULL, WNOHANG) == pid)
+		return;
+	if(x11_norphan_pids < MAX_ORPHAN_PIDS)
+		x11_orphan_pids[x11_norphan_pids++] = pid;
+}
+
+static void
+x11_reap_orphans_locked(void)
+{
+	int i = 0;
+
+	while(i < x11_norphan_pids){
+		pid_t r = waitpid(x11_orphan_pids[i], NULL, WNOHANG);
+		if(r == x11_orphan_pids[i] || (r < 0 && errno == ECHILD))
+			x11_orphan_pids[i] = x11_orphan_pids[--x11_norphan_pids];
+		else
+			i++;
+	}
+}
+
+static void
+x11_mon_term_handler(int sig)
+{
+	(void)sig;
+	x11_mon_got_term = 1;
 }
 
 static void
@@ -433,6 +542,37 @@ window_list_push_unique(Window **v, int *n, int *cap, Window w)
 }
 
 static int
+is_ignored_window_locked(Window w)
+{
+	int i;
+
+	for(i = 0; i < x11_nignored; i++)
+		if(x11_ignored[i] == w)
+			return 1;
+	return 0;
+}
+
+static void
+ignore_window_locked(Window w)
+{
+	if(w != None)
+		window_list_push_unique(&x11_ignored, &x11_nignored, &x11_ignored_cap, w);
+}
+
+static void
+unignore_window_locked(Window w)
+{
+	int i;
+
+	for(i = 0; i < x11_nignored; i++){
+		if(x11_ignored[i] == w){
+			x11_ignored[i] = x11_ignored[--x11_nignored];
+			return;
+		}
+	}
+}
+
+static int
 x11_is_embeddable(Window w, Atom require_wm_state)
 {
 	XWindowAttributes wa;
@@ -543,6 +683,20 @@ collect_windows_locked(Window **out)
 }
 
 static void
+snapshot_existing_into_ignored_locked(Window exclude)
+{
+	Window *list = NULL;
+	int n, i;
+
+	n = collect_windows_locked(&list);
+	for(i = 0; i < n; i++){
+		if(list[i] != exclude)
+			ignore_window_locked(list[i]);
+	}
+	free(list);
+}
+
+static void
 send_configure_and_expose_locked(Window dst, int w, int h)
 {
 	XEvent ev;
@@ -589,6 +743,9 @@ static X11MenuAtoms x11_matoms;
 
 static void x11_inspect_window_menu(Display*, X11Slot*, const X11MenuAtoms*, Window);
 static void x11_sync_shield_locked(void);
+static pid_t x11_window_pid_locked(Window w);
+static unsigned long x11_get_window_prop(Display*, Window, Atom);
+static void x11_destroy(void *handle, int killproc);
 
 static void
 attach_child_locked(X11Slot *s, Window child, int do_reparent)
@@ -616,6 +773,10 @@ attach_child_locked(X11Slot *s, Window child, int do_reparent)
 	}
 
 	s->child = child;
+	s->ever_mapped = 1;
+	s->unmap_pending = 0;
+	s->child_pid = x11_window_pid_locked(child);
+	s->child_leader = x11_get_window_prop(x11_dpy, child, x11_matoms.client_leader);
 	scale_rect(s->x, s->y, s->w, s->h, &sx, &sy, &sw, &sh);
 	if(x11_debug)
 		fprintf(stderr, "foreign-x11: attach child=0x%lx -> container=0x%lx reparent=%d geom=%dx%d cmd=%s cls=%s\n",
@@ -641,6 +802,7 @@ attach_child_locked(X11Slot *s, Window child, int do_reparent)
 
 	XMapWindow(x11_dpy, child);
 	XSync(x11_dpy, False);
+	s->attach_serial = NextRequest(x11_dpy);
 
 	XMoveResizeWindow(x11_dpy, child, 0, 0, (unsigned int)sw, (unsigned int)sh);
 	if(s->visible && s->w > 0 && s->h > 0)
@@ -967,6 +1129,155 @@ xres_find_by_pid_locked(X11Slot *s, Window *list, int n, pid_t target)
 	return None;
 }
 #endif /* HAVE_XRES */
+
+static pid_t
+x11_xres_pid_locked(Window w)
+{
+#ifdef HAVE_XRES
+	XResClientIdSpec spec;
+	XResClientIdValue *ids = NULL;
+	long nids = 0, j;
+	pid_t pid = 0;
+
+	if(!xres_have || w == None)
+		return 0;
+	spec.client = w;
+	spec.mask = XRES_CLIENT_ID_PID_MASK;
+	if(XResQueryClientIds(x11_dpy, 1, &spec, &nids, &ids) != Success || ids == NULL)
+		return 0;
+	for(j = 0; j < nids; j++){
+		if(XResGetClientIdType(&ids[j]) == XRES_CLIENT_ID_PID){
+			pid_t p = XResGetClientPid(&ids[j]);
+			if(p > 0){
+				pid = p;
+				break;
+			}
+		}
+	}
+	XResClientIdsDestroy(nids, ids);
+	return pid;
+#else
+	(void)w;
+	return 0;
+#endif
+}
+
+/* Prefer XRes (true host kernel PID, even for sandboxed/Flatpak apps),
+ * falling back to _NET_WM_PID. */
+static pid_t
+x11_window_pid_locked(Window w)
+{
+	pid_t p = x11_xres_pid_locked(w);
+	if(p > 0)
+		return p;
+	return window_pid(w);
+}
+
+static int
+x11_window_matches_pid_locked(Window w, pid_t target)
+{
+	pid_t p;
+
+	if(target <= 0 || w == None)
+		return 0;
+	p = x11_xres_pid_locked(w);
+	if(p > 0 && is_pid_descendant(p, target))
+		return 1;
+	p = window_pid(w);
+	if(p > 0 && is_pid_descendant(p, target))
+		return 1;
+	return 0;
+}
+
+static int
+x11_is_auto_adoptable_locked(Window w)
+{
+	Window trans = None;
+	Atom actual = None;
+	int fmt = 0;
+	unsigned long n = 0, after = 0;
+	unsigned char *data = NULL;
+
+	if(w == None || w == x11_host || slot_owns_window(w) || is_ignored_window_locked(w))
+		return 0;
+	/* Keep transient dialogs (Open/Save/Print/Find) floating over their parent */
+	if(XGetTransientForHint(x11_dpy, w, &trans) && trans != None
+	&& trans != DefaultRootWindow(x11_dpy))
+		return 0;
+	if(atom_net_wm_window_type != None
+	&& XGetWindowProperty(x11_dpy, w, atom_net_wm_window_type, 0, 8, False,
+		XA_ATOM, &actual, &fmt, &n, &after, &data) == Success && data != NULL){
+		Atom *atoms = (Atom*)data;
+		unsigned long i;
+		int bad = 0;
+
+		for(i = 0; i < n; i++){
+			if(atoms[i] == atom_net_wm_window_type_dialog
+			|| atoms[i] == atom_net_wm_window_type_utility
+			|| atoms[i] == atom_net_wm_window_type_splash
+			|| atoms[i] == atom_net_wm_window_type_menu
+			|| atoms[i] == atom_net_wm_window_type_popup_menu
+			|| atoms[i] == atom_net_wm_window_type_dropdown_menu
+			|| atoms[i] == atom_net_wm_window_type_tooltip)
+				bad = 1;
+		}
+		XFree(data);
+		if(bad)
+			return 0;
+	}
+	return 1;
+}
+
+static void
+pick_x11_window_name_locked(Window w, pid_t wpid, char *out, size_t outsz)
+{
+	XClassHint ch;
+	char *wmname = NULL;
+	char comm[64];
+	const char *name = NULL;
+	size_t i;
+
+	memset(&ch, 0, sizeof ch);
+	if(XGetClassHint(x11_dpy, w, &ch)){
+		if(ch.res_name != NULL && ch.res_name[0] != '\0')
+			name = ch.res_name;
+		else if(ch.res_class != NULL && ch.res_class[0] != '\0')
+			name = ch.res_class;
+	}
+	if(name == NULL && atom_net_wm_name != None){
+		wmname = x11_get_str_prop(x11_dpy, w, atom_net_wm_name);
+		if(wmname != NULL && wmname[0] != '\0')
+			name = wmname;
+	}
+	if(name == NULL && wpid > 0){
+		char path[64];
+		FILE *fp;
+		snprintf(path, sizeof path, "/proc/%d/comm", (int)wpid);
+		fp = fopen(path, "r");
+		if(fp != NULL){
+			if(fgets(comm, sizeof comm, fp) != NULL){
+				size_t len = strlen(comm);
+				while(len > 0 && (comm[len-1] == '\n' || comm[len-1] == '\r'))
+					comm[--len] = '\0';
+				if(len > 0)
+					name = comm;
+			}
+			fclose(fp);
+		}
+	}
+	if(name == NULL)
+		name = "window";
+	for(i = 0; name[i] != '\0' && i + 1 < outsz; i++){
+		unsigned char c = (unsigned char)name[i];
+		out[i] = (c <= ' ' || c == 0x7f) ? '-' : (char)c;
+	}
+	out[i] = '\0';
+	free(wmname);
+	if(ch.res_name != NULL)
+		XFree(ch.res_name);
+	if(ch.res_class != NULL)
+		XFree(ch.res_class);
+}
 
 static Window
 find_spawn_window_locked(X11Slot *s)
@@ -1611,6 +1922,104 @@ x11_clip_handle_incr_locked(void)
 		XFree(data);
 }
 
+static X11Slot *create_slot_locked(int x, int y, int w, int h);
+
+static void
+adopt_discovered_window_locked(Window w, pid_t owned_pid)
+{
+	X11Slot *s;
+	char name[128];
+
+	pick_x11_window_name_locked(w, x11_window_pid_locked(w), name, sizeof name);
+	s = create_slot_locked(0, 0, 640, 480);
+	/* Keep hidden until Acme places and resizes the new pane via x11_resize() */
+	s->visible = 0;
+	s->auto_adopted = 1;
+	s->pid = owned_pid;
+	s->owns_pid = (owned_pid > 0);
+	s->menu = foreign_menu_create();
+	s->owns_menu = 1;
+	s->title = strdup(name);
+	attach_child_locked(s, w, 1);
+
+	if(x11_pending_tail != NULL)
+		x11_pending_tail->pending_next = s;
+	else
+		x11_pending_head = s;
+	x11_pending_tail = s;
+	x11_notify_acme();
+
+	if(x11_debug)
+		fprintf(stderr, "foreign-x11: auto-adopted win=0x%lx title=%s owned_pid=%d\n",
+			(unsigned long)w, name, (int)owned_pid);
+}
+
+static int
+window_in_array(const Window *arr, int n, Window w)
+{
+	int i;
+	for(i = 0; i < n; i++)
+		if(arr[i] == w)
+			return 1;
+	return 0;
+}
+
+static void
+scan_auto_adopt_locked(void)
+{
+	Window *list = NULL;
+	int n, i;
+
+	if(x11_slots == NULL && x11_launches == NULL)
+		return;
+	n = collect_windows_locked(&list);
+	if(list == NULL)
+		return;
+
+	for(i = 0; i < n; i++){
+		Window w = list[i];
+		X11Launch **lp;
+		X11Slot *s;
+		Window wleader;
+		int matched = 0;
+
+		if(!x11_is_auto_adoptable_locked(w))
+			continue;
+
+		/* 1. Match pending x11_launch() (xdg-open plumbing rules) */
+		for(lp = &x11_launches; *lp != NULL; lp = &(*lp)->next){
+			X11Launch *l = *lp;
+			if(x11_window_matches_pid_locked(w, l->pid)
+			|| (!l->exited && !window_in_array(l->snap, l->nsnap, w)
+			    && x11_window_pid_locked(w) == 0)){
+				pid_t lpid = l->pid;
+				*lp = l->next;
+				free(l->snap);
+				free(l);
+				adopt_discovered_window_locked(w, lpid);
+				matched = 1;
+				break;
+			}
+		}
+		if(matched)
+			continue;
+
+		/* 2. Match new top-level windows spawned from an existing Embed slot */
+		wleader = x11_get_window_prop(x11_dpy, w, x11_matoms.client_leader);
+		for(s = x11_slots; s != NULL; s = s->next){
+			if(s->child == None || s->exit_state != 0)
+				continue;
+			if((s->pid > 0 && x11_window_matches_pid_locked(w, s->pid))
+			|| (s->child_pid > 0 && x11_window_matches_pid_locked(w, s->child_pid))
+			|| (s->child_leader != None && wleader != None && wleader == s->child_leader)){
+				adopt_discovered_window_locked(w, 0);
+				break;
+			}
+		}
+	}
+	free(list);
+}
+
 static void*
 x11_watcher_thread(void *arg)
 {
@@ -1619,6 +2028,8 @@ x11_watcher_thread(void *arg)
 		struct pollfd pfds[2];
 		int nfds = 1, timeout;
 		struct timespec now;
+		struct timespec last_adopt_scan = { 0, 0 };
+		int want_adopt_scan = 0;
 
 		pthread_mutex_lock(&x11_mu);
 		timeout = (x11_paste_pending || x11_clip_restore_pending || x11_prim_fetching
@@ -1680,6 +2091,7 @@ x11_watcher_thread(void *arg)
 			case MapNotify:
 				for(s = x11_slots; s != NULL; s = s->next){
 					if(s->child == ev.xmap.window){
+						s->unmap_pending = 0;
 						if(s->visible && s->w > 0 && s->h > 0){
 							int sx, sy, sw, sh;
 							scale_rect(s->x, s->y, s->w, s->h, &sx, &sy, &sw, &sh);
@@ -1693,9 +2105,16 @@ x11_watcher_thread(void *arg)
 						break;
 					}
 				}
+				if(s == NULL)
+					want_adopt_scan = 1;
 				break;
 
 			case PropertyNotify:
+				if(ev.xproperty.window == DefaultRootWindow(x11_dpy)
+				&& ev.xproperty.atom == atom_net_client_list){
+					want_adopt_scan = 1;
+					break;
+				}
 				if(ev.xproperty.window == x11_sel_win
 				&& ev.xproperty.state == PropertyNewValue){
 					if(ev.xproperty.atom == atom_acme_prim)
@@ -1797,12 +2216,30 @@ x11_watcher_thread(void *arg)
 				}
 				break;
 
+			case UnmapNotify:
+				if(ev.xunmap.from_configure)
+					break;
+				for(s = x11_slots; s != NULL; s = s->next){
+					if(s->child == ev.xunmap.window && s->ever_mapped
+					&& ev.xunmap.serial >= s->attach_serial){
+						if(!s->unmap_pending){
+							s->unmap_pending = 1;
+							clock_gettime(CLOCK_MONOTONIC, &s->unmap_at);
+							timespec_add_ms(&s->unmap_at, 500);
+						}
+						break;
+					}
+				}
+				break;
+
 			case DestroyNotify:
+				unignore_window_locked(ev.xdestroywindow.window);
 				for(s = x11_slots; s != NULL; s = s->next){
 					if(s->child == ev.xdestroywindow.window){
 						Window dead = s->child;
 
 						s->child = None;
+						s->unmap_pending = 0;
 						snapshot_add_locked(s, dead);
 						XUnmapWindow(x11_dpy, s->container);
 						XFlush(x11_dpy);
@@ -1814,24 +2251,33 @@ x11_watcher_thread(void *arg)
 							if(s->menu != NULL)
 								foreign_menu_clear(s->menu);
 						}
-						if(!s->adopted && s->pid > 0){
+						if(s->adopted || s->auto_adopted || !s->owns_pid || s->pid <= 0){
+							x11_slot_finish_locked(s, 1, NULL);
+						}else{
 							Window next;
 
-							s->reacquiring = 1;
-							s->scan_over = 0;
-							clock_gettime(CLOCK_MONOTONIC, &s->deadline);
-							timespec_add_ms(&s->deadline, 15000);
-							if(s->exited){
-								clock_gettime(CLOCK_MONOTONIC, &s->exit_at);
-								timespec_add_ms(&s->exit_at, 15000);
+							if(!s->exited){
+								int wst = 0;
+								if(waitpid(s->pid, &wst, WNOHANG) == s->pid){
+									s->exited = 1;
+									s->exit_code = WIFEXITED(wst) ? WEXITSTATUS(wst)
+										: (WIFSIGNALED(wst) ? 128 + WTERMSIG(wst) : 0);
+								}
 							}
-							if(x11_debug)
-								fprintf(stderr, "foreign-x11: child 0x%lx destroyed, reacquiring\n",
-									(unsigned long)dead);
-							/* Replacement may have mapped before the dialog closed */
 							next = find_spawn_window_locked(s);
-							if(next != None)
+							if(next != None){
 								attach_child_locked(s, next, 1);
+							}else if(s->exited){
+								x11_slot_finish_locked(s, 1, NULL);
+							}else{
+								s->reacquiring = 1;
+								s->scan_over = 0;
+								clock_gettime(CLOCK_MONOTONIC, &s->deadline);
+								timespec_add_ms(&s->deadline, 800);
+								if(x11_debug)
+									fprintf(stderr, "foreign-x11: child 0x%lx destroyed, brief reacquire\n",
+										(unsigned long)dead);
+							}
 						}
 						break;
 					}
@@ -1949,6 +2395,9 @@ x11_watcher_thread(void *arg)
 			x11_clip_restore_now_locked();
 
 		for(X11Slot *s = x11_slots; s != NULL; s = s->next){
+			if(s->exit_state != 0)
+				continue;
+
 			if(s->poke_pending && s->child != None && timespec_reached(&now, &s->poke_at)){
 				s->poke_pending = 0;
 				if(s->visible && s->w > 0 && s->h > 0){
@@ -1962,35 +2411,124 @@ x11_watcher_thread(void *arg)
 					XFlush(x11_dpy);
 				}
 			}
-			if(s->child == None && s->pid > 0 && !s->adopted && !s->scan_over){
-				int keep;
 
-				if(!s->exited && waitpid(s->pid, NULL, WNOHANG) == s->pid){
+			/* Check monitor process exit for all owned spawned slots */
+			if(s->owns_pid && s->pid > 0 && !s->exited){
+				int wst = 0;
+				if(waitpid(s->pid, &wst, WNOHANG) == s->pid){
 					s->exited = 1;
-					clock_gettime(CLOCK_MONOTONIC, &s->exit_at);
-					timespec_add_ms(&s->exit_at, s->reacquiring ? 15000 : 5000);
+					s->exit_code = WIFEXITED(wst) ? WEXITSTATUS(wst)
+						: (WIFSIGNALED(wst) ? 128 + WTERMSIG(wst) : 0);
+					if(s->child == None){
+						if(s->ever_mapped){
+							x11_slot_finish_locked(s, 1, NULL);
+							continue;
+						}
+						clock_gettime(CLOCK_MONOTONIC, &s->exit_at);
+						timespec_add_ms(&s->exit_at, (s->exit_code != 0) ? 400 : 1500);
+					}
 					if(x11_debug)
-						fprintf(stderr, "foreign-x11: pid %d exited, grace window open\n",
-							(int)s->pid);
+						fprintf(stderr, "foreign-x11: pid %d exited (code %d)\n",
+							(int)s->pid, s->exit_code);
 				}
-				keep = (now.tv_sec < s->deadline.tv_sec
-					|| (now.tv_sec == s->deadline.tv_sec && now.tv_nsec < s->deadline.tv_nsec))
+			}
+
+			/* Safety check if process exited and DestroyNotify was missed */
+			if(s->child != None && s->exited){
+				XWindowAttributes wa;
+				if(!XGetWindowAttributes(x11_dpy, s->child, &wa)){
+					s->child = None;
+					XUnmapWindow(x11_dpy, s->container);
+					XFlush(x11_dpy);
+					x11_slot_finish_locked(s, 1, NULL);
+					continue;
+				}
+			}
+
+			/* Client-initiated UnmapNotify grace timeout */
+			if(s->unmap_pending && s->child != None && timespec_reached(&now, &s->unmap_at)){
+				XWindowAttributes wa;
+				s->unmap_pending = 0;
+				if(!XGetWindowAttributes(x11_dpy, s->child, &wa) || wa.map_state == IsUnmapped){
+					Window dead = s->child;
+					s->child = None;
+					snapshot_add_locked(s, dead);
+					XUnmapWindow(x11_dpy, s->container);
+					XFlush(x11_dpy);
+					if(dead == s->menu_win){
+						s->menu_win = 0;
+						s->menu_leader = 0;
+						free(s->last_menu_sig);
+						s->last_menu_sig = NULL;
+						if(s->menu != NULL)
+							foreign_menu_clear(s->menu);
+					}
+					if(s->adopted || s->auto_adopted || !s->owns_pid || s->pid <= 0 || s->exited){
+						x11_slot_finish_locked(s, 1, NULL);
+						continue;
+					}
+					s->reacquiring = 1;
+					s->scan_over = 0;
+					clock_gettime(CLOCK_MONOTONIC, &s->deadline);
+					timespec_add_ms(&s->deadline, 800);
+				}
+			}
+
+			/* Primary slot window acquisition / splash-screen reacquire */
+			if(s->child == None && s->pid > 0 && !s->adopted && !s->auto_adopted && !s->scan_over){
+				int keep = !timespec_reached(&now, &s->deadline)
 					&& (!s->exited || !timespec_reached(&now, &s->exit_at));
 				if(keep){
 					Window w = find_spawn_window_locked(s);
-
 					if(w != None)
 						attach_child_locked(s, w, 1);
 				}else{
 					s->scan_over = 1;
 					s->reacquiring = 0;
 					x11_free_snapshot_locked(s);
-					if(x11_debug)
-						fprintf(stderr, "foreign-x11: no window found for pid %d (%s)\n",
-							(int)s->pid, s->cmdname ? s->cmdname : "cmd");
+					if(s->ever_mapped){
+						x11_slot_finish_locked(s, 1, NULL);
+					}else if(s->exited && s->exit_code != 0){
+						char msg[160];
+						snprintf(msg, sizeof msg, "%s exited with status %d",
+							s->cmdname ? s->cmdname : "command", s->exit_code);
+						x11_slot_finish_locked(s, -1, msg);
+					}else{
+						x11_slot_finish_locked(s, 1, NULL);
+					}
 				}
 			}
 		}
+
+		/* Expire finished/timed-out headless x11_launch() entries */
+		for(X11Launch **lp = &x11_launches; *lp != NULL; ){
+			X11Launch *l = *lp;
+			if(!l->exited && waitpid(l->pid, NULL, WNOHANG) == l->pid){
+				l->exited = 1;
+				l->exit_at = now;
+				timespec_add_ms(&l->exit_at, 2000);
+			}
+			if(timespec_reached(&now, &l->deadline)
+			|| (l->exited && timespec_reached(&now, &l->exit_at))){
+				if(!l->exited)
+					x11_track_orphan_pid_locked(l->pid);
+				*lp = l->next;
+				free(l->snap);
+				free(l);
+				continue;
+			}
+			lp = &l->next;
+		}
+
+		/* Scan for newly spawned windows from embedded apps or xdg-open launches */
+		if((x11_slots != NULL || x11_launches != NULL)
+		&& (want_adopt_scan || timespec_reached(&now, &last_adopt_scan))){
+			scan_auto_adopt_locked();
+			last_adopt_scan = now;
+			timespec_add_ms(&last_adopt_scan, 150);
+		}
+
+		x11_reap_orphans_locked();
 		pthread_mutex_unlock(&x11_mu);
 	}
 	return NULL;
@@ -2082,6 +2620,26 @@ x11_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 	atom_incr          = XInternAtom(x11_dpy, "INCR", False);
 	atom_acme_prim     = XInternAtom(x11_dpy, "_ACME_PRIM_DATA", False);
 	atom_acme_clip     = XInternAtom(x11_dpy, "_ACME_CLIP_DATA", False);
+	atom_net_wm_name = XInternAtom(x11_dpy, "_NET_WM_NAME", False);
+	atom_net_wm_window_type_dialog = XInternAtom(x11_dpy, "_NET_WM_WINDOW_TYPE_DIALOG", False);
+	atom_net_wm_window_type_utility = XInternAtom(x11_dpy, "_NET_WM_WINDOW_TYPE_UTILITY", False);
+	atom_net_wm_window_type_splash = XInternAtom(x11_dpy, "_NET_WM_WINDOW_TYPE_SPLASH", False);
+	atom_net_wm_window_type_menu = XInternAtom(x11_dpy, "_NET_WM_WINDOW_TYPE_MENU", False);
+	atom_net_wm_window_type_popup_menu = XInternAtom(x11_dpy, "_NET_WM_WINDOW_TYPE_POPUP_MENU", False);
+	atom_net_wm_window_type_dropdown_menu = XInternAtom(x11_dpy, "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU", False);
+	atom_net_wm_window_type_tooltip = XInternAtom(x11_dpy, "_NET_WM_WINDOW_TYPE_TOOLTIP", False);
+
+	add_event_mask_locked(DefaultRootWindow(x11_dpy), SubstructureNotifyMask | PropertyChangeMask);
+
+	if(pipe(x11_notify_pipe) == 0){
+		int i;
+		for(i = 0; i < 2; i++){
+			int fl = fcntl(x11_notify_pipe[i], F_GETFL, 0);
+			if(fl >= 0)
+				fcntl(x11_notify_pipe[i], F_SETFL, fl | O_NONBLOCK);
+			fcntl(x11_notify_pipe[i], F_SETFD, FD_CLOEXEC);
+		}
+	}
 
 	x11_sel_win = XCreateSimpleWindow(x11_dpy, DefaultRootWindow(x11_dpy),
 		-10, -10, 1, 1, 0, 0, 0);
@@ -2122,6 +2680,9 @@ x11_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 	/* Menu worker (no wake pipe in the X11 backend; tags are polled
 	 * by foreignsynctag on pointer activity) */
 	foreign_menu_init(NULL);
+
+	/* Pre-existing desktop windows must never be auto-adopted */
+	snapshot_existing_into_ignored_locked(None);
 
 	x11_started = 1;
 	pthread_mutex_unlock(&x11_mu);
@@ -2270,6 +2831,100 @@ slot_cmdname(const char *cmd)
 	return strdup(base);
 }
 
+static pid_t
+spawn_monitored_child(const char *cmd, const char *dir, unsigned long cid, int for_xdg_open)
+{
+	pid_t mid;
+
+	mid = fork();
+	if(mid < 0)
+		return -1;
+	if(mid == 0){
+		pid_t grand;
+		int first_status = 0, got_first = 0;
+		struct sigaction sa;
+
+		setsid();
+		reset_child_signals();
+		x11_mon_got_term = 0;
+#ifdef __linux__
+		/* Keep forked GUI grandchildren inside our PID subtree */
+		prctl(PR_SET_CHILD_SUBREAPER, 1);
+#endif
+		memset(&sa, 0, sizeof sa);
+		sa.sa_handler = x11_mon_term_handler;
+		sigemptyset(&sa.sa_mask);
+		sigaction(SIGTERM, &sa, NULL);
+
+		grand = fork();
+		if(grand < 0)
+			_exit(127);
+		if(grand == 0){
+			int devnull;
+
+			reset_child_signals();
+			devnull = open("/dev/null", O_RDONLY);
+			if(devnull >= 0){
+				dup2(devnull, 0);
+				if(devnull > 2)
+					close(devnull);
+			}
+			if(dir != NULL && dir[0] != '\0')
+				if(chdir(dir) != 0)
+					(void)0;
+			if(cid != 0){
+				char hexid[32], decid[32];
+				snprintf(hexid, sizeof hexid, "0x%lx", cid);
+				snprintf(decid, sizeof decid, "%lu", cid);
+				setenv("ACME_EMBED_ID", hexid, 1);
+				setenv("ACME_EMBED_DEC", decid, 1);
+			}
+			if(for_xdg_open){
+				setenv("XDG_CURRENT_DESKTOP", "X-Generic", 1);
+				unsetenv("DESKTOP_SESSION");
+				unsetenv("KDE_FULL_SESSION");
+				unsetenv("GNOME_DESKTOP_SESSION_ID");
+				unsetenv("MATE_DESKTOP_SESSION_ID");
+				unsetenv("GIO_LAUNCHED_DESKTOP_FILE");
+				unsetenv("DESKTOP_STARTUP_ID");
+			}
+			execl("/bin/sh", "sh", "-c", cmd, (char*)NULL);
+			_exit(127);
+		}
+
+		for(;;){
+			int st = 0;
+			pid_t r = waitpid(-1, &st, 0);
+			if(r > 0){
+				if(r == grand){
+					first_status = st;
+					got_first = 1;
+				}
+				continue;
+			}
+			if(r < 0 && errno == EINTR){
+				if(x11_mon_got_term){
+					signal(SIGTERM, SIG_IGN);
+					kill(-getpid(), SIGTERM);
+					usleep(200000);
+					kill(-getpid(), SIGKILL);
+					_exit(143);
+				}
+				continue;
+			}
+			break;
+		}
+		if(got_first){
+			if(WIFEXITED(first_status))
+				_exit(WEXITSTATUS(first_status));
+			if(WIFSIGNALED(first_status))
+				_exit(128 + WTERMSIG(first_status));
+		}
+		_exit(0);
+	}
+	return mid;
+}
+
 static void*
 x11_spawn(const char *cmd, const char *dir, int x, int y, int w, int h,
 	int *outpid, char *err, int errsz)
@@ -2306,30 +2961,17 @@ x11_spawn(const char *cmd, const char *dir, int x, int y, int w, int h,
 		return NULL;
 	}
 
-	pid = fork();
+	pid = spawn_monitored_child(expanded, dir, cid, 0);
+	free(expanded);
 	if(pid < 0){
-		free(expanded);
+		x11_destroy(s, 0);
 		snprintf(err, (size_t)errsz, "fork failed");
 		return NULL;
 	}
-	if(pid == 0){
-		char hexid[32], decid[32];
-		setsid();
-		reset_child_signals();
-		if(dir != NULL && dir[0] != '\0')
-			if(chdir(dir) != 0)
-				(void)0;
-		snprintf(hexid, sizeof hexid, "0x%lx", cid);
-		snprintf(decid, sizeof decid, "%lu", cid);
-		setenv("ACME_EMBED_ID", hexid, 1);
-		setenv("ACME_EMBED_DEC", decid, 1);
-		execl("/bin/sh", "sh", "-c", expanded, (char*)NULL);
-		_exit(127);
-	}
-	free(expanded);
 
 	pthread_mutex_lock(&x11_mu);
 	s->pid = pid;
+	s->owns_pid = 1;
 	pthread_mutex_unlock(&x11_mu);
 
 	if(outpid != NULL)
@@ -2353,6 +2995,10 @@ x11_adopt(unsigned long winid, int x, int y, int w, int h, char *err, int errsz)
 		snprintf(err, (size_t)errsz, "window 0x%lx not found", winid);
 		return NULL;
 	}
+	/* Sibling desktop windows of the manually adopted app must not be
+	 * swept up by the auto-adopt scanner; unignore the target itself. */
+	snapshot_existing_into_ignored_locked((Window)winid);
+	unignore_window_locked((Window)winid);
 	s = create_slot_locked(x, y, w, h);
 	s->adopted = 1;
 	attach_child_locked(s, (Window)winid, 1);
@@ -2365,10 +3011,12 @@ x11_resize(void *handle, int x, int y, int w, int h, int visible)
 {
 	X11Slot *s = (X11Slot*)handle;
 	int sx, sy, sw, sh;
+	int was_vis;
 
 	if(s == NULL)
 		return;
 	pthread_mutex_lock(&x11_mu);
+	was_vis = s->visible;
 	s->x = x;
 	s->y = y;
 	s->w = w;
@@ -2384,8 +3032,10 @@ x11_resize(void *handle, int x, int y, int w, int h, int visible)
 	XMoveResizeWindow(x11_dpy, s->container, sx, sy, (unsigned int)sw, (unsigned int)sh);
 	if(s->child != None){
 		XMoveResizeWindow(x11_dpy, s->child, 0, 0, (unsigned int)sw, (unsigned int)sh);
-		XMapWindow(x11_dpy, s->container);
+		XMapRaised(x11_dpy, s->container);
 		XMapWindow(x11_dpy, s->child);
+		if(!was_vis)
+			send_configure_and_expose_locked(s->child, sw, sh);
 	}
 	x11_sync_shield_locked();
 	XFlush(x11_dpy);
@@ -2493,6 +3143,8 @@ undock_locked(X11Slot *s)
 	XTranslateCoordinates(x11_dpy, x11_host, root, sx, sy, &rx, &ry, &dummy);
 	XUngrabButton(x11_dpy, AnyButton, AnyModifier, s->container);
 	XUnmapWindow(x11_dpy, s->container);
+	/* An undocked window lives on the desktop now; never re-adopt it */
+	ignore_window_locked(s->child);
 	XReparentWindow(x11_dpy, s->child, root, rx, ry);
 	XMapWindow(x11_dpy, s->child);
 	s->child = None;
@@ -2537,13 +3189,30 @@ x11_destroy(void *handle, int killproc)
 	}
 	if(x11_prim_slot == s)
 		x11_prim_slot = NULL;
+	/* Unlink from the adoption pending queue if still queued */
+	if(x11_pending_head == s){
+		x11_pending_head = s->pending_next;
+		if(x11_pending_head == NULL)
+			x11_pending_tail = NULL;
+	}else{
+		X11Slot *q;
+		for(q = x11_pending_head; q != NULL; q = q->pending_next){
+			if(q->pending_next == s){
+				q->pending_next = s->pending_next;
+				if(x11_pending_tail == s)
+					x11_pending_tail = q;
+				break;
+			}
+		}
+	}
+	s->pending_next = NULL;
 	for(pp = &x11_slots; *pp != NULL; pp = &(*pp)->next){
 		if(*pp == s){
 			*pp = s->next;
 			break;
 		}
 	}
-	pid = s->pid;
+	pid = s->owns_pid ? s->pid : 0;
 	if(s->child != None){
 		if(s->adopted && !killproc)
 			undock_locked(s);
@@ -2563,13 +3232,16 @@ x11_destroy(void *handle, int killproc)
 	if(pid > 0){
 		if(killproc)
 			kill(-pid, SIGTERM);
-		waitpid(pid, NULL, WNOHANG);
+		pthread_mutex_lock(&x11_mu);
+		x11_track_orphan_pid_locked(pid);
+		pthread_mutex_unlock(&x11_mu);
 	}
 	if(s->owns_menu && s->menu != NULL)
 		foreign_menu_destroy(s->menu);
 	free(s->last_menu_sig);
 	free(s->child_class);
 	free(s->cmdname);
+	free(s->title);
 	x11_free_snapshot_locked(s);
 	free(s);
 }
@@ -2700,6 +3372,112 @@ x11_paste_text(void *handle, const char *text, size_t len)
 	x11_wake();
 }
 
+static int
+x11_notifyfd(void)
+{
+	return x11_notify_pipe[0];
+}
+
+static int
+x11_pollstatus(void *handle, char *err, int errsz)
+{
+	X11Slot *s = (X11Slot*)handle;
+	int st;
+
+	if(s == NULL)
+		return 0;
+	pthread_mutex_lock(&x11_mu);
+	st = s->exit_state;
+	if(st < 0 && err != NULL && errsz > 0)
+		snprintf(err, (size_t)errsz, "%s", s->errbuf);
+	pthread_mutex_unlock(&x11_mu);
+	return st;
+}
+
+static void*
+x11_pollnew(char *name, int namesz, int *outpid)
+{
+	for(;;){
+		X11Slot *s;
+		int dead;
+
+		pthread_mutex_lock(&x11_mu);
+		s = x11_pending_head;
+		if(s != NULL){
+			x11_pending_head = s->pending_next;
+			if(x11_pending_head == NULL)
+				x11_pending_tail = NULL;
+			s->pending_next = NULL;
+		}
+		if(s == NULL){
+			pthread_mutex_unlock(&x11_mu);
+			return NULL;
+		}
+		dead = (s->exit_state != 0);
+		if(!dead && name != NULL && namesz > 0)
+			snprintf(name, (size_t)namesz, "%s",
+				(s->title != NULL && s->title[0] != '\0') ? s->title : "window");
+		if(!dead && outpid != NULL)
+			*outpid = s->owns_pid ? (int)s->pid : 0;
+		pthread_mutex_unlock(&x11_mu);
+
+		if(dead){
+			x11_destroy(s, 0);
+			continue;
+		}
+		return s;
+	}
+}
+
+static int
+x11_launch(const char *cmd, const char *dir, char *err, int errsz)
+{
+	X11Launch *l;
+	pid_t pid;
+
+	if(cmd == NULL)
+		return -1;
+	while(*cmd == ' ' || *cmd == '\t')
+		cmd++;
+	if(*cmd == '\0'){
+		if(err != NULL && errsz > 0)
+			snprintf(err, (size_t)errsz, "empty command");
+		return -1;
+	}
+
+	l = (X11Launch*)calloc(1, sizeof *l);
+	if(l == NULL){
+		if(err != NULL && errsz > 0)
+			snprintf(err, (size_t)errsz, "out of memory");
+		return -1;
+	}
+
+	pthread_mutex_lock(&x11_mu);
+	l->nsnap = collect_windows_locked(&l->snap);
+	l->snap_cap = l->nsnap;
+	pthread_mutex_unlock(&x11_mu);
+
+	pid = spawn_monitored_child(cmd, dir, 0, 1);
+	if(pid < 0){
+		free(l->snap);
+		free(l);
+		if(err != NULL && errsz > 0)
+			snprintf(err, (size_t)errsz, "fork failed");
+		return -1;
+	}
+
+	pthread_mutex_lock(&x11_mu);
+	l->pid = pid;
+	clock_gettime(CLOCK_MONOTONIC, &l->deadline);
+	l->deadline.tv_sec += 15;
+	l->next = x11_launches;
+	x11_launches = l;
+	pthread_mutex_unlock(&x11_mu);
+
+	x11_wake();
+	return 0;
+}
+
 ForeignBackend foreign_x11_backend = {
 	"x11",
 	x11_init,
@@ -2711,11 +3489,15 @@ ForeignBackend foreign_x11_backend = {
 	x11_unfocus,
 	x11_undock,
 	x11_destroy,
-	NULL, NULL, NULL, NULL,
+	NULL, NULL,
+	x11_notifyfd,
+	x11_pollstatus,
 	x11_getmenu,
 	x11_paste,
 	x11_get_selection,
-	x11_paste_text
+	x11_paste_text,
+	x11_pollnew,
+	x11_launch
 };
 
 #else /* !HAVE_X11 */
@@ -2730,7 +3512,7 @@ nox11_init(unsigned long long a, void *b, void *c, double d, double e, char *err
 
 ForeignBackend foreign_x11_backend = {
 	"x11", nox11_init, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
 
 void x11_shutdown(void) { }

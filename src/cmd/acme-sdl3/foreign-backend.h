@@ -30,10 +30,18 @@ struct ForeignBackend
 	void	(*paste)(void *handle);
 	int	(*getselection)(void *handle, char **out, size_t *outlen);
 	void	(*pastetext)(void *handle, const char *text, size_t len);
+	/* Pop the next auto-adopted toplevel handle created by an embedded
+	 * client or headless launch. Returns NULL when the queue is empty. */
+	void	*(*pollnew)(char *name, int namesz, int *outpid);
+	/* Launch a command in the embedded compositor's environment without
+	 * pre-allocating an Embed window; any resulting toplevels arrive via
+	 * pollnew(). */
+	int	(*launch)(const char *cmd, const char *dir, char *err, int errsz);
 };
 
 extern ForeignBackend foreign_x11_backend;
 extern ForeignBackend foreign_wayland_backend;
+extern ForeignBackend foreign_win32_backend;
 
 typedef int (*SdlKeyIntercept)(int scancode, int pressed, int repeat);
 
@@ -51,5 +59,8 @@ void	wl_shutdown(void);
 
 /* X11 shield teardown (foreign-x11.c) */
 void	x11_shutdown(void);
+
+/* Win32 backend teardown (foreign-win32.c) */
+void	win32_shutdown(void);
 
 #endif

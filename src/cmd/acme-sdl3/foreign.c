@@ -80,6 +80,8 @@ ensure_backend(void)
 		cand = &foreign_x11_backend;
 	else if(strcmp(drv, "wayland") == 0)
 		cand = &foreign_wayland_backend;
+	else if(strcmp(drv, "windows") == 0)
+		cand = &foreign_win32_backend;
 	else{
 		warning(nil, "Embed: unsupported video driver '%s'\n", drv);
 		return nil;
@@ -317,6 +319,42 @@ foreignmenucmd(Window *w, Rune *r, int nr, uint q0)
 	return ok;
 }
 
+static void
+foreign_open_adopted(ForeignBackend *be, void *handle, const char *name, int pid)
+{
+	Window *w;
+	Foreign *f;
+	Rune *rname;
+	Text *et;
+
+	et = (activewin != nil) ? &activewin->body : nil;
+	w = makenewwindow(et);
+	w->kind = WBForeign;
+	w->isdir = FALSE;
+	w->isscratch = TRUE;
+	w->filemenu = FALSE;
+	w->dirty = FALSE;
+	textreset(&w->body);
+	winresize(w, w->r, FALSE, TRUE);
+
+	f = emalloc(sizeof(Foreign));
+	f->be = be;
+	f->handle = handle;
+	f->pid = pid;
+	f->adopted = TRUE;
+	w->frgn = f;
+
+	rname = runesmprint("embed:%s", (name != nil && name[0] != '\0') ? name : "window");
+	winsetname(w, rname, runestrlen(rname));
+	free(rname);
+
+	winsettag(w);
+	textsetselect(&w->tag, w->tag.file->b.nc, w->tag.file->b.nc);
+	foreignresize(w, w->body.fr.r);
+	foreigndraw(w);
+	xfidlog(w, "new");
+}
+
 void
 flushforeign(void)
 {
@@ -327,6 +365,14 @@ flushforeign(void)
 
 	if(active_be == nil)
 		return;
+	if(active_be->pollnew != nil){
+		char title[128];
+		int pid = 0;
+		void *h;
+
+		while((h = active_be->pollnew(title, sizeof title, &pid)) != nil)
+			foreign_open_adopted(active_be, h, title, pid);
+	}
 	for(i = 0; i < row.ncol; i++){
 		c = row.col[i];
 		for(j = 0; j < c->nw; ){
@@ -351,6 +397,23 @@ flushforeign(void)
 			j++;
 		}
 	}
+}
+
+int
+foreignlaunch(char *cmd, char *dir)
+{
+	ForeignBackend *be;
+	char err[256];
+
+	be = ensure_backend();
+	if(be == nil || be->launch == nil)
+		return -1;
+	err[0] = '\0';
+	if(be->launch(cmd, dir, err, sizeof err) < 0){
+		warning(nil, "Embed: %s\n", err[0] ? err : "launch failed");
+		return -1;
+	}
+	return 0;
 }
 
 void
@@ -437,6 +500,7 @@ foreignshutdown(void)
 {
 	x11_shutdown();
 	wl_shutdown();
+	win32_shutdown();
 }
 
 void

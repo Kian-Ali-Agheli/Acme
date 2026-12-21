@@ -195,7 +195,7 @@ LIBDRAW = ../../libdraw
 LOCAL_SRC = drawbridge.c srv-direct.c look.c fsys.c \
 	fontpipe.c openfont.c getsubfont.c \
 	plumb-glue.c plumb-rules.c plumb-match.c win.c pipecmd.c \
-	graphic.c sdlimg.c foreign.c foreign-x11.c foreign-wayland.c
+	graphic.c sdlimg.c foreign.c foreign-x11.c foreign-wayland.c foreign-win32.c
 
 # Acme sources (from ../acme/)
 ACME_SRC = acme.c addr.c buff.c cols.c dat.c desk.c disk.c ecmd.c edit.c \
@@ -295,6 +295,9 @@ foreign.o: foreign.c foreign-backend.h
 
 foreign-x11.o: foreign-x11.c foreign-backend.h
 	$(CC) $(CFLAGS) foreign-x11.c
+
+foreign-win32.o: foreign-win32.c foreign-backend.h
+	$(CC) $(CFLAGS) foreign-win32.c
 
 ifeq ($(USE_WAYLAND),1)
 xdg-shell-protocol.h: $(XDG_SHELL_XML)
