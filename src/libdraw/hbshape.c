@@ -19,6 +19,7 @@ extern int fontpipe_lookup_mods(const char *fontname, int *pxsize, int *antialia
 extern const char *fontpipe_filepath(int xidx, int *face_index);
 extern int fontpipe_fallbacks(int *out, int maxout);
 extern int fontpipe_find_fallback(Rune r);
+extern int fontpipe_find_fallback_for(int primidx, Rune r);
 
 enum {
 	HB_MOD_FEAT   = 0,
@@ -63,6 +64,7 @@ typedef struct HbStyle HbStyle;
 struct HbStyle {
 	char         name[512];
 	HbFace      *primary;
+	int          xidx;		/* primary's xfont index (fallback scoring) */
 	int          pxsize;
 	int          aa;
 	hb_feature_t feats[MAX_HBMODS];
@@ -80,10 +82,13 @@ static HbStyle    g_styles[MAX_HBSTYLES];
 static ulong      g_use_clock;
 static int        g_disabled = -1;
 
-/* Rune -> fallback xfont index cache (xidx -1 = no fallback covers it) */
+/* (Primary xfont index, rune) -> fallback xfont index (xidx -1 = no
+ * fallback covers it).  The answer depends on the primary once
+ * relatedness ordering is in effect, so the key includes it. */
 typedef struct FbCacheEnt FbCacheEnt;
 struct FbCacheEnt {
 	Rune rune;
+	int  prim;
 	int  xidx;	/* >= 0: fallback xfont index; -1: uncovered */
 	int  valid;
 };
@@ -460,6 +465,7 @@ get_hbstyle(const char *fontname)
 	memset(st, 0, sizeof(*st));
 	strcpy(st->name, fontname);
 	st->primary = primary;
+	st->xidx    = xidx;
 	st->pxsize  = pxsize;
 	st->aa      = aa;
 
@@ -621,11 +627,13 @@ resolve_rune_face(HbStyle *style, Rune r)
 		return style->primary;
 
 	slot = ((uint)r * 2654435761u) & (FB_CACHE_SIZE - 1);
-	if(g_fbcache[slot].valid && g_fbcache[slot].rune == r) {
+	if(g_fbcache[slot].valid && g_fbcache[slot].rune == r
+	&& g_fbcache[slot].prim == style->xidx) {
 		xidx = g_fbcache[slot].xidx;
 	} else {
-		xidx = fontpipe_find_fallback(r);
+		xidx = fontpipe_find_fallback_for(style->xidx, r);
 		g_fbcache[slot].rune  = r;
+		g_fbcache[slot].prim  = style->xidx;
 		g_fbcache[slot].xidx  = xidx;
 		g_fbcache[slot].valid = 1;
 	}

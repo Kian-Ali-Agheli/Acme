@@ -903,8 +903,166 @@ isstyled(char *name)
 		cistrstr(name, "Black") != nil;
 }
 
+/*
+ * Fallback relatedness.
+ *
+ * The base fallback list is a global pan-Unicode priority.  A missing
+ * glyph is usually best served by a sibling of the font in use --
+ * "Playpen Sans Arabic" when "Playpen Sans" lacks Arabic, the whole
+ * "NotoSans*" script family when the primary is Noto Sans -- so the
+ * list is walked through a per-primary permutation that floats
+ * family relatives to the front.  PostScript-style names are split on
+ * separators and camelCase humps; style words are noise, and the
+ * generic {sans,serif,mono} words only ever contribute when shared
+ * by BOTH names, so they can never alone relate "Comic Sans" to
+ * "Source Sans".
+ */
+enum { FBMAXTOK = 16, FBTOKLEN = 28 };
+
+static int
+fbtok(char *name, char tok[][FBTOKLEN], int gen[])
+{
+	static char *genwords[] = { "sans", "serif", "mono", nil };
+	static char *stylewords[] = {
+		"regular", "bold", "italic", "oblique", "light", "thin",
+		"black", "medium", "semibold", "demibold", "extrabold",
+		"condensed", "narrow", "wide", "ui", nil
+	};
+	char buf[512];
+	int i, j, n, k, l, c, istyle;
+
+	/* normalize: separators to space, space at camelCase humps */
+	j = 0;
+	for(i = 0; name[i] != '\0' && j < (int)sizeof(buf)-2; i++){
+		c = name[i];
+		if(c == '-' || c == '_' || c == '/')
+			c = ' ';
+		if(c >= 'A' && c <= 'Z' && j > 0
+		&& buf[j-1] >= 'a' && buf[j-1] <= 'z')
+			buf[j++] = ' ';
+		buf[j++] = c;
+	}
+	buf[j] = '\0';
+
+	n = 0;
+	i = 0;
+	while(buf[i] != '\0' && n < FBMAXTOK){
+		while(buf[i] == ' ')
+			i++;
+		if(buf[i] == '\0')
+			break;
+		k = i;
+		while(buf[k] != '\0' && buf[k] != ' ')
+			k++;
+		istyle = 0;
+		for(l = 0; stylewords[l] != nil; l++)
+			if(strlen(stylewords[l]) == (size_t)(k-i)
+			&& cistrncmp(buf+i, stylewords[l], k-i) == 0){
+				istyle = 1;
+				break;
+			}
+		if(!istyle){
+			int glen;
+			gen[n] = 0;
+			for(l = 0; genwords[l] != nil; l++){
+				glen = strlen(genwords[l]);
+				if(glen == k-i && cistrncmp(buf+i, genwords[l], glen) == 0)
+					gen[n] = 1;
+			}
+			if(k-i >= FBTOKLEN)
+				k = i + FBTOKLEN - 1;
+			for(l = 0; l < k-i; l++)
+				tok[n][l] = tolower((uchar)buf[i+l]);
+			tok[n][k-i] = '\0';
+			n++;
+		}
+		i = k;
+	}
+	return n;
+}
+
+static int
+fbscore(char *prim, char *cand)
+{
+	char pt[FBMAXTOK][FBTOKLEN], ct[FBMAXTOK][FBTOKLEN];
+	int pgen[FBMAXTOK], cgen[FBMAXTOK];
+	int np, nc, i, j, rel, pd, mono, adj;
+
+	if(prim == nil || cand == nil)
+		return 0;
+	np = fbtok(prim, pt, pgen);
+	nc = fbtok(cand, ct, cgen);
+	if(np == 0 || nc == 0)
+		return 0;
+
+	rel = 0;
+	pd = 0;
+	mono = 0;
+	adj = 0;
+	for(i = 0; i < np; i++){
+		for(j = 0; j < nc; j++){
+			if(strcmp(pt[i], ct[j]) != 0)
+				continue;
+			if(pgen[i] == 1 || cgen[j] == 1){
+				/* generic word counts only when both sides
+				 * share it: "mono" nudges mono primaries
+				 * toward mono siblings, and a shared family
+				 * adjective (sans/sans) breaks ties between
+				 * script siblings such as NotoSansArabic
+				 * vs NotoSerifArabic for a Noto Sans primary */
+				if(pgen[i] == 1 && cgen[j] == 1){
+					if(strcmp(pt[i], "mono") == 0)
+						mono = 1;
+					adj = 1;
+				}
+				continue;
+			}
+			rel++;		/* shared distinctive token */
+			break;
+		}
+		if(pgen[i] == 0)
+			pd++;
+	}
+	if(pd == 0)
+		return 0;
+	if(rel == 0)
+		return mono ? 3 : 0;
+	return 100 + (200*rel)/pd + (adj ? 10 : 0) + (mono ? 5 : 0);
+}
+
+static int g_fbperm[512];
+static int g_permfor = -1;
+
+/* Stable sort of g_fbs indices by relatedness to the primary font,
+ * descending.  Equal scores keep the base (pan-Unicode) order. */
 static void
-initfallbacks(void)
+orderfallbacks(int primidx)
+{
+	char *pn;
+	int sc[nelem(g_fbs)];
+	int i, j, k, t;
+
+	pn = "";
+	if(primidx >= 0 && primidx < nxfont)
+		pn = xfont[primidx].name;
+	for(i = 0; i < g_nfbs; i++){
+		g_fbperm[i] = i;
+		sc[i] = fbscore(pn, xfont[g_fbs[i]].name);
+	}
+	for(i = 1; i < g_nfbs; i++){
+		k = g_fbperm[i];
+		t = sc[k];
+		for(j = i-1; j >= 0 && sc[g_fbperm[j]] < t; j--)
+			g_fbperm[j+1] = g_fbperm[j];
+		g_fbperm[j+1] = k;
+	}
+	g_permfor = primidx;
+}
+
+
+
+static void
+initfallbacks(int primidx)
 {
 	int i, j;
 	static const uint probes[] = {
@@ -935,7 +1093,24 @@ initfallbacks(void)
 		for(j = 0; j < nxfont; j++)
 			if(isfbname(xfont[j].name))
 				addfb(j);
+		/*
+		 * Family relatives of the primary: any face sharing a
+		 * distinctive token ("Playpen Sans" pulls in "Playpen
+		 * Sans Arabic"; "NotoSans" pulls in the Noto script
+		 * families).  The relatedness scorer orders them, so the
+		 * weight instance matching the primary's own
+		 * _<nnn>wght suffix outranks its siblings.
+		 */
+		if(primidx >= 0 && primidx < nxfont){
+			char *pn = xfont[primidx].name;
+
+			for(j = 0; j < nxfont; j++)
+				if(j != primidx && fbscore(pn, xfont[j].name) >= 100)
+					addfb(j);
+		}
 	}
+	if(g_permfor != primidx)
+		orderfallbacks(primidx);
 	qunlock(&fontsrv_lk);
 }
 
@@ -953,9 +1128,19 @@ writefontfile(Fontarg *a)
 	debug = (dbg != nil && dbg[0] != '\0');
 	free(dbg);
 
-	initfallbacks();
+	initfallbacks(a->fontidx);
 
 	f = &xfont[a->fontidx];
+
+	if(debug){
+		int k;
+
+		fprint(2, "fontpipe: fallback order for %s:", f->name);
+		for(k = 0; k < g_nfbs && k < 14; k++)
+			fprint(2, " %s", xfont[g_fbs[g_fbperm[k]]].name);
+		fprint(2, "\n");
+	}
+
 	qlock(&fontsrv_lk);
 	load(f);
 	qunlock(&fontsrv_lk);
@@ -993,9 +1178,9 @@ writefontfile(Fontarg *a)
 
 	if(covered != nil){
 		for(j = 0; j < g_nfbs; j++){
-			if(g_fbs[j] == a->fontidx)
+			if(g_fbs[g_fbperm[j]] == a->fontidx)
 				continue;
-			fb = &xfont[g_fbs[j]];
+			fb = &xfont[g_fbs[g_fbperm[j]]];
 			qlock(&fontsrv_lk);
 			load(fb);
 			qunlock(&fontsrv_lk);
@@ -1065,7 +1250,7 @@ mergefallbacks(Fontarg *a, Memsubfont *sf, int debug)
 	if(nmissing == 0)
 		return;
 
-	initfallbacks();
+	initfallbacks(a->fontidx);
 
 	src = malloc(sf->n * sizeof(Memsubfont*));
 	if(src == nil)
@@ -1076,9 +1261,9 @@ mergefallbacks(Fontarg *a, Memsubfont *sf, int debug)
 	nloaded = 0;
 	filled = 0;
 	for(j = 0; j < g_nfbs && nmissing > 0 && nloaded < (int)nelem(loaded); j++){
-		if(g_fbs[j] == a->fontidx)
+		if(g_fbs[g_fbperm[j]] == a->fontidx)
 			continue;
-		fb = &xfont[g_fbs[j]];
+		fb = &xfont[g_fbs[g_fbperm[j]]];
 		qlock(&fontsrv_lk);
 		load(fb);
 		if(!hasrange(fb, a->range)){
@@ -1353,6 +1538,54 @@ fontpipe_find_fallback(Rune r)
 			return fbs[i];
 	}
 	return -1;
+}
+
+/*
+ * Like fontpipe_find_fallback, but prefers pool members related to
+ * the font primidx regardless of base order: the HarfBuzz renderer
+ * asks for one missing rune at a time and never consults the
+ * descriptor, so the relatedness ordering must be applied here.
+ * Among related candidates the highest relatedness score wins; ties
+ * fall back to base (pool) order.  When the primary relates to no
+ * member that covers r, the classic base-order answer is returned.
+ */
+int
+fontpipe_find_fallback_for(int primidx, Rune r)
+{
+	int i, best, bs, s;
+	char *dbg;
+	int debug;
+
+	if(primidx < 0 || primidx >= nxfont)
+		return fontpipe_find_fallback(r);
+
+	initfallbacks(primidx);
+	if(g_nfbs <= 0)
+		return -1;
+
+	dbg = getenv("ACME_FONT_DEBUG");
+	debug = (dbg != nil && dbg[0] != '\0');
+	free(dbg);
+
+	best = -1;
+	bs = 0;
+	for(i = 0; i < g_nfbs; i++){
+		if(g_fbs[i] == primidx)
+			continue;
+		if(!xfont_has_rune(&xfont[g_fbs[i]], r))
+			continue;
+		s = fbscore(xfont[primidx].name, xfont[g_fbs[i]].name);
+		if(s > bs){
+			bs = s;
+			best = g_fbs[i];
+		}
+	}
+	if(debug)
+		fprint(2, "fontpipe: hb fallback for U+%04X -> %s\n",
+			r, best >= 0 ? xfont[best].name : "(base order)");
+	if(best >= 0)
+		return best;
+	return fontpipe_find_fallback(r);
 }
 #endif
 
