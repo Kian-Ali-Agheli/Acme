@@ -32,6 +32,11 @@ struct Foreign
 	unsigned int	menuver;
 	Rune		*menutag;
 	int		nmenutag;
+	/* Client(device px) -> SDL logical conversion, refreshed with
+	 * the body rectangle; backends position native children in
+	 * logical units. */
+	double		csx;
+	double		csy;
 };
 
 static ForeignBackend	*active_be;
@@ -39,6 +44,43 @@ static int		notify_started;
 static Window		*hovered_win;
 static Text		*last_hover_text;
 static Window		*grabbed_win;
+
+static void
+frgnsyncscale(Foreign *f)
+{
+	double sx, sy;
+
+	sx = sy = 1.0;
+	if(f->be == active_be)
+		sdl3_clientscale(&sx, &sy);
+	f->csx = sx;
+	f->csy = sy;
+}
+
+/* Body rectangles arrive in client (device) pixels; the native
+ * embedding backends speak logical window units. */
+static Rectangle
+frgnlogrect(Foreign *f, Rectangle r)
+{
+	if(f->csx > 0 && f->csy > 0){
+		r.min.x = (int)(r.min.x * f->csx + 0.5);
+		r.min.y = (int)(r.min.y * f->csy + 0.5);
+		r.max.x = (int)(r.max.x * f->csx + 0.5);
+		r.max.y = (int)(r.max.y * f->csy + 0.5);
+	}
+	return r;
+}
+
+static void
+frgnlogdelta(Foreign *f, int dx, int dy, int *odx, int *ody)
+{
+	if(f->csx > 0 && f->csy > 0){
+		dx = (int)(dx * f->csx + 0.5);
+		dy = (int)(dy * f->csy + 0.5);
+	}
+	*odx = dx;
+	*ody = dy;
+}
 
 static void
 foreignnotifyproc(void *arg)
@@ -447,6 +489,8 @@ foreignresize(Window *w, Rectangle r)
 	if(w == nil || w->kind != WBForeign || w->frgn == nil)
 		return;
 	f = w->frgn;
+	frgnsyncscale(f);
+	r = frgnlogrect(f, r);
 	vis = winisvisible(w) && Dx(r) > 0 && Dy(r) > 0;
 	if(f->be->resize != nil)
 		f->be->resize(f->handle, r.min.x, r.min.y, Dx(r), Dy(r), vis);
@@ -579,8 +623,11 @@ foreignhover(Text *t, Mouse m)
 		return;
 	hovered_win = w;
 	if(m.buttons == 0){
+		int dx, dy;
+
 		vr = w->body.fr.r;
-		active_be->pointer(w->frgn->handle, m.xy.x - vr.min.x, m.xy.y - vr.min.y, 0, 0, 0);
+		frgnlogdelta(w->frgn, m.xy.x - vr.min.x, m.xy.y - vr.min.y, &dx, &dy);
+		active_be->pointer(w->frgn->handle, dx, dy, 0, 0, 0);
 	}
 }
 
@@ -620,7 +667,12 @@ foreigngrabbed(Mouse m)
 	vr = w->body.fr.r;
 	btns = unmaskbuttons(m.buttons);
 	wheel = unmaskwheel(m.buttons);
-	f->be->pointer(f->handle, m.xy.x - vr.min.x, m.xy.y - vr.min.y, btns, wheel, 0);
+	{
+		int dx, dy;
+
+		frgnlogdelta(f, m.xy.x - vr.min.x, m.xy.y - vr.min.y, &dx, &dy);
+		f->be->pointer(f->handle, dx, dy, btns, wheel, 0);
+	}
 	if(btns == 0)
 		grabbed_win = nil;
 	return TRUE;
@@ -644,7 +696,12 @@ foreignmouse(Window *w, Mouse m)
 	wheel = unmaskwheel(m.buttons);
 	if(btns != 0)
 		grabbed_win = w;
-	f->be->pointer(f->handle, m.xy.x - vr.min.x, m.xy.y - vr.min.y, btns, wheel, 0);
+	{
+		int dx, dy;
+
+		frgnlogdelta(f, m.xy.x - vr.min.x, m.xy.y - vr.min.y, &dx, &dy);
+		f->be->pointer(f->handle, dx, dy, btns, wheel, 0);
+	}
 }
 
 void
@@ -790,6 +847,8 @@ embedcmd(Text *et, Text *_0, Text *argt, int _1, int _2, Rune *arg, int narg)
 	pid = 0;
 	err[0] = '\0';
 
+	frgnsyncscale(f);
+	br = frgnlogrect(f, br);
 	if(adopt)
 		f->handle = be->adopt(winid, br.min.x, br.min.y, Dx(br), Dy(br), err, sizeof err);
 	else

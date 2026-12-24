@@ -183,6 +183,8 @@ hidpiname(Font *f)
 
 	// If font name is /mnt/font/Name/Size/font, scale Size.
 	if(strncmp(f->name, "/mnt/font/", 10) == 0) {
+		int dpi, nsize;
+
 		p = strchr(f->name+10, '/');
 		if(p == nil || *++p < '0' || *p > '9')
 			goto scale;
@@ -190,7 +192,21 @@ hidpiname(Font *f)
 		size = 0;
 		while('0' <= *q && *q <= '9')
 			size = size*10 + *q++ - '0';
-		return smprint("%.*s%d%s", utfnlen(f->name, p-f->name), f->name, size*2, q);
+		/*
+		 * Pixel size proportional to display density (96 dpi =
+		 * 1x); never shrink, so nominally-reporting environments
+		 * keep the requested size.
+		 */
+		nsize = size;
+		dpi = (f->display != nil) ? f->display->dpi : 0;
+		if(dpi >= 116){
+			nsize = (int)(size * (dpi / 96.0) + 0.5);
+			if(nsize < size)
+				nsize = size;
+		}
+		/* %.*s precision counts BYTES; p-f->name is the prefix
+		 * length (utfnlen would miscount non-ASCII names). */
+		return smprint("%.*s%d%s", (int)(p - f->name), f->name, nsize, q);
 	}
 
 	// Otherwise use pixel doubling.
@@ -213,10 +229,10 @@ loadhidpi(Font *f)
 
 	name = hidpiname(f);
 	fnew = openfont1(f->display, name);
+	free(name);
 	if(fnew == nil)
 		return;
 	f->hidpi = fnew;
-	free(name);
 
 	swapfont(f, &f->lodpi, &f->hidpi);
 }
@@ -253,8 +269,11 @@ openfont(Display *d, char *name)
 			d->firstfont = f;
 		d->lastfont = f;
 
-		/* if this is a hi-dpi display, find hi-dpi version and swap */
-		if(d->dpi >= DefaultDPI*3/2)
+		/* Pick a denser font variant when the display is denser;
+		 * density is 96 at 1x, 192 at 2x, 144 at 1.5x.  (The
+		 * historical DefaultDPI*3/2 = 199 threshold sat just above
+		 * a 2x display's 192, so it never fired there.) */
+		if(d->dpi >= 116)
 			loadhidpi(f);
 	}
 

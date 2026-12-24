@@ -227,6 +227,62 @@ findsdlwin(SDL_WindowID id)
 }
 
 /*
+ * Pixel-density helpers.
+ *
+ * The screen image handed to the draw client is allocated in device
+ * pixels, so glyphs and UI rasterize at the display's native
+ * resolution instead of being rendered at logical size and stretched
+ * by the renderer.  The SDL window itself remains in logical units,
+ * which is what all SDL event coordinates, warp targets and window
+ * management calls speak.
+ */
+static Rectangle
+sdlpixrect(Sdlwin *w)
+{
+	int pw, ph;
+
+	pw = ph = 0;
+	SDL_GetWindowSizeInPixels(w->win, &pw, &ph);
+	if(pw <= 0 || ph <= 0){
+		int lw, lh;
+
+		SDL_GetWindowSize(w->win, &lw, &lh);
+		pw = lw;
+		ph = lh;
+	}
+	return Rect(0, 0, pw, ph);
+}
+
+static Rectangle
+sdllogrect(Sdlwin *w)
+{
+	int lw, lh;
+
+	lw = lh = 0;
+	SDL_GetWindowSize(w->win, &lw, &lh);
+	return Rect(0, 0, lw, lh);
+}
+
+/* Map SDL logical event coordinates to client (device-pixel) space. */
+static void
+sdlmousexlate(Sdlwin *w, float fx, float fy, int *ox, int *oy)
+{
+	int lw, lh, pw, ph;
+
+	lw = lh = pw = ph = 0;
+	SDL_GetWindowSize(w->win, &lw, &lh);
+	SDL_GetWindowSizeInPixels(w->win, &pw, &ph);
+	if(lw > 0 && pw > 0)
+		*ox = (int)(fx * pw / lw + 0.5f);
+	else
+		*ox = (int)fx;
+	if(lh > 0 && ph > 0)
+		*oy = (int)(fy * ph / lh + 0.5f);
+	else
+		*oy = (int)fy;
+}
+
+/*
  * Recreate the SDL texture to match the current screen image size.
  */
 static void
@@ -337,16 +393,32 @@ sdlattach(Client *client, char *label, char *winsize)
 	if(w->renderer == nil)
 		sysfatal("SDL_CreateRenderer: %s", SDL_GetError());
 
-	/* Get actual window size (WM may have adjusted) */
+	/* Get actual window size (WM may have adjusted), and realize a
+	 * winsize given in client pixels: on a scaled display the SDL
+	 * window is logical, so the logical size is the request divided
+	 * by the pixel density. */
 	{
-		int ww, wh;
+		int ww, wh, pw, ph;
+
 		SDL_GetWindowSize(w->win, &ww, &wh);
-		if(ww > 0 && wh > 0)
-			r = Rect(0, 0, ww, wh);
+		SDL_GetWindowSizeInPixels(w->win, &pw, &ph);
+		if(ww > 0 && wh > 0 && pw > 0 && ph > 0
+		&& (pw*100 > ww*105 || ph*100 > wh*105)
+		&& (pw*100 < ww*195 && ph*100 < wh*195)){
+			int nlw = (int)((double)Dx(r) * ww / pw + 0.5);
+			int nlh = (int)((double)Dy(r) * wh / ph + 0.5);
+			if(nlw > 0 && nlh > 0){
+				SDL_SetWindowSize(w->win, nlw, nlh);
+				SDL_GetWindowSize(w->win, &ww, &wh);
+			}
+		}
+		if(ww > 0 && wh > 0){
+			w->windowrect = Rect(0, 0, ww, wh);	/* logical */
+			r = sdlpixrect(w);			/* client */
+		}
 	}
 
 	w->screenr = r;
-	w->windowrect = r;
 
 	/* Get full display rect for fullscreen toggle */
 	{
@@ -357,17 +429,32 @@ sdlattach(Client *client, char *label, char *winsize)
 			w->screenrect = Rect(0, 0, width, height);
 	}
 
-	/* Get DPI */
+	/* Report real pixel density (falls back to SDL's scale hint) */
 	{
-		float dpi = SDL_GetWindowDisplayScale(w->win);
-		if(dpi > 0)
-			client->displaydpi = (int)(96.0f * dpi);
+		Rectangle lr;
+
+		client->displaydpi = 0;
+		lr = sdllogrect(w);
+		if(Dx(lr) > 0 && Dy(lr) > 0){
+			double sx = (double)Dx(w->screenr) / Dx(lr);
+			double sy = (double)Dy(w->screenr) / Dy(lr);
+			double s = (sx > sy) ? sx : sy;
+			if(s > 0)
+				client->displaydpi = (int)(96.0 * s + 0.5);
+		}
+		if(client->displaydpi <= 0){
+			float dpi = SDL_GetWindowDisplayScale(w->win);
+			if(dpi > 0)
+				client->displaydpi = (int)(96.0f * dpi);
+		}
+		if(client->displaydpi <= 0)
+			client->displaydpi = 100;
 	}
 
-	w->screenimage = allocmemimage(r, XRGB32);
+	w->screenimage = allocmemimage(w->screenr, XRGB32);
 	if(w->screenimage == nil)
 		sysfatal("allocmemimage: %r");
-	client->mouserect = r;
+	client->mouserect = w->screenr;
 
 	recreate_texture(w);
 	SDL_StartTextInput(w->win);
@@ -625,15 +712,14 @@ sdlloop(void)
 			break;
 
 		case SDL_EVENT_WINDOW_RESIZED: {
-			int ww, wh;
-			Rectangle r;
+			Rectangle lr, pr;
 
-			SDL_GetWindowSize(w->win, &ww, &wh);
-			r = Rect(0, 0, ww, wh);
-			if(ww != Dx(w->screenr) || wh != Dy(w->screenr)) {
-				w->screenr = r;
-				if(!w->fullscreen)
-					w->windowrect = r;
+			lr = sdllogrect(w);
+			pr = sdlpixrect(w);
+			if(!w->fullscreen)
+				w->windowrect = lr;	/* logical */
+			if(Dx(pr) != Dx(w->screenr) || Dy(pr) != Dy(w->screenr)) {
+				w->screenr = pr;
 				sdl_replacescreenimage(w->client);
 			}
 			break;
@@ -693,8 +779,7 @@ sdlloop(void)
 			sdlbutdown[sb] = ev.button.timestamp;
 			lastbutdown = ev.button.timestamp;
 			buttons = recalcbuttons();
-			mousex = (int)ev.button.x;
-			mousey = (int)ev.button.y;
+			sdlmousexlate(w, ev.button.x, ev.button.y, &mousex, &mousey);
 			mousems = (uint)(ev.button.timestamp / 1000000);
 			shift = 0;
 			if(kstate & KShift)
@@ -718,8 +803,7 @@ sdlloop(void)
 			/* End chord emulation as soon as all real buttons are released */
 			if(buttons == 0)
 				kbuttons = 0;
-			mousex = (int)ev.button.x;
-			mousey = (int)ev.button.y;
+			sdlmousexlate(w, ev.button.x, ev.button.y, &mousex, &mousey);
 			mousems = (uint)(ev.button.timestamp / 1000000);
 			shift = 0;
 			if(kstate & KShift)
@@ -729,8 +813,7 @@ sdlloop(void)
 		}
 
 		case SDL_EVENT_MOUSE_MOTION:
-			mousex = (int)ev.motion.x;
-			mousey = (int)ev.motion.y;
+			sdlmousexlate(w, ev.motion.x, ev.motion.y, &mousex, &mousey);
 			mousems = (uint)(ev.motion.timestamp / 1000000);
 			/* Self-heal if a button-up was lost while the OS reports no buttons held */
 			if((buttons || kbuttons) && ev.motion.state == 0
@@ -1342,8 +1425,22 @@ static void
 resizewindowcall(void *v)
 {
 	Wincall *a = v;
+	int lw, lh, pw, ph;
 
-	SDL_SetWindowSize(a->w->win, Dx(a->r), Dy(a->r));
+	/* a->r is in client (device) pixels; the SDL window is logical. */
+	lw = lh = pw = ph = 0;
+	SDL_GetWindowSize(a->w->win, &lw, &lh);
+	SDL_GetWindowSizeInPixels(a->w->win, &pw, &ph);
+	if(lw > 0 && pw > 0 && lh > 0 && ph > 0){
+		int nlw = (int)((double)Dx(a->r) * lw / pw + 0.5);
+		int nlh = (int)((double)Dy(a->r) * lh / ph + 0.5);
+		if(nlw < 1)
+			nlw = 1;
+		if(nlh < 1)
+			nlh = 1;
+		SDL_SetWindowSize(a->w->win, nlw, nlh);
+	}else
+		SDL_SetWindowSize(a->w->win, Dx(a->r), Dy(a->r));
 }
 
 void
@@ -1360,8 +1457,20 @@ static void
 setmousecall(void *v)
 {
 	Wincall *a = v;
+	int lw, lh, pw, ph;
+	float fx, fy;
 
-	SDL_WarpMouseInWindow(a->w->win, (float)a->p.x, (float)a->p.y);
+	/* a->p is in client (device) pixels; warp in logical units. */
+	fx = (float)a->p.x;
+	fy = (float)a->p.y;
+	lw = lh = pw = ph = 0;
+	SDL_GetWindowSize(a->w->win, &lw, &lh);
+	SDL_GetWindowSizeInPixels(a->w->win, &pw, &ph);
+	if(pw > 0)
+		fx = (float)((double)a->p.x * lw / pw);
+	if(ph > 0)
+		fy = (float)((double)a->p.y * lh / ph);
+	SDL_WarpMouseInWindow(a->w->win, fx, fy);
 }
 
 void
@@ -1602,4 +1711,30 @@ sdl3_get_native_window(char *driver, int drvsz, unsigned long long *x11win,
 	if(scaley != nil)
 		*scaley = info.scaley;
 	return 0;
+}
+
+/*
+ * Factors converting client-space lengths (device pixels — what the
+ * draw client sees as the screen) to SDL logical window units.  The
+ * screen image lives in device pixels, but embedder backends position
+ * native overlays in logical units, so rectangle boundaries taken
+ * from window body frames must be scaled by these factors before
+ * use.
+ */
+void
+sdl3_clientscale(double *sx, double *sy)
+{
+	NativeWinInfo info;
+
+	if(sx != nil)
+		*sx = 1.0;
+	if(sy != nil)
+		*sy = 1.0;
+	gfxcall(getnativeinfocall, &info);
+	if(!info.ok)
+		return;
+	if(info.scalex > 0 && sx != nil)
+		*sx = 1.0 / info.scalex;
+	if(info.scaley > 0 && sy != nil)
+		*sy = 1.0 / info.scaley;
 }
