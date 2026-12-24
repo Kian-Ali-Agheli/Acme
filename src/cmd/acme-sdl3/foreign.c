@@ -1,5 +1,7 @@
 #include <u.h>
 #include <libc.h>
+#include <errno.h>
+#include <poll.h>
 #include <draw.h>
 #include <thread.h>
 #include <cursor.h>
@@ -54,9 +56,29 @@ foreignnotifyproc(void *arg)
 		}
 		if(n == 0)
 			break;
+		if(errno == EINTR)
+			continue;
 		rerrstr(err, sizeof err);
-		if(strstr(err, "interrupt") == nil)
-			break;
+		if(strstr(err, "interrupt") != nil)
+			continue;
+		/*
+		 * The notify pipes are O_NONBLOCK (foreign-x11.c,
+		 * foreign-wayland.c).  An empty pipe merely means no
+		 * notifications are pending: park until readable.
+		 * Exiting here would permanently blind acme to Embed
+		 * window exits, leaving auto-close to be discovered
+		 * only by unrelated events such as mouse motion.
+		 */
+		if(errno == EAGAIN){
+			struct pollfd pf;
+
+			pf.fd = fd;
+			pf.events = POLLIN;
+			pf.revents = 0;
+			poll(&pf, 1, -1);
+			continue;
+		}
+		break;
 	}
 }
 

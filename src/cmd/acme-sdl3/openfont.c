@@ -176,7 +176,10 @@ hidpiname(Font *f)
 		size = 0;
 		while('0' <= *q && *q <= '9')
 			size = size*10 + *q++ - '0';
-		return smprint("%.*s%d%s", utfnlen(f->name, p-f->name), f->name, size*2, q);
+		/* %.*s precision counts BYTES; p-f->name is exactly the
+		 * prefix length.  utfnlen would miscount for non-ASCII
+		 * font names and truncate mid-UTF-8-sequence. */
+		return smprint("%.*s%d%s", (int)(p - f->name), f->name, size*2, q);
 	}
 
 	// Otherwise use pixel doubling.
@@ -198,10 +201,10 @@ loadhidpi(Font *f)
 
 	name = hidpiname(f);
 	fnew = openfont1(f->display, name);
+	free(name);
 	if(fnew == nil)
 		return;
 	f->hidpi = fnew;
-	free(name);
 
 	swapfont(f, &f->lodpi, &f->hidpi);
 }
@@ -220,8 +223,11 @@ openfont(Display *d, char *name)
 		*p = '\0';
 
 	f = openfont1(d, name);
-	if(!f)
+	if(!f){
+		free(name);
+		free(namespec);
 		return nil;
+	}
 	f->lodpi = f;
 	free(f->namespec);
 	f->namespec = namespec;

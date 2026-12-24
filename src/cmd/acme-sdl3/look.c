@@ -797,10 +797,9 @@ openfile(Text *t, Expand *e)
 		w = makenewwindow(t);
 		t = &w->body;
 		winsetname(w, e->name, e->nname);
-		if(e->bname != nil && isimagefile(e->bname)){
-			if(graphicload(w, e->bname) >= 0)
-				t->file->unread = FALSE;
-		}else if(textload(t, 0, e->bname, 1) >= 0)
+		if(e->bname != nil && isimagefile(e->bname) && graphicload(w, e->bname) >= 0)
+			t->file->unread = FALSE;
+		else if(textload(t, 0, e->bname, 1) >= 0)
 			t->file->unread = FALSE;
 		t->file->mod = FALSE;
 		t->w->dirty = FALSE;

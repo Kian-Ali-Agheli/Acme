@@ -5057,7 +5057,12 @@ destroy_slot_srv(WlSlot *slot, int killproc)
 			(void)r;
 		}
 	}else if(pid > 0 && killproc){
+		/* slot->pid is the `sh -c` grandchild; the process group is
+		 * led by the monitor (see spawn_monitored_sh), so kill(-pid)
+		 * alone can miss with ESRCH.  Signal both, like
+		 * reap_pg_bounded does. */
 		kill(-pid, SIGTERM);
+		kill(pid, SIGTERM);
 	}
 
 	/* Drop the primary ref held by Acme */

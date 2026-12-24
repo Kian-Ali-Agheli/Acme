@@ -243,7 +243,12 @@ graphicdraw(Window *w)
 		fz = (double)vw / g->w;
 		if((double)vh / g->h < fz)
 			fz = (double)vh / g->h;
-		g->zoom = clampzoom(fz);
+		/* True fit must be allowed below the manual-zoom floor,
+		 * or oversized images silently crop at the edges with
+		 * pan locked at zero.  Keep only the upper bound. */
+		if(fz > 16.0)
+			fz = 16.0;
+		g->zoom = fz;
 		g->panx = 0.0;
 		g->pany = 0.0;
 	}else{
@@ -522,6 +527,13 @@ graphiccmd(Text *et, Text *_0, Text *argt, int flag1, int _2, Rune *arg, int nar
 		if(r != nil && n > 0)
 			s = runetobyte(r, n);
 		else if(narg > 0){
+			/* Strip leading blanks so a selection like " 150"
+			 * still parses; findbl returns arg untouched when
+			 * the first rune is a blank. */
+			while(narg > 0 && (arg[0]==' ' || arg[0]=='\t' || arg[0]=='\n')){
+				arg++;
+				narg--;
+			}
 			a = findbl(arg, narg, &na);
 			if(a != arg)
 				s = runetobyte(arg, narg - na);

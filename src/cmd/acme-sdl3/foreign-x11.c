@@ -2993,6 +2993,7 @@ x11_spawn(const char *cmd, const char *dir, int x, int y, int w, int h,
 	expanded = expand_cmd_wid(cmd, cid);
 	if(expanded == NULL){
 		snprintf(err, (size_t)errsz, "out of memory");
+		x11_destroy(s, 0);	/* drop slot + container window */
 		return NULL;
 	}
 

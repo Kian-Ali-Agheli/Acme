@@ -1187,6 +1187,14 @@ _sdlflush(Sdlwin *w, Rectangle r)
 		return;
 
 	/*
+	 * r may have been computed against a larger screen image before
+	 * a shrink-resize replaced it; clip so the texture update below
+	 * can't read past the (now smaller) memimage allocation.
+	 */
+	if(!rectclip(&r, img->r))
+		return;
+
+	/*
 	 * Upload the dirty region of the memimage to the SDL texture.
 	 * The memimage data is in XRGB32 format which matches SDL_PIXELFORMAT_XRGB8888.
 	 */
@@ -1370,6 +1378,7 @@ static void
 setcursorcall(void *v)
 {
 	Cursor *c = v;
+	static SDL_Cursor *lastcur;
 	SDL_Cursor *sc;
 	SDL_Surface *surface;
 	uchar src[2*16], mask[2*16];
@@ -1378,6 +1387,10 @@ setcursorcall(void *v)
 
 	if(c == nil) {
 		SDL_SetCursor(SDL_GetDefaultCursor());
+		if(lastcur != nil){
+			SDL_DestroyCursor(lastcur);
+			lastcur = nil;
+		}
 		return;
 	}
 
@@ -1413,8 +1426,12 @@ setcursorcall(void *v)
 
 	sc = SDL_CreateColorCursor(surface, -c->offset.x, -c->offset.y);
 	SDL_DestroySurface(surface);
-	if(sc != nil)
+	if(sc != nil){
 		SDL_SetCursor(sc);
+		if(lastcur != nil)
+			SDL_DestroyCursor(lastcur);
+		lastcur = sc;
+	}
 }
 
 void

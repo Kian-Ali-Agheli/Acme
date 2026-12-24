@@ -772,7 +772,9 @@ ptyreadproc(void *v)
 			addptyout(winid, rbuf, nr);
 	}
 	/* PTY closed (shell exited); nothing more to do.
-	 * The window remains; user can Del it. */
+	 * Drop the reference taken by winexec; last one out frees the
+	 * window, closes the master fd and hangs up the shell. */
+	winclose(w);
 }
 
 /*
@@ -887,6 +889,11 @@ winexec(Text *et, Text *_0, Text *_1, int _2, int _3, Rune *arg, int narg)
 		free(dir);
 		return;
 	}
+	/* Don't leak PTY fds into unrelated fork/exec children (other Win
+	 * windows, |cmd).  A child holding a spare master keeps the session
+	 * alive after acme closes its own, so the shell never gets hung up. */
+	fcntl(master, F_SETFD, FD_CLOEXEC);
+	fcntl(slave, F_SETFD, FD_CLOEXEC);
 
 	/* Set PTY to 1 column wide: forces ls and similar to single-column output.
 	 * Acme is a text editor, not a terminal; column formatting just makes a mess. */
