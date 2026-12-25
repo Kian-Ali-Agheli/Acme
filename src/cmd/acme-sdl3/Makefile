@@ -129,6 +129,7 @@ endif
 
 CFLAGS = -O2 -c \
 	-I$(PLAN9)/include \
+	-I$(DEVDRAW) \
 	$(FREETYPE_CFLAGS) \
 	$(HARFBUZZ_CFLAGS) \
 	$(SDL3_CFLAGS) \
