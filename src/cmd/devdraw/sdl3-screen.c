@@ -24,7 +24,7 @@
 #include "appicon.h"
 
 void	devdraw_x11_set_app_icon(void*, unsigned long);
-void	devdraw_wl_set_app_icon(void*, void*);
+void	devdraw_wl_set_app_icon(void*, void*, void*);
 #if !defined(_WIN32) || defined(__CYGWIN__)
 #include <dlfcn.h>
 #endif
@@ -230,7 +230,7 @@ sdlwin_set_app_icon(SDL_Window *win)
 #ifdef HAVE_WAYLAND
 	{
 		SDL_PropertiesID props;
-		void *wdpy, *wtl;
+		void *wdpy, *wtl, *wsurf;
 
 		props = SDL_GetWindowProperties(win);
 		if(props != 0){
@@ -238,10 +238,12 @@ sdlwin_set_app_icon(SDL_Window *win)
 				SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nil);
 			wtl = SDL_GetPointerProperty(props,
 				SDL_PROP_WINDOW_WAYLAND_XDG_TOPLEVEL_POINTER, nil);
+			wsurf = SDL_GetPointerProperty(props,
+				SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nil);
 			/* graphics thread owns the wl display; harmless no-op
 			 * when the compositor lacks the icon-manager global */
-			if(wdpy != nil && wtl != nil)
-				devdraw_wl_set_app_icon(wdpy, wtl);
+			if(wdpy != nil && wtl != nil && wsurf != nil)
+				devdraw_wl_set_app_icon(wdpy, wtl, wsurf);
 		}
 	}
 #endif

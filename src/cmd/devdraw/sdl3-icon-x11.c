@@ -53,6 +53,92 @@ devdraw_x11_set_app_icon(void *vxdpy, unsigned long xwin)
 		PropModeReplace, (unsigned char*)blob, nw);
 	free(blob);
 
+	/* Legacy WM_HINTS icon (pixmap+mask) for pre-EWMH window managers:
+	 * render the 32px icon into a 24-bit pixmap; opaque-where-alpha
+	 * clip mask.  Silence on any failure is fine -- EWMH above is the
+	 * real mechanism; this is insurance. */
+	{
+		const AppIcon *ic = NULL;
+		int i;
+
+		for(i = 0; i < NAPPICON; i++)
+			if(appicons[i].w == 32)
+				ic = &appicons[i];
+		if(ic != NULL){
+			Display *d = dpy;
+			Window win = (Window)xwin;
+			int w = 32, h = 32, x, y;
+			Pixmap pix, mask;
+			XImage *xim = NULL;
+			GC pgc, mc;
+			XWMHints hints;
+
+			pix = XCreatePixmap(d, win, w, h, 24);
+			mask = XCreatePixmap(d, win, w, h, 1);
+			if(pix != None && mask != None)
+				xim = XCreateImage(d,
+					DefaultVisual(d, DefaultScreen(d)),
+					24, ZPixmap, 0, NULL, w, h, 32, 0);
+			if(xim != NULL){
+				xim->data = (char*)malloc(
+					(size_t)xim->bytes_per_line * h);
+			}
+			if(xim != NULL && xim->data != NULL){
+				unsigned long *px32;
+				int np = w * h;
+
+				px32 = (unsigned long*)malloc(np * sizeof *px32);
+				if(px32 != NULL){
+					XColor col;
+
+					for(i = 0; i < np; i++){
+						unsigned int p = ic->px[i];
+
+						col.red = (unsigned short)
+							(((p >> 16) & 0xFF) * 257);
+						col.green = (unsigned short)
+							(((p >> 8) & 0xFF) * 257);
+						col.blue = (unsigned short)
+							((p & 0xFF) * 257);
+						col.flags = DoRed | DoGreen | DoBlue;
+						XAllocColor(d,
+							DefaultColormap(d, DefaultScreen(d)),
+							&col);
+						px32[i] = col.pixel;
+					}
+					for(y = 0; y < h; y++)
+						for(x = 0; x < w; x++)
+							XPutPixel(xim, x, y,
+								px32[y * w + x]);
+					free(px32);
+
+					pgc = XCreateGC(d, pix, 0, NULL);
+					XPutImage(d, pix, pgc, xim, 0, 0, 0, 0,
+						w, h);
+					XFreeGC(d, pgc);
+
+					mc = XCreateGC(d, mask, 0, NULL);
+					XSetForeground(d, mc, 0);
+					XFillRectangle(d, mask, mc, 0, 0, w, h);
+					XSetForeground(d, mc, 1);
+					for(y = 0; y < h; y++)
+						for(x = 0; x < w; x++)
+							if(((ic->px[y * w + x] >> 24) & 0xFF) > 127)
+								XDrawPoint(d, mask, mc, x, y);
+					XFreeGC(d, mc);
+
+					memset(&hints, 0, sizeof hints);
+					hints.flags = IconPixmapHint | IconMaskHint;
+					hints.icon_pixmap = pix;
+					hints.icon_mask = mask;
+					XSetWMHints(d, win, &hints);
+				}
+				XDestroyImage(xim);
+			}
+			/* pix/mask intentionally leak: WM owns them once set */
+		}
+	}
+
 	{
 		XClassHint ch;
 

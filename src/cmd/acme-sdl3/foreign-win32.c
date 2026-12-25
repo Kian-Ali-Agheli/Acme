@@ -28,6 +28,118 @@
 #define ACME_CLIP_MAX	(4 * 1024 * 1024)
 #define CONTAINER_CLASS	L"AcmeEmbedContainer"
 
+/*
+ * App icon (anvil in Acme colors) for the taskbar / ALT-TAB.
+ * appicon.h stores premultiplied ARGB (0xAARRGGBB); Win32 wants
+ * un-premultiplied BGRA in a 32bpp DIB, converted here.  Hosts are
+ * built lazily once and reused; applied to the window class (covers
+ * all future embed containers) and to the SDL host window (taskbar
+ * tile).  Sizes: 16 (titlebar/small), 32 (classic), 48/64 (jumbo
+ * taskbar views) -- created only as the system asks for each scale.
+ */
+#include "appicon.h"
+
+typedef struct Win32IconCache Win32IconCache;
+struct Win32IconCache {
+	int	inited;
+	HICON	by_size[9];	/* indexed by log2(width)-3: 8..256 */
+};
+
+static Win32IconCache w32_icons;
+
+static HICON
+w32_icon_for(int width)
+{
+	BITMAPV5HEADER bi;
+	HBITMAP cmask, ccolor;
+	uchar *bits, *dst;
+	const AppIcon *ic;
+	HICON h;
+	int i, idx, slot;
+
+	idx = -1;
+	for(i = 0; i < NAPPICON; i++)
+		if(appicons[i].w == width)
+			idx = i;
+	if(idx < 0){
+		/* nearest size fallback: pick smallest larger, else largest */
+		for(i = 0; i < NAPPICON; i++)
+			if(appicons[i].w >= width)
+				break;
+		idx = i < NAPPICON ? i : NAPPICON - 1;
+		width = appicons[idx].w;
+	}
+	slot = 0;
+	for(i = width; i > 8; i >>= 1)
+		slot++;
+	if(slot < 0 || slot >= 9)
+		slot = 0;
+	if(w32_icons.by_size[slot] != NULL)
+		return w32_icons.by_size[slot];
+
+	ic = &appicons[idx];
+	memset(&bi, 0, sizeof bi);
+	bi.bV5Size = sizeof bi;
+	bi.bV5Width = ic->w;
+	bi.bV5Height = ic->h;		/* + mask implicitly */
+	bi.bV5Planes = 1;
+	bi.bV5BitCount = 32;
+	bi.bV5Compression = BI_BITFIELDS;
+	bi.bV5RedMask = 0x00FF0000;
+	bi.bV5GreenMask = 0x0000FF00;
+	bi.bV5BlueMask = 0x000000FF;
+	bi.bV5AlphaMask = 0xFF000000;
+
+	cmask = NULL;
+	ccolor = CreateDIBSection(NULL, (BITMAPINFO*)&bi, DIB_RGB_COLORS,
+		(void**)&bits, NULL, 0);
+	if(ccolor == NULL)
+		return NULL;
+	/* top-down rows after the double-height trick: fill directly */
+	for(i = 0; i < ic->w * ic->h; i++){
+		unsigned int p = ic->px[i];
+		uchar a = (uchar)((p >> 24) & 0xFF);
+		uchar r = (uchar)((p >> 16) & 0xFF);
+		uchar g = (uchar)((p >> 8) & 0xFF);
+		uchar b = (uchar)(p & 0xFF);
+
+		if(a){			/* un-premultiply */
+			r = (uchar)(r * 255 / a);
+			g = (uchar)(g * 255 / a);
+			b = (uchar)(b * 255 / a);
+		}
+		dst = bits + (size_t)i * 4;
+		dst[0] = b;
+		dst[1] = g;
+		dst[2] = r;
+		dst[3] = a;
+	}
+	h = CreateIconIndirect(&(ICONINFO){
+		.fIcon = TRUE, .xHotspot = 0, .yHotspot = 0,
+		.hbmMask = cmask, .hbmColor = ccolor,
+	});
+	DeleteObject(ccolor);
+	if(h == NULL)
+		return NULL;
+	w32_icons.by_size[slot] = h;
+	return h;
+}
+
+static void
+w32_apply_icons(HWND hwnd)
+{
+	HICON big, small;
+
+	if(hwnd == NULL)
+		return;
+	big = w32_icon_for(32);
+	small = w32_icon_for(16);
+	if(big != NULL)
+		SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)big);
+	if(small != NULL)
+		SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)small);
+}
+
 typedef HRESULT (WINAPI *DwmGetWindowAttributeFn)(HWND, DWORD, PVOID, DWORD);
 
 typedef struct Win32Slot Win32Slot;
@@ -1323,6 +1435,15 @@ win32_worker_thread(void *arg)
 	wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
 	wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
 	wc.lpszClassName = CONTAINER_CLASS;
+	{
+		HICON big = w32_icon_for(32);
+		HICON small = w32_icon_for(16);
+
+		if(big != NULL)
+			wc.hIcon = big;
+		if(small != NULL)
+			wc.hIconSm = small;
+	}
 	RegisterClassExW(&wc);
 
 	/* Snapshot pre-existing desktop windows so Acme never steals them */
@@ -1709,6 +1830,7 @@ win32_init(unsigned long long nativewin, void *wldpy, void *wlsurf,
 	w32_host = (HWND)(uintptr_t)nativewin;
 	w32_sx = scalex > 0 ? scalex : 1.0;
 	w32_sy = scaley > 0 ? scaley : 1.0;
+	w32_apply_icons(w32_host);	/* taskbar/ALT-TAB tile */
 
 	/* Prevent SDL3 host painting from overwriting embedded WS_CHILD HWNDs */
 	style = GetWindowLongPtrW(w32_host, GWL_STYLE);

@@ -307,7 +307,7 @@ foreign.o: foreign.c foreign-backend.h
 foreign-x11.o: foreign-x11.c foreign-backend.h
 	$(CC) $(CFLAGS) foreign-x11.c
 
-foreign-win32.o: foreign-win32.c foreign-backend.h
+foreign-win32.o: foreign-win32.c foreign-backend.h ../devdraw/appicon.h
 	$(CC) $(CFLAGS) foreign-win32.c
 
 ifeq ($(USE_WAYLAND),1)

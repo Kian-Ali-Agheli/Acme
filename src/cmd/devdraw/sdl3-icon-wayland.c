@@ -1,18 +1,23 @@
 /*
  * Wayland app-icon promotion for the SDL3 devdraw window.
  *
- * Uses the xdg-toplevel-icon-v1 staging protocol (testing phase; needs
- * wayland-protocols >= 1.36 and a compositor that advertises the
- * global): bind the icon manager, upload a prepacked anvil icon via
- * wl_shm, assign it to the xdg_toplevel object SDL owns.  Compositors
- * lacking the global degrade silently -- this is the "where
- * applicable" arm of Wayland icon advertising.
+ * xdg-toplevel-icon-v1 staging protocol.  Protocol obligations honored
+ * (from the vendored XML):
  *
- * MUST run on the graphics thread (the one that called SDL_Init and
- * pumps SDL events): we create libwayland proxies on SDL's display;
- * sharing the thread with SDL's dispatch avoids cross-thread proxy
- * hazards.  A private event queue keeps our roundtrips off SDL's
- * dispatch path.
+ *   1. set_icon is DOUBLE-BUFFERED: it is applied on the next
+ *      wl_surface.commit of the toplevel -- we perform that commit.
+ *   2. The wl_backing (buffer, pool, shm) must outlive the icon's
+ *      association with the toplevel; premature destruction raises
+ *      no_buffer and compositors degrade the icon (observed as a
+ *      rendering artifact on KDE).  Everything is therefore allocated
+ *      ONCE into statics and never torn down: the app icon lives as
+ *      long as the process.
+ *   3. "add pixel data for all icon sizes and scales that it can
+ *      provide": one pool, three square ARGB8888 buffers -- the same
+ *      nominal 32px icon at integer scales 1, 2, 4 (32/64/128 px).
+ *
+ * MUST run on the graphics thread (owner of SDL's wl_display); the
+ * private event queue keeps our roundtrips off SDL's dispatch path.
  */
 #include <u.h>
 #include <libc.h>
@@ -26,42 +31,57 @@
 #include <wayland-client-core.h>
 #include <wayland-client-protocol.h>
 #include "toplevel-icon-protocol.h"
+
 #include "appicon.h"
 
-typedef struct WlIconCtx WlIconCtx;
-struct WlIconCtx
+/* Nominal (logical) icon size; each buffer is this size times its
+ * integer scale.  32px is the KDE/GNOME taskbar staple. */
+enum { ICON_NOMINAL = 32 };
+
+typedef struct WlIconState WlIconState;
+struct WlIconState
 {
-	void	*mgr;		/* bound xdg_toplevel_icon_manager_v1 */
-	void	*shm;		/* bound wl_shm */
-	int	synced;		/* roundtrip done flag */
+	int	bound;		/* manager+shm bound */
+	int	setup_ok;
+	struct wl_event_queue	*q;
+	struct wl_registry	*reg;
+	struct wl_shm		*shm;
+	struct xdg_toplevel_icon_manager_v1	*mgr;
+	struct wl_shm_pool	*pool;
+	struct wl_buffer	*buf[NAPPICON];	/* indexed by source width */
+	int	fd;
 };
 
+static WlIconState icon_state;
+
 static const AppIcon *
-pick_icon(void)
+icon_by_size(int w)
 {
-	const AppIcon *best = nil;
 	int i;
 
-	/* 64x64 sweet spot: big enough for HIDPI taskbars, modest pool */
 	for(i = 0; i < NAPPICON; i++)
-		if(appicons[i].w == 64)
-			best = &appicons[i];
-	return best != nil ? best : &appicons[NAPPICON - 1];
+		if(appicons[i].w == w)
+			return &appicons[i];
+	return nil;
 }
 
 static void
 reg_global(void *data, struct wl_registry *reg, uint32_t name,
 	const char *iface, uint32_t ver)
 {
-	WlIconCtx *ctx = (WlIconCtx*)data;
+	WlIconState *st = (WlIconState*)data;
 
+	if(st->bound)
+		return;
 	if(strcmp(iface, xdg_toplevel_icon_manager_v1_interface.name) == 0){
-		ctx->mgr = wl_registry_bind(reg, name,
+		st->mgr = wl_registry_bind(reg, name,
 			&xdg_toplevel_icon_manager_v1_interface,
 			ver < 1 ? ver : 1);
+		st->bound |= 1;
 	}else if(strcmp(iface, wl_shm_interface.name) == 0){
-		ctx->shm = wl_registry_bind(reg, name,
-			&wl_shm_interface, ver < 1 ? ver : 1);
+		st->shm = wl_registry_bind(reg, name, &wl_shm_interface,
+			ver < 1 ? ver : 1);
+		st->bound |= 2;
 	}
 }
 
@@ -81,10 +101,10 @@ static const struct wl_registry_listener reg_listener = {
 static void
 sync_done(void *data, struct wl_callback *cb, uint32_t t)
 {
-	WlIconCtx *ctx = (WlIconCtx*)data;
+	int *flag = (int*)data;
 
 	(void)t;
-	ctx->synced = 1;
+	*flag = 1;
 	wl_callback_destroy(cb);
 }
 
@@ -93,103 +113,149 @@ static const struct wl_callback_listener sync_listener = {
 };
 
 static int
-queue_roundtrip(struct wl_display *dpy, struct wl_event_queue *q,
-	WlIconCtx *ctx)
+queue_roundtrip(struct wl_display *dpy, struct wl_event_queue *q, int *flag)
 {
 	struct wl_callback *sync;
 
-	ctx->synced = 0;
+	*flag = 0;
 	sync = wl_display_sync(dpy);
 	if(sync == nil)
 		return -1;
 	wl_proxy_set_queue((struct wl_proxy*)sync, q);
-	wl_callback_add_listener(sync, &sync_listener, ctx);
-	while(!ctx->synced)
+	wl_callback_add_listener(sync, &sync_listener, flag);
+	while(!*flag)
 		if(wl_display_dispatch_queue(dpy, q) < 0)
 			return -1;
 	return 0;
 }
 
+/* One-time pool construction: 3 scales of the nominal icon, one fd,
+ * one pool, one buffer per scale.  Kept alive forever (obligation 2). */
+static int
+icon_setup_payload(void)
+{
+	const AppIcon *seq[3];
+	int nseq, t, i, fd;
+	unsigned int need, offs;
+	unsigned char *m;
+	char path[64];
+	struct wl_shm_pool *pool;
+
+	if(icon_state.setup_ok || icon_state.shm == nil)
+		return icon_state.setup_ok;
+
+	seq[0] = icon_by_size(32);
+	seq[1] = icon_by_size(64);
+	seq[2] = icon_by_size(128);
+	nseq = 3;
+
+	need = 0;
+	for(t = 0; t < nseq; t++)
+		if(seq[t] != nil)
+			need += (unsigned int)seq[t]->w * seq[t]->h * 4;
+	if(need == 0)
+		return 0;
+
+	snprintf(path, sizeof path, "/acme-icon-%d", (int)getpid());
+	fd = shm_open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+	if(fd < 0)
+		return 0;
+	shm_unlink(path);
+	if(ftruncate(fd, (off_t)need) < 0){
+		close(fd);
+		return 0;
+	}
+	m = (unsigned char*)mmap(nil, need, PROT_READ | PROT_WRITE,
+		MAP_SHARED, fd, 0);
+	if(m == MAP_FAILED){
+		close(fd);
+		return 0;
+	}
+	pool = wl_shm_create_pool(icon_state.shm, fd, (int32_t)need);
+	if(pool == nil){
+		munmap(m, need);
+		close(fd);
+		return 0;
+	}
+	wl_proxy_set_queue((struct wl_proxy*)pool, icon_state.q);
+
+	offs = 0;
+	for(t = 0; t < nseq; t++){
+		struct wl_buffer *b;
+
+		if(seq[t] == nil)
+			continue;
+		memcpy(m + offs, seq[t]->px, (size_t)seq[t]->w * seq[t]->h * 4);
+		b = wl_shm_pool_create_buffer(pool, (int32_t)offs,
+			seq[t]->w, seq[t]->h, seq[t]->w * 4,
+			WL_SHM_FORMAT_ARGB8888);
+		if(b == nil)
+			goto fail;
+		wl_proxy_set_queue((struct wl_proxy*)b, icon_state.q);
+		for(i = 0; i < NAPPICON; i++)
+			if(appicons[i].w == seq[t]->w)
+				icon_state.buf[i] = b;
+		offs += (unsigned int)seq[t]->w * seq[t]->h * 4;
+	}
+	munmap(m, need);
+	icon_state.pool = pool;
+	icon_state.fd = fd;
+	icon_state.setup_ok = 1;
+	return 1;
+
+fail:
+	munmap(m, need);
+	return 0;
+}
+
 void
-devdraw_wl_set_app_icon(void *vdpy, void *vtoplevel)
+devdraw_wl_set_app_icon(void *vdpy, void *vtoplevel, void *vsurface)
 {
 	struct wl_display *dpy = (struct wl_display*)vdpy;
 	struct wl_proxy *tl = (struct wl_proxy*)vtoplevel;
-	struct wl_event_queue *q;
-	struct wl_registry *reg = nil;
-	struct wl_shm_pool *pool = nil;
-	struct wl_buffer *buf = nil;
-	struct xdg_toplevel_icon_v1 *icon = nil;
-	const AppIcon *ic;
-	WlIconCtx ctx;
-	char path[64];
-	int fd = -1;
-	unsigned int size, *map;
+	struct wl_proxy *surf = (struct wl_proxy*)vsurface;
+	struct xdg_toplevel_icon_v1 *icon;
+	int flag, i;
 
-	if(dpy == nil || tl == nil)
+	if(dpy == nil || tl == nil || surf == nil)
 		return;
-	memset(&ctx, 0, sizeof ctx);
-	q = wl_display_create_queue(dpy);
-	if(q == nil)
-		return;
-	reg = wl_display_get_registry(dpy);
-	if(reg == nil)
-		goto out;
-	wl_proxy_set_queue((struct wl_proxy*)reg, q);
-	wl_registry_add_listener(reg, &reg_listener, &ctx);
-	if(queue_roundtrip(dpy, q, &ctx) < 0)
-		goto out;
-	if(ctx.mgr == nil || ctx.shm == nil)
-		goto out;	/* compositor lacks the protocol or shm */
 
-	ic = pick_icon();
-	size = (unsigned int)ic->w * ic->h * 4;
-	snprintf(path, sizeof path, "/acme-icon-%d-wl", (int)getpid());
-	fd = shm_open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
-	if(fd >= 0){
-		shm_unlink(path);
-		if(ftruncate(fd, size) == 0){
-			map = (unsigned int*)mmap(nil, size,
-				PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-			if(map != MAP_FAILED){
-				memcpy(map, ic->px, size);
-				munmap(map, size);
-				pool = wl_shm_create_pool(ctx.shm, fd, size);
-				if(pool != nil){
-					wl_proxy_set_queue((struct wl_proxy*)pool, q);
-					buf = wl_shm_pool_create_buffer(pool, 0,
-						ic->w, ic->h, ic->w * 4,
-						WL_SHM_FORMAT_ARGB8888);
-					if(buf != nil){
-						wl_proxy_set_queue((struct wl_proxy*)buf, q);
-						icon = xdg_toplevel_icon_manager_v1_create_icon(ctx.mgr);
-						if(icon != nil){
-							wl_proxy_set_queue((struct wl_proxy*)icon, q);
-							xdg_toplevel_icon_v1_add_buffer(icon, buf, 1);
-							xdg_toplevel_icon_manager_v1_set_icon(ctx.mgr,
-								(struct xdg_toplevel*)tl, icon);
-							queue_roundtrip(dpy, q, &ctx);
-						}
-					}
-				}
-			}
-		}
+	if(icon_state.reg == nil){
+		icon_state.q = wl_display_create_queue(dpy);
+		if(icon_state.q == nil)
+			return;
+		icon_state.reg = wl_display_get_registry(dpy);
+		if(icon_state.reg == nil)
+			return;
+		wl_proxy_set_queue((struct wl_proxy*)icon_state.reg,
+			icon_state.q);
+		wl_registry_add_listener(icon_state.reg, &reg_listener,
+			&icon_state);
+		if(queue_roundtrip(dpy, icon_state.q, &flag) < 0)
+			return;
 	}
+	if(icon_state.mgr == nil)
+		return;	/* compositor lacks the protocol: silent no-op */
+	if(!icon_setup_payload())
+		return;
 
-out:
-	if(icon != nil)
-		xdg_toplevel_icon_v1_destroy(icon);
-	if(buf != nil)
-		wl_buffer_destroy(buf);
-	if(pool != nil)
-		wl_shm_pool_destroy(pool);
-	if(ctx.shm != nil)
-		wl_shm_destroy(ctx.shm);
-	if(ctx.mgr != nil)
-		xdg_toplevel_icon_manager_v1_destroy(ctx.mgr);
-	if(reg != nil)
-		wl_registry_destroy(reg);
-	if(fd >= 0)
-		close(fd);
-	wl_event_queue_destroy(q);
+	icon = xdg_toplevel_icon_manager_v1_create_icon(icon_state.mgr);
+	if(icon == nil)
+		return;
+	wl_proxy_set_queue((struct wl_proxy*)icon, icon_state.q);
+	for(i = 0; i < NAPPICON; i++)
+		if(icon_state.buf[i] != nil
+		&& appicons[i].w % ICON_NOMINAL == 0)
+			xdg_toplevel_icon_v1_add_buffer(icon,
+				icon_state.buf[i],
+				appicons[i].w / ICON_NOMINAL);
+	xdg_toplevel_icon_manager_v1_set_icon(icon_state.mgr,
+		(struct xdg_toplevel*)tl, icon);
+
+	/* Obligation 1: apply the double-buffered state NOW. */
+	wl_surface_commit((struct wl_surface*)surf);
+	queue_roundtrip(dpy, icon_state.q, &flag);
+
+	/* icon object kept too (cheap, and avoids any ambiguity about
+	 * post-set_icon destroy semantics across compositors). */
 }
