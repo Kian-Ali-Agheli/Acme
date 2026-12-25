@@ -2438,11 +2438,18 @@ x11_watcher_thread(void *arg)
 				if(s->visible && s->w > 0 && s->h > 0){
 					int sx, sy, sw, sh;
 					scale_rect(s->x, s->y, s->w, s->h, &sx, &sy, &sw, &sh);
+					/* Coherent reappearance (desk-switch remaps,
+					 * post-adopt poke): geometry FIRST while
+					 * everything is still unmapped, then one
+					 * grabbed map of container+child -- never a
+					 * mapped-at-stale-size intermediate frame. */
+					XGrabServer(x11_dpy);
 					XMoveResizeWindow(x11_dpy, s->container, sx, sy, (unsigned int)sw, (unsigned int)sh);
+					XMoveResizeWindow(x11_dpy, s->child, 0, 0, (unsigned int)sw, (unsigned int)sh);
 					XMapRaised(x11_dpy, s->container);
 					XMapWindow(x11_dpy, s->child);
-					XMoveResizeWindow(x11_dpy, s->child, 0, 0, (unsigned int)sw, (unsigned int)sh);
 					send_configure_and_expose_locked(s->child, sw, sh);
+					XUngrabServer(x11_dpy);
 					XFlush(x11_dpy);
 				}
 			}
@@ -2731,9 +2738,18 @@ x11_sync_shield_locked(void)
 {
 	X11Slot *s;
 	int any_visible = 0;
+	XSetWindowAttributes bsa;
+
+	bsa.backing_store = Always;
 
 	if(x11_host == None)
 		return;
+	/* Ask the server to retain host content while occluded/away
+	 * (workspace switches): the reappearance frame is served from
+	 * backing store instead of triggering a cold exposure storm that
+	 * visibly tears against the children's repaints.  Best-effort:
+	 * compositing servers may decline silently. */
+	XChangeWindowAttributes(x11_dpy, x11_host, CWBackingStore, &bsa);
 	for(s = x11_slots; s != NULL; s = s->next){
 		if(s->visible && s->container != None){
 			any_visible = 1;
@@ -2780,10 +2796,11 @@ create_slot_locked(int x, int y, int w, int h)
 	attr.event_mask = SubstructureNotifyMask | StructureNotifyMask;
 
 	s = (X11Slot*)calloc(1, sizeof *s);
+	attr.backing_store = Always;
 	s->container = XCreateWindow(x11_dpy, x11_host, sx, sy,
 		(unsigned int)sw, (unsigned int)sh, 0,
 		CopyFromParent, InputOutput, CopyFromParent,
-		CWBackPixel | CWEventMask, &attr);
+		CWBackPixel | CWEventMask | CWBackingStore, &attr);
 	s->x = x;
 	s->y = y;
 	s->w = w;
@@ -3209,11 +3226,15 @@ undock_locked(X11Slot *s)
 	/* Mirror attach_child_locked: release only the buttons 1-3 grabs. */
 	for(i = Button1; i <= Button3; i++)
 		XUngrabButton(x11_dpy, i, AnyModifier, s->container);
+	/* Server grab: reparent-to-root + remap must not interleave with
+	 * acme's own draws (mixed frames read as tearing). */
+	XGrabServer(x11_dpy);
 	XUnmapWindow(x11_dpy, s->container);
-	/* An undocked window lives on the desktop now; never re-adopt it */
+	XSync(x11_dpy, False);
 	ignore_window_locked(s->child);
 	XReparentWindow(x11_dpy, s->child, root, rx, ry);
 	XMapWindow(x11_dpy, s->child);
+	XUngrabServer(x11_dpy);
 	s->child = None;
 	x11_sync_shield_locked();
 	XFlush(x11_dpy);
@@ -3289,8 +3310,16 @@ x11_destroy(void *handle, int killproc)
 		}
 	}
 	if(s->container != None){
+		/* Anti-tear surgery: grab the server so no devdraw update from
+		 * acme's own connection is interleaved between our unmap and
+		 * destroy; sync after unmap so the "gone" frame is one clean
+		 * exposure instead of a half-teardown the compositor races
+		 * against. */
+		XGrabServer(x11_dpy);
 		XUnmapWindow(x11_dpy, s->container);
+		XSync(x11_dpy, False);
 		XDestroyWindow(x11_dpy, s->container);
+		XUngrabServer(x11_dpy);
 		XFlush(x11_dpy);
 	}
 	x11_sync_shield_locked();
