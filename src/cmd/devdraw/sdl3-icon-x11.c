@@ -9,6 +9,8 @@
  *   - _NET_WM_ICON  (EWMH: what WMs/docks/taskbars actually request)
  *   - WM_CLASS      ("acme"/"acme", for icon-theme/desktop matching)
  */
+#ifdef HAVE_X11
+
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,7 +28,7 @@ void
 devdraw_x11_set_app_icon(void *vxdpy, unsigned long xwin)
 {
 	Display *dpy = (Display*)vxdpy;
-	ulong *blob, *op;
+	unsigned long *blob, *op;
 	Atom prop;
 	int i, j, nw;
 
@@ -36,17 +38,17 @@ devdraw_x11_set_app_icon(void *vxdpy, unsigned long xwin)
 	nw = 0;
 	for(i = 0; i < NAPPICON; i++)
 		nw += 2 + appicons[i].w * appicons[i].h;
-	blob = (ulong*)malloc((size_t)nw * sizeof *blob);
+	blob = (unsigned long*)malloc((size_t)nw * sizeof *blob);
 	if(blob == NULL)
 		return;
 	op = blob;
 	for(i = 0; i < NAPPICON; i++){
 		const AppIcon *ic = &appicons[i];
 
-		*op++ = (ulong)ic->w;
-		*op++ = (ulong)ic->h;
+		*op++ = (unsigned long)ic->w;
+		*op++ = (unsigned long)ic->h;
 		for(j = 0; j < ic->w * ic->h; j++)
-			*op++ = (ulong)ic->px[j];
+			*op++ = (unsigned long)ic->px[j];
 	}
 	prop = XInternAtom(dpy, "_NET_WM_ICON", False);
 	XChangeProperty(dpy, (Window)xwin, prop, XA_CARDINAL, 32,
@@ -148,3 +150,9 @@ devdraw_x11_set_app_icon(void *vxdpy, unsigned long xwin)
 	}
 	XFlush(dpy);
 }
+
+#else /* !HAVE_X11 */
+
+/* Non-X11 builds (notably native Windows) compile this TU empty. */
+
+#endif /* HAVE_X11 */
