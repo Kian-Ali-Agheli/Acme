@@ -98,9 +98,11 @@ ifeq ($(USE_WAYLAND),1)
 WAYLAND_PROTOCOLS_DIR := $(shell $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols)
 XDG_SHELL_XML := $(WAYLAND_PROTOCOLS_DIR)/stable/xdg-shell/xdg-shell.xml
 PRIMARY_SEL_XML := $(WAYLAND_PROTOCOLS_DIR)/unstable/primary-selection/primary-selection-unstable-v1.xml
-WAYLAND_CFLAGS := -DHAVE_WAYLAND $(shell $(PKG_CONFIG) --cflags wayland-server xkbcommon)
-WAYLAND_LDFLAGS := $(shell $(PKG_CONFIG) --libs wayland-server xkbcommon)
+WAYLAND_CFLAGS := -DHAVE_WAYLAND $(shell $(PKG_CONFIG) --cflags wayland-server wayland-client xkbcommon)
+WAYLAND_LDFLAGS := $(shell $(PKG_CONFIG) --libs wayland-server wayland-client xkbcommon)
 WAYLAND_GEN_OBJ := xdg-shell-protocol.o
+DEVDRAW_EXTRA_OBJS := sdl3-icon-wayland.o
+FOREIGN_OBJS += toplevel-icon-protocol.o
 FOREIGN_OBJS += appmenu-protocol.o
 FOREIGN_OBJS += gtk-shell-protocol.o
 FOREIGN_OBJS += primary-selection-unstable-v1-protocol.o
@@ -113,6 +115,10 @@ FOREIGN_CFLAGS += -DHAVE_DBUS $(shell pkg-config --cflags dbus-1)
 FOREIGN_LIBS   += $(shell pkg-config --libs dbus-1)
 endif
 FOREIGN_OBJS += foreign-menu.o
+ifneq ($(DEVDRAW_EXTRA_OBJS),)
+$(DEVDRAW_EXTRA_OBJS): %.o: ../devdraw/%.c toplevel-icon-protocol.h
+	$(CC) $(CFLAGS) -I. $<
+endif
 ifeq ($(USE_HARFBUZZ),1)
 HARFBUZZ_CFLAGS := -DHAVE_HARFBUZZ $(shell $(PKG_CONFIG) --cflags harfbuzz 2>/dev/null || echo "-I/usr/include/harfbuzz")
 HARFBUZZ_LDFLAGS := $(shell $(PKG_CONFIG) --libs harfbuzz 2>/dev/null || echo "-lharfbuzz")
@@ -203,7 +209,7 @@ ACME_SRC = acme.c addr.c buff.c cols.c dat.c desk.c disk.c ecmd.c edit.c \
 	time.c util.c wind.c xfid.c book.c
 
 # Devdraw sources (from ../devdraw/)
-DEVDRAW_SRC = devdraw.c sdl3-draw.c sdl3-screen.c latin1.c mouseswap.c winsize.c
+DEVDRAW_SRC = devdraw.c sdl3-draw.c sdl3-screen.c sdl3-icon-x11.c latin1.c mouseswap.c winsize.c
 
 # All object files
 LOCAL_OBJ = $(LOCAL_SRC:.c=.o)
@@ -211,7 +217,7 @@ ACME_OBJ = $(ACME_SRC:.c=.o)
 DEVDRAW_OBJ = $(DEVDRAW_SRC:.c=.o)
 FONTSRV_OBJ = fontsrv-x11.o pjw.o
 
-OBJS = $(LOCAL_OBJ) $(ACME_OBJ) $(DEVDRAW_OBJ) $(FONTSRV_OBJ) $(WAYLAND_GEN_OBJ) $(FOREIGN_OBJS)
+OBJS = $(LOCAL_OBJ) $(ACME_OBJ) $(DEVDRAW_OBJ) $(DEVDRAW_EXTRA_OBJS) $(FONTSRV_OBJ) $(WAYLAND_GEN_OBJ) $(FOREIGN_OBJS)
 
 # Plan 9 archives from $(PLAN9)/lib, built by the top-level Makefile
 # before this directory and linked below via -l<name>.  They are
@@ -326,6 +332,15 @@ gtk-shell-protocol.c: gtk-shell.xml
 
 gtk-shell-protocol.o: gtk-shell-protocol.c gtk-shell-protocol.h
 	$(CC) $(CFLAGS) gtk-shell-protocol.c
+
+toplevel-icon-protocol.h: xdg-toplevel-icon-v1.xml
+	wayland-scanner client-header $< $@
+
+toplevel-icon-protocol.c: xdg-toplevel-icon-v1.xml
+	wayland-scanner private-code $< $@
+
+toplevel-icon-protocol.o: toplevel-icon-protocol.c toplevel-icon-protocol.h
+	$(CC) $(CFLAGS) toplevel-icon-protocol.c
 
 primary-selection-unstable-v1-protocol.h: $(PRIMARY_SEL_XML)
 	wayland-scanner server-header $< $@

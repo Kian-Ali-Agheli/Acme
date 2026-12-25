@@ -21,7 +21,10 @@
 #include <cursor.h>
 #include <thread.h>
 #include "devdraw.h"
+#include "appicon.h"
 
+void	devdraw_x11_set_app_icon(void*, unsigned long);
+void	devdraw_wl_set_app_icon(void*, void*);
 #if !defined(_WIN32) || defined(__CYGWIN__)
 #include <dlfcn.h>
 #endif
@@ -193,6 +196,68 @@ sdlunlock(void)
 	qunlock(&sdllk);
 }
 
+/*
+ * App icon (anvil, Lucide, ISC): advertise to window managers and
+ * desktop environments that ask for an icon.  The X11 property work
+ * lives in sdl3-icon-x11.c (Xlib types clash with draw.h here); on
+ * other backends SDL_SetWindowIcon is used directly -- wayland has
+ * no protocol-level icon and SDL treats the call accordingly.
+ */
+static void
+sdlwin_set_app_icon(SDL_Window *win)
+{
+	int didx11 = 0;
+
+#ifdef HAVE_X11
+	{
+		SDL_PropertiesID props;
+		void *xdpy;
+		Uint64 xwin;
+
+		props = SDL_GetWindowProperties(win);
+		if(props != 0){
+			xdpy = SDL_GetPointerProperty(props,
+				SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nil);
+			xwin = (Uint64)SDL_GetNumberProperty(props,
+				SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+			if(xdpy != nil && xwin != 0){
+				devdraw_x11_set_app_icon(xdpy, (unsigned long)xwin);
+				didx11 = 1;
+			}
+		}
+	}
+#endif
+#ifdef HAVE_WAYLAND
+	{
+		SDL_PropertiesID props;
+		void *wdpy, *wtl;
+
+		props = SDL_GetWindowProperties(win);
+		if(props != 0){
+			wdpy = SDL_GetPointerProperty(props,
+				SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nil);
+			wtl = SDL_GetPointerProperty(props,
+				SDL_PROP_WINDOW_WAYLAND_XDG_TOPLEVEL_POINTER, nil);
+			/* graphics thread owns the wl display; harmless no-op
+			 * when the compositor lacks the icon-manager global */
+			if(wdpy != nil && wtl != nil)
+				devdraw_wl_set_app_icon(wdpy, wtl);
+		}
+	}
+#endif
+	if(!didx11){
+		const AppIcon *ic = &appicons[2];	/* 32x32 */
+		SDL_Surface *s = SDL_CreateSurfaceFrom(
+			ic->w, ic->h, SDL_PIXELFORMAT_ARGB8888,
+			(void*)ic->px, ic->w * sizeof(unsigned int));
+
+		if(s != nil){
+			SDL_SetWindowIcon(win, s);
+			SDL_DestroySurface(s);
+		}
+	}
+}
+
 static Sdlwin*
 newsdlwin(Client *c)
 {
@@ -362,6 +427,7 @@ sdlattach(Client *client, char *label, char *winsize)
 		SDL_WINDOW_RESIZABLE);
 	if(w->win == nil)
 		sysfatal("SDL_CreateWindow: %s", SDL_GetError());
+	sdlwin_set_app_icon(w->win);
 
 	/*
 	 * Try the default renderer first (typically OpenGL/Vulkan). If
@@ -1214,8 +1280,9 @@ gfx_main(void)
 	if(nullf != nil)
 		stderr = nullf;
 #endif
-	if(!SDL_Init(SDL_INIT_VIDEO))
-		sysfatal("SDL_Init: %s", SDL_GetError());
+	/* xdg_toplevel.app_id: icon themes/desktop files match "acme" */
+	SDL_SetHint(SDL_HINT_APP_ID, "acme");
+	if(!SDL_Init(SDL_INIT_VIDEO))		sysfatal("SDL_Init: %s", SDL_GetError());
 #if !defined(_WIN32) || defined(__CYGWIN__)
 	if(nullf != nil){
 		stderr = realstderr;
