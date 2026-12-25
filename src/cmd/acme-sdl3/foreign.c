@@ -377,6 +377,13 @@ foreignmenucmd(Window *w, Rune *r, int nr, uint q0)
 			return FALSE;
 	}
 
+	if(foreigndebug()){
+		char *dbgc = runetobyte(r, nr);
+
+		fprint(2, "[fmc] q0=%d bar=%d cmd='%s'\n", (int)q0, bar,
+			dbgc != nil ? dbgc : "");
+		free(dbgc);
+	}
 	cmd = runetobyte(r, nr);
 	ok = foreign_menu_exec(m, cmd);
 	free(cmd);
@@ -649,6 +656,16 @@ unmaskwheel(int b)
 }
 
 int
+foreigndebug(void)
+{
+	static int d = -1;
+
+	if(d < 0)
+		d = getenv("ACME_DEBUG_FOREIGN") != nil;
+	return d;
+}
+
+int
 foreigngrabbed(Mouse m)
 {
 	Window *w = grabbed_win;
@@ -673,8 +690,11 @@ foreigngrabbed(Mouse m)
 		frgnlogdelta(f, m.xy.x - vr.min.x, m.xy.y - vr.min.y, &dx, &dy);
 		f->be->pointer(f->handle, dx, dy, btns, wheel, 0);
 	}
-	if(btns == 0)
+	if(btns == 0){
+		if(foreigndebug() && grabbed_win != nil)
+			fprint(2, "[mt] ungrab w=%p\n", (void*)w);
 		grabbed_win = nil;
+	}
 	return TRUE;
 }
 
@@ -694,8 +714,11 @@ foreignmouse(Window *w, Mouse m)
 	vr = w->body.fr.r;
 	btns = unmaskbuttons(m.buttons);
 	wheel = unmaskwheel(m.buttons);
-	if(btns != 0)
+	if(btns != 0){
+		if(grabbed_win != w && foreigndebug())
+			fprint(2, "[mt] grab w=%p btns=%d\n", (void*)w, btns);
 		grabbed_win = w;
+	}
 	{
 		int dx, dy;
 

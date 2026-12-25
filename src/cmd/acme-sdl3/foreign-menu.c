@@ -3319,6 +3319,11 @@ foreign_menu_exec(ForeignMenu *m, const char *cmd)
 	if(fm_debug && matched)
 		fprintf(stderr, "foreign-menu: exec '%.*s' -> type=%d id=%d\n",
 			(int)clen, cmd, cmd_type, target_id);
+	if(fm_debug && !matched && clen > 0)
+		fprintf(stderr,
+			"foreign-menu: no match '%.*s' root=%s depth=%d\n",
+			(int)clen, cmd,
+			m->root != NULL ? "ready" : "NULL", m->depth);
 	if(matched)
 		post_mcmd(cmd_type, m, target_id, path_arg, NULL);
 	return matched;

@@ -48,11 +48,25 @@ typedef struct WlSurface WlSurface;
 typedef struct WlFrameCb WlFrameCb;
 typedef struct WlSeatRes WlSeatRes;
 typedef struct WlCmd WlCmd;
+typedef struct WlRegionOp WlRegionOp;
+typedef struct WlRegion WlRegion;
 
 struct WlFrameCb
 {
 	struct wl_resource	*res;
 	WlFrameCb		*next;
+};
+
+struct WlRegionOp
+{
+	int32_t			x, y, w, h;
+	int			add;	/* 1 = add, 0 = subtract */
+};
+
+struct WlRegion
+{
+	WlRegionOp		*ops;
+	int			nops, cap;
 };
 
 struct WlSurface
@@ -62,10 +76,19 @@ struct WlSurface
 	struct wl_resource	*xdg_toplevel;
 	struct wl_resource	*xdg_popup;
 	WlSurface		*popup_parent;
+	/* xdg_positioner intent snapshot (popup placement), set at get_popup */
+	int32_t			pop_anchor_x, pop_anchor_y, pop_anchor_w, pop_anchor_h;
+	uint32_t		pop_anchor, pop_gravity;
+	int32_t			pop_off_x, pop_off_y;
+	int32_t			pop_w, pop_h;
+	/* last buffer-space origin of this surface's tree in its slot image
+	 * (kept in sync by slot_layer_origin; pointer path shares it) */
+	int32_t			stk_x, stk_y;
 	struct wl_resource	*pending_buf;
 	struct wl_listener	pending_buf_listener;
 	int			pending_buf_set;
 	int			configured;
+	int			mapped;
 	int			scale;
 	int			dmg_x0, dmg_y0, dmg_x1, dmg_y1;
 	int			dmg_full;
@@ -80,10 +103,48 @@ struct WlSurface
 	char			*gtk_app_path;
 	unsigned char		*pixels;
 	int			pix_w, pix_h, pix_cap;
+	int			pix_has_alpha;	/* 1 = ARGB8888 (premul), 0 = XRGB8888 */
+	/* xdg_surface.set_window_geometry (double-buffered, surface-local) */
+	int			geom_set;
+	int32_t			geom_x, geom_y, geom_w, geom_h;
+	int			pending_geom_set;
+	int32_t			pending_geom_x, pending_geom_y, pending_geom_w, pending_geom_h;
 	WlFrameCb		*frame_cbs;
+	WlFrameCb		*pending_frame_cbs;
 	WlSurface		*tl_parent;
 	char			*title;
 	char			*app_id;
+	/* double-buffered wl_surface.set_input_region */
+	int			input_region_set;	/* 0 = infinite (default), 1 = use input_ops */
+	WlRegionOp		*input_ops;
+	int			ninput_ops;
+	int			pending_input_dirty;
+	int			pending_input_set;
+	WlRegionOp		*pending_input_ops;
+	int			pending_ninput_ops;
+	/* wl_subsurface hierarchy & state */
+	struct wl_resource	*subsurface_res;
+	WlSurface		*sub_parent;
+	WlSurface		*sub_below;	/* bottom-to-top list linked via sub_next */
+	WlSurface		*sub_above;	/* bottom-to-top list linked via sub_next */
+	WlSurface		*sub_next;
+	int			sub_in_above;
+	int32_t			sub_x, sub_y;
+	int32_t			pending_sub_x, pending_sub_y;
+	int			pending_sub_pos;
+	WlSurface		*pending_sub_sibling;
+	int			pending_sub_place;	/* 0=none, 1=above, -1=below */
+	int			sub_sync;		/* 1=sync (default), 0=desync */
+	int			has_cached_state;
+	int			cached_buf_set;
+	struct wl_resource	*cached_buf;
+	struct wl_listener	cached_buf_listener;
+	int			cached_dmg_x0, cached_dmg_y0, cached_dmg_x1, cached_dmg_y1;
+	int			cached_dmg_full;
+	WlFrameCb		*cached_frame_cbs;
+	int			cached_input_set;
+	WlRegionOp		*cached_input_ops;
+	int			n_cached_input_ops;
 	WlSlot			*slot;
 	WlSurface		*next;
 };
@@ -92,6 +153,7 @@ struct WlSlot
 {
 	int			refs;
 	pid_t			pid;
+	pid_t			pgid;
 	pid_t			xwl_pid;
 #ifdef HAVE_X11
 	Window			win;	/* Xwayland fallback: top mapped window */
@@ -315,6 +377,12 @@ static void send_ptr_leave_surf(WlSlot *slot, WlSurface *surf);
 static void send_selection_to_client(struct wl_client *client);
 static void slot_finish(WlSlot *s, int state, const char *fallback_err);
 static int slot_grace_timer_cb(void *data);
+static int pgrp_is_alive(pid_t pgid);
+static WlSurface *surface_root(WlSurface *surf);
+static void composite_slot(WlSlot *slot, WlSurface *root);
+static WlSurface *pick_pointer_surface(WlSurface *root, int x, int y,
+	int *out_lx, int *out_ly);
+static int surface_needs_composite(WlSurface *root);
 static void publish_surface_to_slot(WlSlot *slot, WlSurface *surf,
 	int x0, int y0, int x1, int y1, int full);
 
@@ -357,10 +425,15 @@ slot_detach_surface(WlSurface *surf)
 		sl->nsurfaces--;
 	}
 	surf->slot = NULL;
+	surf->mapped = 0;
 
 	if(sl->nsurfaces > 0 && was_top){
 		WlSurface *ntop = slot_top_surface(sl);
-		publish_surface_to_slot(sl, ntop, 0, 0, ntop->pix_w, ntop->pix_h, 1);
+		/* Always run the full compositor: publish_surface_to_slot
+		 * would stamp the raw top buffer over the slot image with no
+		 * geometry crop or layering; composite_slot also repaints any
+		 * still-stacked popup beneath/above correctly. */
+		composite_slot(sl, ntop);
 		send_configure_surface(ntop);
 		if(focused_slot == sl)
 			send_kbd_enter(sl);
@@ -375,16 +448,18 @@ slot_detach_surface(WlSurface *surf)
 		&& !__atomic_load_n(&sl->destroying, __ATOMIC_ACQUIRE)){
 			if(sl->auto_adopted){
 				slot_finish(sl, 1, NULL);
-			}else{
-				/* 300ms grace: a splash screen may swap to its
-				 * main toplevel; resident/forked apps close
-				 * promptly on Quit or kill. */
+			}else if(sl->wl_status_fd < 0){
+				/* Monitored process already exited (forked/resident
+				 * app): give a grace window in case it swaps
+				 * toplevels (e.g. Profile Manager -> main window),
+				 * then close.  A LIVE launcher (wl_status_fd >= 0)
+				 * keeps the slot open. */
+				int grace_ms = pgrp_is_alive(sl->pgid) ? 2000 : 300;
+				if(sl->wl_grace_timer == NULL)
+					sl->wl_grace_timer = wl_event_loop_add_timer(
+						wl_loop, slot_grace_timer_cb, sl);
 				if(sl->wl_grace_timer != NULL)
-					wl_event_source_remove(sl->wl_grace_timer);
-				sl->wl_grace_timer = wl_event_loop_add_timer(wl_loop,
-					slot_grace_timer_cb, sl);
-				if(sl->wl_grace_timer != NULL)
-					wl_event_source_timer_update(sl->wl_grace_timer, 300);
+					wl_event_source_timer_update(sl->wl_grace_timer, grace_ms);
 				else
 					slot_finish(sl, 1, NULL);
 			}
@@ -894,6 +969,55 @@ is_pid_descendant(pid_t candidate, pid_t ancestor)
 			return 0;
 		cur = ppid;
 	}
+	return 0;
+}
+
+/* spawn_monitored_sh gives every slot its own process group, so this
+ * still matches even if a child double-forks and reparents to PID 1 */
+static int
+same_pgrp(pid_t candidate, pid_t ancestor)
+{
+	pid_t cpg, apg;
+
+	if(candidate <= 0 || ancestor <= 0)
+		return 0;
+	cpg = getpgid(candidate);
+	apg = getpgid(ancestor);
+	return (cpg > 0 && cpg == apg);
+}
+
+static int
+same_pgrp_id(pid_t candidate, pid_t pgid)
+{
+	pid_t cpg;
+
+	if(candidate <= 0 || pgid <= 0)
+		return 0;
+	cpg = getpgid(candidate);
+	return (cpg > 0 && cpg == pgid);
+}
+
+static int
+pgrp_is_alive(pid_t pgid)
+{
+	if(pgid <= 0)
+		return 0;
+	if(kill(-pgid, 0) == 0)
+		return 1;
+	return (errno == EPERM);
+}
+
+static int
+pid_matches_slot(pid_t cpid, const WlSlot *s)
+{
+	if(cpid <= 0 || s == NULL)
+		return 0;
+	if(s->xwl_pid > 0 && (is_pid_descendant(cpid, s->xwl_pid) || same_pgrp(cpid, s->xwl_pid)))
+		return 1;
+	if(s->pid > 0 && (is_pid_descendant(cpid, s->pid) || same_pgrp(cpid, s->pid)))
+		return 1;
+	if(s->pgid > 0 && same_pgrp_id(cpid, s->pgid))
+		return 1;
 	return 0;
 }
 
@@ -2062,6 +2186,7 @@ xwl_slot_thread(void *arg)
 
 	pthread_mutex_lock(&slot_mu);
 	s->pid = app_pid;
+	s->pgid = (app_pid > 0) ? getpgid(app_pid) : 0;
 	pthread_mutex_unlock(&slot_mu);
 
 #ifdef HAVE_X11
@@ -2142,12 +2267,12 @@ xwl_slot_thread(void *arg)
 					app_exited_ok = 1;
 					clock_gettime(CLOCK_MONOTONIC, &app_exit_ts);
 				}else if(ever_mapped && nmanaged == 0){
-					pthread_mutex_lock(&slot_mu);
-					s->errlen = 0;
-					s->errbuf[0] = '\0';
-					pthread_mutex_unlock(&slot_mu);
-					slot_finish(s, 1, NULL);
-					break;
+					/* Launcher gone and windows gone: (re)start the
+					 * empty countdown on EVERY sighting, so each state
+					 * change gets its own full grace window; pgrp
+					 * liveness decides the grace duration */
+					empty_pending = 1;
+					clock_gettime(CLOCK_MONOTONIC, &empty_since);
 				}
 			}
 
@@ -2160,13 +2285,19 @@ xwl_slot_thread(void *arg)
 				break;
 			}
 
-			if(ever_mapped && nmanaged == 0 && empty_pending && elapsed_ms(&empty_since) >= 500){
-				pthread_mutex_lock(&slot_mu);
-				s->errlen = 0;
-				s->errbuf[0] = '\0';
-				pthread_mutex_unlock(&slot_mu);
-				slot_finish(s, 1, NULL);
-				break;
+			/* Only finish an empty slot whose launcher already exited;
+			 * a live process group (window-swap handoff) earns a wider
+			 * grace than a fully-dead one. */
+			if(ever_mapped && nmanaged == 0 && app_pid <= 0 && empty_pending){
+				int grace_ms = pgrp_is_alive(s->pgid) ? 2000 : 500;
+				if(elapsed_ms(&empty_since) >= grace_ms){
+					pthread_mutex_lock(&slot_mu);
+					s->errlen = 0;
+					s->errbuf[0] = '\0';
+					pthread_mutex_unlock(&slot_mu);
+					slot_finish(s, 1, NULL);
+					break;
+				}
 			}
 
 			if(pfds[idx_x].revents & (POLLHUP | POLLERR)){
@@ -2348,8 +2479,11 @@ xwl_slot_thread(void *arg)
 						if(s->menu != NULL)
 							foreign_menu_clear(s->menu);
 					}
-					/* Last window gone: start the empty-slot countdown */
-					if(ever_mapped && nmanaged == 0 && !empty_pending){
+					/* Last window gone after launcher exited:
+					 * start countdown.  While the launcher is
+					 * alive the slot stays open -- it will map
+					 * its next window (window-swap) or exit. */
+					if(ever_mapped && nmanaged == 0 && app_pid <= 0 && !empty_pending){
 						empty_pending = 1;
 						clock_gettime(CLOCK_MONOTONIC, &empty_since);
 					}
@@ -2358,15 +2492,6 @@ xwl_slot_thread(void *arg)
 				}
 			}
 			XFlush(xdpy);
-
-			if(ever_mapped && nmanaged == 0 && app_pid <= 0){
-				pthread_mutex_lock(&slot_mu);
-				s->errlen = 0;
-				s->errbuf[0] = '\0';
-				pthread_mutex_unlock(&slot_mu);
-				slot_finish(s, 1, NULL);
-				break;
-			}
 		}
 
 		if(x_alive && xdpy != NULL){
@@ -2490,7 +2615,9 @@ slot_grace_timer_cb(void *data)
 		wl_event_source_remove(s->wl_grace_timer);
 		s->wl_grace_timer = NULL;
 	}
-	if(__atomic_load_n(&s->destroying, __ATOMIC_ACQUIRE) || slot_top_surface(s) != NULL)
+	if(__atomic_load_n(&s->destroying, __ATOMIC_ACQUIRE)
+	|| slot_top_surface(s) != NULL
+	|| s->wl_status_fd >= 0)
 		return 0;
 	pthread_mutex_lock(&slot_mu);
 	if(s->ever_mapped){
@@ -2543,14 +2670,44 @@ slot_status_cb(int fd, uint32_t mask, void *data)
 
 	code = (rn == (ssize_t)sizeof status && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
 
-	if(s->ever_mapped || slot_top_surface(s) != NULL){
+	if(slot_top_surface(s) != NULL){
+		/* Launcher exited while a window is still mapped (forked
+		 * app).  unwatch_slot_srv() cleared wl_status_fd, so
+		 * slot_detach_surface() will close the slot once the window
+		 * unmaps -- killing the window here would drop e.g. a
+		 * browser that is mid-handoff. */
+		pthread_mutex_lock(&slot_mu);
+		s->errlen = 0;
+		s->errbuf[0] = '\0';
+		s->pid = 0;
+		pthread_mutex_unlock(&slot_mu);
+		return 0;
+	}
+
+	if(slot_top_surface(s) != NULL)
+		return 0;
+
+	if(s->ever_mapped){
 		/* Process exited or was killed after mapping a window:
 		 * close cleanly, without falling back to Xwayland or
 		 * dumping client stderr into +Errors. */
 		pthread_mutex_lock(&slot_mu);
 		s->errlen = 0;
 		s->errbuf[0] = '\0';
+		s->pid = 0;
 		pthread_mutex_unlock(&slot_mu);
+		if(code == 0 && pgrp_is_alive(s->pgid)){
+			/* Forked child in the same process group is still alive
+			 * (e.g. Profile Manager handing off to main browser):
+			 * keep the slot alive across the grace window. */
+			if(s->wl_grace_timer == NULL)
+				s->wl_grace_timer = wl_event_loop_add_timer(
+					wl_loop, slot_grace_timer_cb, s);
+			if(s->wl_grace_timer != NULL){
+				wl_event_source_timer_update(s->wl_grace_timer, 2000);
+				return 0;
+			}
+		}
 		slot_finish(s, 1, NULL);
 		return 0;
 	}
@@ -2670,14 +2827,18 @@ send_configure_surface(WlSurface *surf)
 		st = wl_array_add(&states, sizeof *st);
 		if(st) *st = XDG_TOPLEVEL_STATE_ACTIVATED;
 	}
-	st = wl_array_add(&states, sizeof *st);
-	if(st) *st = XDG_TOPLEVEL_STATE_TILED_LEFT;
-	st = wl_array_add(&states, sizeof *st);
-	if(st) *st = XDG_TOPLEVEL_STATE_TILED_RIGHT;
-	st = wl_array_add(&states, sizeof *st);
-	if(st) *st = XDG_TOPLEVEL_STATE_TILED_TOP;
-	st = wl_array_add(&states, sizeof *st);
-	if(st) *st = XDG_TOPLEVEL_STATE_TILED_BOTTOM;
+	/* All four edges tiled inside an Acme pane; only legal from
+	 * xdg_toplevel v2 (where the TILED_* enums were introduced) */
+	if(wl_resource_get_version(surf->xdg_toplevel) >= XDG_TOPLEVEL_STATE_TILED_LEFT_SINCE_VERSION){
+		st = wl_array_add(&states, sizeof *st);
+		if(st) *st = XDG_TOPLEVEL_STATE_TILED_LEFT;
+		st = wl_array_add(&states, sizeof *st);
+		if(st) *st = XDG_TOPLEVEL_STATE_TILED_RIGHT;
+		st = wl_array_add(&states, sizeof *st);
+		if(st) *st = XDG_TOPLEVEL_STATE_TILED_TOP;
+		st = wl_array_add(&states, sizeof *st);
+		if(st) *st = XDG_TOPLEVEL_STATE_TILED_BOTTOM;
+	}
 
 	xdg_toplevel_send_configure(surf->xdg_toplevel, w, h, &states);
 	wl_array_release(&states);
@@ -2752,10 +2913,25 @@ send_ptr_leave_res(WlSeatRes *pr)
 {
 	if(pr == NULL || pr->entered_surf == NULL)
 		return;
+	if(wl_debug)
+		fprintf(stderr, "foreign-wl: ptr leave cl=%p surf=%p\n",
+			(void*)pr->client, (void*)pr->entered_surf);
 	wl_pointer_send_leave(pr->res, wl_display_next_serial(wl_dpy), pr->entered_surf);
 	pr->entered_surf = NULL;
 	if(wl_resource_get_version(pr->res) >= WL_POINTER_FRAME_SINCE_VERSION)
 		wl_pointer_send_frame(pr->res);
+}
+
+static int
+surface_is_descendant_or_self(WlSurface *node, WlSurface *ancestor)
+{
+	WlSurface *p;
+
+	for(p = node; p != NULL; p = p->sub_parent){
+		if(p == ancestor)
+			return 1;
+	}
+	return 0;
 }
 
 static void
@@ -2773,7 +2949,12 @@ send_ptr_leave_surf(WlSlot *slot, WlSurface *surf)
 	client = wl_resource_get_client(surf->res);
 	t = now_ms();
 	for(pr = wl_pointers; pr != NULL; pr = pr->next){
-		if(pr->client == client && pr->entered_surf == surf->res){
+		WlSurface *entered = pr->entered_surf
+			? (WlSurface*)wl_resource_get_user_data(pr->entered_surf)
+			: NULL;
+		if(pr->client == client && pr->entered_surf != NULL
+		&& (pr->entered_surf == surf->res
+		    || (entered != NULL && surface_is_descendant_or_self(entered, surf)))){
 			if(slot->last_buttons != 0){
 				for(b = 0; b < 3; b++){
 					if(slot->last_buttons & p9_bits[b])
@@ -2803,6 +2984,9 @@ ensure_ptr_enter_res(WlSeatRes *pr, struct wl_resource *surf_res, int x, int y)
 		return;
 	if(pr->entered_surf != NULL)
 		send_ptr_leave_res(pr);
+	if(wl_debug)
+		fprintf(stderr, "foreign-wl: ptr enter cl=%p surf=%p at=(%d,%d)\n",
+			(void*)pr->client, (void*)surf_res, x, y);
 	wl_pointer_send_enter(pr->res, wl_display_next_serial(wl_dpy), surf_res,
 		wl_fixed_from_int(x), wl_fixed_from_int(y));
 	pr->entered_surf = surf_res;
@@ -2877,18 +3061,398 @@ arm_frame_timer(void)
 
 /* ---------- wl_region ---------- */
 
+static void region_append(WlRegion *reg, int add, int32_t x, int32_t y, int32_t w, int32_t h);
 static void region_destroy(struct wl_client *c, struct wl_resource *r)
 { (void)c; wl_resource_destroy(r); }
 static void region_add(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y, int32_t w, int32_t h)
-{ (void)c; (void)r; (void)x; (void)y; (void)w; (void)h; }
+{ (void)c; region_append((WlRegion*)wl_resource_get_user_data(r), 1, x, y, w, h); }
 static void region_subtract(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y, int32_t w, int32_t h)
-{ (void)c; (void)r; (void)x; (void)y; (void)w; (void)h; }
+{ (void)c; region_append((WlRegion*)wl_resource_get_user_data(r), 0, x, y, w, h); }
 
-static const struct wl_region_interface region_impl = {
+static void
+region_destroy_cb(struct wl_resource *res)
+{
+	WlRegion *reg = (WlRegion*)wl_resource_get_user_data(res);
+	if(reg != NULL){
+		free(reg->ops);
+		free(reg);
+	}
+}
+
+static void
+region_append(WlRegion *reg, int add, int32_t x, int32_t y, int32_t w, int32_t h)
+{
+	if(reg == NULL || w <= 0 || h <= 0)
+		return;
+	if(reg->nops == reg->cap){
+		int ncap = reg->cap ? reg->cap * 2 : 4;
+		WlRegionOp *nops = (WlRegionOp*)realloc(reg->ops, (size_t)ncap * sizeof(*nops));
+		if(nops == NULL)
+			return;
+		reg->ops = nops;
+		reg->cap = ncap;
+	}
+	reg->ops[reg->nops].add = add;
+	reg->ops[reg->nops].x = x;
+	reg->ops[reg->nops].y = y;
+	reg->ops[reg->nops].w = w;
+	reg->ops[reg->nops].h = h;
+	reg->nops++;
+}
+
+static const struct wl_region_interface region_iface = {
 	region_destroy,
 	region_add,
 	region_subtract
 };
+
+/* ---------- wl_subcompositor & wl_subsurface (v1) ---------- */
+
+static WlSurface*
+surface_root(WlSurface *surf)
+{
+	while(surf != NULL && surf->sub_parent != NULL)
+		surf = surf->sub_parent;
+	return surf;
+}
+
+static int
+surface_is_effectively_sync(WlSurface *surf)
+{
+	WlSurface *p;
+
+	if(surf == NULL || surf->sub_parent == NULL)
+		return 0;
+	if(surf->sub_sync)
+		return 1;
+	for(p = surf->sub_parent; p != NULL; p = p->sub_parent){
+		if(p->sub_parent != NULL && p->sub_sync)
+			return 1;
+	}
+	return 0;
+}
+
+static void
+sub_list_remove(WlSurface **head, WlSurface *node)
+{
+	WlSurface **pp;
+	for(pp = head; *pp != NULL; pp = &(*pp)->sub_next){
+		if(*pp == node){
+			*pp = node->sub_next;
+			node->sub_next = NULL;
+			return;
+		}
+	}
+}
+
+static void
+sub_list_append(WlSurface **head, WlSurface *node)
+{
+	WlSurface **pp = head;
+	node->sub_next = NULL;
+	while(*pp != NULL)
+		pp = &(*pp)->sub_next;
+	*pp = node;
+}
+
+static void
+sub_detach_from_parent(WlSurface *child)
+{
+	WlSurface *p, *s;
+
+	if(child == NULL || child->sub_parent == NULL)
+		return;
+	p = child->sub_parent;
+	sub_list_remove(&p->sub_below, child);
+	sub_list_remove(&p->sub_above, child);
+	for(s = wl_surfaces; s != NULL; s = s->next){
+		if(s->pending_sub_sibling == child){
+			s->pending_sub_sibling = NULL;
+			s->pending_sub_place = 0;
+		}
+	}
+	child->sub_parent = NULL;
+	child->sub_in_above = 0;
+	child->pending_sub_sibling = NULL;
+	child->pending_sub_place = 0;
+}
+
+static void
+sub_apply_place(WlSurface *parent, WlSurface *child)
+{
+	WlSurface *sib = child->pending_sub_sibling;
+	int dir = child->pending_sub_place;
+	WlSurface **list, **pp;
+
+	child->pending_sub_sibling = NULL;
+	child->pending_sub_place = 0;
+	if(sib == NULL || sib == child || dir == 0)
+		return;
+
+	sub_list_remove(&parent->sub_below, child);
+	sub_list_remove(&parent->sub_above, child);
+
+	if(sib == parent){
+		if(dir > 0){
+			child->sub_next = parent->sub_above;
+			parent->sub_above = child;
+			child->sub_in_above = 1;
+		}else{
+			sub_list_append(&parent->sub_below, child);
+			child->sub_in_above = 0;
+		}
+		return;
+	}
+
+	if(sib->sub_parent != parent){
+		sub_list_append(&parent->sub_above, child);
+		child->sub_in_above = 1;
+		return;
+	}
+
+	list = sib->sub_in_above ? &parent->sub_above : &parent->sub_below;
+	child->sub_in_above = sib->sub_in_above;
+	if(dir > 0){
+		child->sub_next = sib->sub_next;
+		sib->sub_next = child;
+	}else{
+		for(pp = list; *pp != NULL; pp = &(*pp)->sub_next){
+			if(*pp == sib){
+				child->sub_next = sib;
+				*pp = child;
+				return;
+			}
+		}
+		sub_list_append(list, child);
+	}
+}
+
+static int
+surface_input_contains(WlSurface *surf, int lx, int ly)
+{
+	int inside = 0;
+
+	if(surf == NULL)
+		return 0;
+	/* Size gate is applied by callers; region semantics stand alone so
+	 * an empty region (set, nops==0) blocks input at ANY coordinate. */
+	if(!surf->input_region_set)
+		return 1;
+	for(int i = 0; i < surf->ninput_ops; i++){
+		const WlRegionOp *op = &surf->input_ops[i];
+		if((int64_t)lx >= (int64_t)op->x && (int64_t)lx < (int64_t)op->x + (int64_t)op->w
+		&& (int64_t)ly >= (int64_t)op->y && (int64_t)ly < (int64_t)op->y + (int64_t)op->h)
+			inside = op->add;
+	}
+	return inside;
+}
+
+static WlSurface*
+pick_pointer_list_rev(WlSurface *list, int ox, int oy, int x, int y,
+	int *out_lx, int *out_ly)
+{
+	WlSurface *kids[64];
+	int n = 0, i;
+
+	for(WlSurface *c = list; c != NULL && n < 64; c = c->sub_next)
+		kids[n++] = c;
+	for(i = n - 1; i >= 0; i--){
+		WlSurface *c = kids[i];
+		WlSurface *hit = pick_pointer_surface(c, x - (ox + c->sub_x),
+			y - (oy + c->sub_y), out_lx, out_ly);
+		if(hit != NULL)
+			return hit;
+	}
+	return NULL;
+}
+
+static WlSurface*
+pick_pointer_surface(WlSurface *surf, int x, int y, int *out_lx, int *out_ly)
+{
+	int sc, sw, sh;
+	WlSurface *hit;
+
+	if(surf == NULL)
+		return NULL;
+	hit = pick_pointer_list_rev(surf->sub_above, 0, 0, x, y, out_lx, out_ly);
+	if(hit != NULL)
+		return hit;
+	sc = surf->scale > 0 ? surf->scale : 1;
+	sw = surf->pix_w / sc;
+	sh = surf->pix_h / sc;
+	if(x >= 0 && y >= 0 && x < sw && y < sh && surface_input_contains(surf, x, y)){
+		if(out_lx != NULL) *out_lx = x;
+		if(out_ly != NULL) *out_ly = y;
+		return surf;
+	}
+	return pick_pointer_list_rev(surf->sub_below, 0, 0, x, y, out_lx, out_ly);
+}
+
+static int subsurface_apply_cached(WlSurface *surf, int *armed_frames);
+static void subsurface_flush_desync_tree(WlSurface *surf, int *armed_frames);
+static void cached_buf_clear(WlSurface *surf);
+static void frame_cb_free_list(WlFrameCb **list);
+
+static void
+subsurface_destroy_cb(struct wl_resource *res)
+{
+	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(res);
+	WlSurface *root;
+
+	if(surf == NULL || surf->subsurface_res != res)
+		return;
+	root = surface_root(surf);
+	surf->subsurface_res = NULL;
+	sub_detach_from_parent(surf);
+	if(surf->cached_buf != NULL){
+		struct wl_resource *old = surf->cached_buf;
+		cached_buf_clear(surf);
+		wl_buffer_send_release(old);
+	}
+	surf->cached_buf_set = 0;
+	surf->has_cached_state = 0;
+	frame_cb_free_list(&surf->cached_frame_cbs);
+	free(surf->cached_input_ops);
+	surf->cached_input_ops = NULL;
+	surf->n_cached_input_ops = 0;
+	surf->cached_input_set = 0;
+	if(root != NULL && root != surf && root->slot != NULL
+	&& root == slot_top_surface(root->slot))
+		composite_slot(root->slot, root);
+}
+
+static void
+subsurface_destroy(struct wl_client *c, struct wl_resource *r)
+{ (void)c; wl_resource_destroy(r); }
+
+static void
+subsurface_set_position(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y)
+{
+	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(r);
+	(void)c;
+	if(surf == NULL)
+		return;
+	surf->pending_sub_x = x;
+	surf->pending_sub_y = y;
+	surf->pending_sub_pos = 1;
+}
+
+static void
+subsurface_place(struct wl_resource *r, struct wl_resource *sib_res, int dir)
+{
+	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(r);
+	WlSurface *sib = sib_res ? (WlSurface*)wl_resource_get_user_data(sib_res) : NULL;
+
+	if(surf == NULL || surf->sub_parent == NULL)
+		return;
+	if(sib == NULL || (sib != surf->sub_parent && sib->sub_parent != surf->sub_parent)){
+		wl_resource_post_error(r, WL_SUBSURFACE_ERROR_BAD_SURFACE,
+			"sibling is not parent or sibling subsurface");
+		return;
+	}
+	surf->pending_sub_sibling = sib;
+	surf->pending_sub_place = dir;
+}
+
+static void
+subsurface_place_above(struct wl_client *c, struct wl_resource *r, struct wl_resource *sib)
+{ (void)c; subsurface_place(r, sib, 1); }
+
+static void
+subsurface_place_below(struct wl_client *c, struct wl_resource *r, struct wl_resource *sib)
+{ (void)c; subsurface_place(r, sib, -1); }
+
+static void
+subsurface_set_sync(struct wl_client *c, struct wl_resource *r)
+{
+	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(r);
+	(void)c;
+	if(surf != NULL)
+		surf->sub_sync = 1;
+}
+
+static void
+subsurface_set_desync(struct wl_client *c, struct wl_resource *r)
+{
+	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(r);
+	(void)c;
+	if(surf == NULL)
+		return;
+	surf->sub_sync = 0;
+	if(!surface_is_effectively_sync(surf)){
+		int armed = 0;
+		WlSurface *root = surface_root(surf);
+
+		if(surf->has_cached_state){
+			if(subsurface_apply_cached(surf, &armed)
+			&& root != NULL && root->slot != NULL
+			&& root == slot_top_surface(root->slot))
+				composite_slot(root->slot, root);
+		}
+		/* New descendants becoming effectively-desync must flush too */
+		subsurface_flush_desync_tree(surf, &armed);
+		if(armed)
+			arm_frame_timer();
+	}
+}
+
+static const struct wl_subsurface_interface subsurface_impl = {
+	subsurface_destroy,
+	subsurface_set_position,
+	subsurface_place_above,
+	subsurface_place_below,
+	subsurface_set_sync,
+	subsurface_set_desync
+};
+
+static void
+subcompositor_destroy(struct wl_client *c, struct wl_resource *r)
+{ (void)c; wl_resource_destroy(r); }
+
+static void
+subcompositor_get_subsurface(struct wl_client *client, struct wl_resource *res,
+	uint32_t id, struct wl_resource *surface_res, struct wl_resource *parent_res)
+{
+	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(surface_res);
+	WlSurface *parent = (WlSurface*)wl_resource_get_user_data(parent_res);
+	struct wl_resource *sres;
+
+	if(surf == NULL || parent == NULL || surf == parent
+	|| surf->subsurface_res != NULL || surface_is_descendant_or_self(parent, surf)){
+		wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE,
+			"invalid subsurface or parent");
+		return;
+	}
+	sres = wl_resource_create(client, &wl_subsurface_interface,
+		wl_resource_get_version(res), id);
+	if(sres == NULL){
+		wl_client_post_no_memory(client);
+		return;
+	}
+	surf->subsurface_res = sres;
+	surf->sub_parent = parent;
+	surf->sub_sync = 1;
+	surf->sub_in_above = 1;
+	sub_list_append(&parent->sub_above, surf);
+	wl_resource_set_implementation(sres, &subsurface_impl, surf, subsurface_destroy_cb);
+}
+
+static const struct wl_subcompositor_interface subcompositor_impl = {
+	subcompositor_destroy,
+	subcompositor_get_subsurface
+};
+
+static void
+bind_subcompositor(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+	struct wl_resource *res;
+	(void)data;
+	if(version > 1)
+		version = 1;
+	res = wl_resource_create(client, &wl_subcompositor_interface, version, id);
+	if(res != NULL)
+		wl_resource_set_implementation(res, &subcompositor_impl, NULL, NULL);
+}
 
 /* ---------- wl_surface ---------- */
 
@@ -2915,8 +3479,7 @@ match_slot_for_client(struct wl_client *client)
 				same_client = s;
 			continue;
 		}
-		if((s->xwl_pid > 0 && is_pid_descendant(cpid, s->xwl_pid))
-		|| (s->pid > 0 && is_pid_descendant(cpid, s->pid))){
+		if(pid_matches_slot(cpid, s)){
 			pthread_mutex_unlock(&slot_mu);
 			return s;
 		}
@@ -2998,14 +3561,341 @@ publish_surface_to_slot(WlSlot *slot, WlSurface *surf,
 	notify_acme();
 }
 
+static inline uint32_t
+blend_premul_over(uint32_t dst, uint32_t src)
+{
+	uint32_t a = src >> 24;
+	if(a == 255u)
+		return src | 0xFF000000u;
+	if(a == 0u)
+		return dst;
+	{
+		uint32_t inv = 255u - a;
+		uint32_t sr = (src >> 16) & 0xFFu;
+		uint32_t sg = (src >> 8) & 0xFFu;
+		uint32_t sb = src & 0xFFu;
+		uint32_t dr = (dst >> 16) & 0xFFu;
+		uint32_t dg = (dst >> 8) & 0xFFu;
+		uint32_t db = dst & 0xFFu;
+		uint32_t r = sr + ((dr * inv + 127u) / 255u);
+		uint32_t g = sg + ((dg * inv + 127u) / 255u);
+		uint32_t b = sb + ((db * inv + 127u) / 255u);
+		if(r > 255u) r = 255u;
+		if(g > 255u) g = 255u;
+		if(b > 255u) b = 255u;
+		return 0xFF000000u | (r << 16) | (g << 8) | b;
+	}
+}
+
 static void
-copy_shm_to_slot(WlSurface *surf, struct wl_shm_buffer *shm,
-	int dx0, int dy0, int dx1, int dy1, int full)
+sub_tree_bounds(WlSurface *surf, int ox, int oy, int *maxw, int *maxh)
+{
+	int sc;
+	if(surf == NULL)
+		return;
+	sc = surf->scale > 0 ? surf->scale : 1;
+	if(surf->pixels != NULL && surf->pix_w > 0 && surf->pix_h > 0){
+		if(ox + surf->pix_w > *maxw) *maxw = ox + surf->pix_w;
+		if(oy + surf->pix_h > *maxh) *maxh = oy + surf->pix_h;
+	}
+	for(WlSurface *c = surf->sub_below; c != NULL; c = c->sub_next)
+		sub_tree_bounds(c, ox + c->sub_x * sc, oy + c->sub_y * sc, maxw, maxh);
+	for(WlSurface *c = surf->sub_above; c != NULL; c = c->sub_next)
+		sub_tree_bounds(c, ox + c->sub_x * sc, oy + c->sub_y * sc, maxw, maxh);
+}
+
+static void
+composite_surface_rec(uint32_t *dst, int cw, int ch, WlSurface *surf, int ox, int oy)
+{
+	int sc;
+	if(surf == NULL)
+		return;
+	sc = surf->scale > 0 ? surf->scale : 1;
+
+	for(WlSurface *c = surf->sub_below; c != NULL; c = c->sub_next)
+		composite_surface_rec(dst, cw, ch, c, ox + c->sub_x * sc, oy + c->sub_y * sc);
+
+	if(surf->pixels != NULL && surf->pix_w > 0 && surf->pix_h > 0){
+		int x0 = ox < 0 ? 0 : ox;
+		int y0 = oy < 0 ? 0 : oy;
+		int x1 = ox + surf->pix_w > cw ? cw : ox + surf->pix_w;
+		int y1 = oy + surf->pix_h > ch ? ch : oy + surf->pix_h;
+		if(x0 < x1 && y0 < y1){
+			int len = x1 - x0;
+			for(int y = y0; y < y1; y++){
+				const uint32_t *srow = (const uint32_t*)surf->pixels
+					+ (size_t)(y - oy) * (size_t)surf->pix_w + (size_t)(x0 - ox);
+				uint32_t *drow = dst + (size_t)y * (size_t)cw + (size_t)x0;
+				if(!surf->pix_has_alpha){
+					memcpy(drow, srow, (size_t)len * sizeof(uint32_t));
+				}else{
+					for(int i = 0; i < len; i++)
+						drow[i] = blend_premul_over(drow[i], srow[i]);
+				}
+			}
+		}
+	}
+
+	for(WlSurface *c = surf->sub_above; c != NULL; c = c->sub_next)
+		composite_surface_rec(dst, cw, ch, c, ox + c->sub_x * sc, oy + c->sub_y * sc);
+}
+
+static int
+surface_needs_composite(WlSurface *root)
+{
+	int sc;
+
+	if(root == NULL)
+		return 0;
+	if(root->sub_below != NULL || root->sub_above != NULL || root->pix_has_alpha)
+		return 1;
+	if(root->geom_set){
+		sc = root->scale > 0 ? root->scale : 1;
+		if(root->geom_x != 0 || root->geom_y != 0
+		|| root->geom_w * sc != root->pix_w
+		|| root->geom_h * sc != root->pix_h)
+			return 1;
+	}
+	return 0;
+}
+
+/* Logical placement of a stacked popup within the slot image, honouring
+ * the positioner snapshot captured at get_popup(): the anchor selects a
+ * point on the anchor rect, gravity which popup edge hugs that point,
+ * then positioner offset, finally clamped to stay on the pane. */
+static void
+popup_place_logical(WlSurface *pop, int slot_lw, int slot_lh, int *plx, int *ply)
+{
+	int w = pop->pop_w, h = pop->pop_h;
+	int ax, ay, x, y;
+
+	if(w <= 0 || h <= 0){
+		int s = pop->scale > 0 ? pop->scale : 1;
+
+		w = pop->pix_w / s;
+		h = pop->pix_h / s;
+	}
+	if(w <= 0 || h <= 0){
+		if(plx != NULL) *plx = 0;
+		if(ply != NULL) *ply = 0;
+		return;
+	}
+	switch(pop->pop_anchor){
+	case XDG_POSITIONER_ANCHOR_LEFT:
+	case XDG_POSITIONER_ANCHOR_TOP_LEFT:
+	case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT:
+		ax = pop->pop_anchor_x;
+		break;
+	case XDG_POSITIONER_ANCHOR_RIGHT:
+	case XDG_POSITIONER_ANCHOR_TOP_RIGHT:
+	case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT:
+		ax = pop->pop_anchor_x + pop->pop_anchor_w;
+		break;
+	default:
+		ax = pop->pop_anchor_x + pop->pop_anchor_w / 2;
+		break;
+	}
+	switch(pop->pop_anchor){
+	case XDG_POSITIONER_ANCHOR_TOP:
+	case XDG_POSITIONER_ANCHOR_TOP_LEFT:
+	case XDG_POSITIONER_ANCHOR_TOP_RIGHT:
+		ay = pop->pop_anchor_y;
+		break;
+	case XDG_POSITIONER_ANCHOR_BOTTOM:
+	case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT:
+	case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT:
+		ay = pop->pop_anchor_y + pop->pop_anchor_h;
+		break;
+	default:
+		ay = pop->pop_anchor_y + pop->pop_anchor_h / 2;
+		break;
+	}
+	switch(pop->pop_gravity){
+	case XDG_POSITIONER_GRAVITY_LEFT:
+	case XDG_POSITIONER_GRAVITY_TOP_LEFT:
+	case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT:
+		x = ax - w;
+		break;
+	case XDG_POSITIONER_GRAVITY_RIGHT:
+	case XDG_POSITIONER_GRAVITY_TOP_RIGHT:
+	case XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT:
+		x = ax;
+		break;
+	default:
+		x = ax - w / 2;
+		break;
+	}
+	switch(pop->pop_gravity){
+	case XDG_POSITIONER_GRAVITY_TOP:
+	case XDG_POSITIONER_GRAVITY_TOP_LEFT:
+	case XDG_POSITIONER_GRAVITY_TOP_RIGHT:
+		y = ay - h;
+		break;
+	case XDG_POSITIONER_GRAVITY_BOTTOM:
+	case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT:
+	case XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT:
+		y = ay;
+		break;
+	default:
+		y = ay - h / 2;
+		break;
+	}
+	x += pop->pop_off_x;
+	y += pop->pop_off_y;
+	if(x < 0)
+		x = 0;
+	if(y < 0)
+		y = 0;
+	if(slot_lw > w && x > slot_lw - w)
+		x = slot_lw - w;
+	if(slot_lh > h && y > slot_lh - h)
+		y = slot_lh - h;
+	if(plx != NULL) *plx = x;
+	if(ply != NULL) *ply = y;
+}
+
+/* Buffer-space origin of a stacked member's tree inside the slot image.
+ * The base layer honours its window geometry (pane(0,0) ==
+ * surface(geom_x, geom_y)); popup layers sit at their computed
+ * placement.  This SINGLE helper serves both the compositor and
+ * pointer hit-testing so the two can never disagree. */
+static void
+slot_layer_origin(WlSlot *sl, WlSurface *m, int *ox, int *oy)
+{
+	WlSurface *base;
+	int sc, gx, gy;
+
+	gx = gy = 0;
+	if(ox != NULL) *ox = 0;
+	if(oy != NULL) *oy = 0;
+	if(sl == NULL || m == NULL || sl->nsurfaces <= 0)
+		return;
+	base = sl->surfaces[0];
+	sc = (base != NULL && base->scale > 0) ? base->scale : 1;
+	gx = m->geom_set ? m->geom_x : 0;
+	gy = m->geom_set ? m->geom_y : 0;
+	if(base == m){
+		if(ox != NULL) *ox = -gx * sc;
+		if(oy != NULL) *oy = -gy * sc;
+	}else{
+		int lw = sl->w > 0 ? sl->w : 800;
+		int lh = sl->h > 0 ? sl->h : 600;
+		int lx, ly;
+
+		popup_place_logical(m, lw, lh, &lx, &ly);
+		if(ox != NULL) *ox = (lx - gx) * sc;
+		if(oy != NULL) *oy = (ly - gy) * sc;
+	}
+	m->stk_x = (ox != NULL) ? *ox : m->stk_x;
+	m->stk_y = (oy != NULL) ? *oy : m->stk_y;
+}
+
+static void
+composite_slot(WlSlot *slot, WlSurface *root)
+{
+	int sc, cw, ch, need;
+	WlSurface *base;
+	int nlay, i;
+
+	if(slot == NULL || root == NULL)
+		return;
+	base = (slot->nsurfaces > 0 && slot->surfaces[0] != NULL)
+		? slot->surfaces[0] : root;
+	sc = base->scale > 0 ? base->scale : 1;
+	if(base->geom_set && base->geom_w > 0 && base->geom_h > 0){
+		cw = base->geom_w * sc;
+		ch = base->geom_h * sc;
+	}else{
+		cw = base->pix_w;
+		ch = base->pix_h;
+		if(cw <= 1 || ch <= 1){
+			int bw = 0, bh = 0;
+
+			sub_tree_bounds(base, 0, 0, &bw, &bh);
+			if(bw > cw) cw = bw;
+			if(bh > ch) ch = bh;
+		}
+	}
+	if(cw <= 0 || ch <= 0)
+		return;
+	need = cw * ch * 4;
+	pthread_mutex_lock(&slot->pix_mu);
+	if(need > slot->pix_cap){
+		unsigned char *nb = (unsigned char*)realloc(slot->pixels, (size_t)need);
+		if(nb == NULL){
+			pthread_mutex_unlock(&slot->pix_mu);
+			return;
+		}
+		slot->pixels = nb;
+		slot->pix_cap = need;
+	}
+	slot->pix_w = cw;
+	slot->pix_h = ch;
+	nlay = 0;
+	if(wl_debug)
+		fprintf(stderr,
+			"foreign-wl: composite slot=%p buf=(%d,%d) scale=%d"
+			" geom=(%d,%d,%d,%d) bufsz=(%d,%d) sub=(%d,%d) trig=%p\n",
+			(void*)slot, cw, ch, sc,
+			base->geom_set ? base->geom_x : 0,
+			base->geom_set ? base->geom_y : 0,
+			base->geom_set ? base->geom_w : 0,
+			base->geom_set ? base->geom_h : 0,
+			base->pix_w, base->pix_h,
+			base->sub_below != NULL, base->sub_above != NULL,
+			(void*)root);
+	{
+		uint32_t *dst = (uint32_t*)slot->pixels;
+		size_t npix = (size_t)cw * (size_t)ch;
+
+		for(size_t k = 0; k < npix; k++)
+			dst[k] = 0xFF000000u;
+		/* Paint the ENTIRE stack bottom-up: base tree first, then any
+		 * mapped popups blended over it at their placed origins.  A
+		 * popup-triggered recomposite must never REPLACE the window
+		 * image (that turned the pane black with a lone menu box). */
+		for(i = 0; i < slot->nsurfaces; i++){
+			WlSurface *m = slot->surfaces[i];
+			int mox = 0, moy = 0;
+
+			if(m == NULL || !m->mapped || (m->pix_w <= 0 &&
+			!(m->geom_set && m->geom_w > 0)))
+				continue;
+			slot_layer_origin(slot, m, &mox, &moy);
+			if(i > 0 && wl_debug)
+				fprintf(stderr,
+					"foreign-wl: popup paint surf=%p at=(%d,%d)"
+					" sz=(%d,%d)\n",
+					(void*)m, mox, moy,
+					m->geom_set ? m->geom_w : m->pix_w,
+					m->geom_set ? m->geom_h : m->pix_h);
+			composite_surface_rec(dst, cw, ch, m, mox, moy);
+			nlay++;
+		}
+		if(nlay == 0)
+			composite_surface_rec(dst, cw, ch, root, 0, 0);
+	}
+	slot->dirty_x0 = 0;
+	slot->dirty_y0 = 0;
+	slot->dirty_x1 = cw;
+	slot->dirty_y1 = ch;
+	slot->dirty = 1;
+	pthread_mutex_unlock(&slot->pix_mu);
+	notify_acme();
+}
+
+/* Copies shm buffer into surf->pixels (preserving premul alpha for
+ * ARGB8888, forcing opaque for XRGB8888).  Returns 1 if changed. */
+static int
+copy_shm_to_surface(WlSurface *surf, struct wl_shm_buffer *shm,
+	int dx0, int dy0, int dx1, int dy1, int full,
+	int *out_resized, int *out_x0, int *out_y0, int *out_x1, int *out_y1)
 {
 	int w, h, stride, y, need, resized;
 	int rx0, ry0, rx1, ry1;
 	int minx, miny, maxx, maxy;
 	uint32_t fmt;
+	int has_alpha;
 	const unsigned char *src;
 
 	w = wl_shm_buffer_get_width(shm);
@@ -3013,20 +3903,22 @@ copy_shm_to_slot(WlSurface *surf, struct wl_shm_buffer *shm,
 	stride = wl_shm_buffer_get_stride(shm);
 	fmt = wl_shm_buffer_get_format(shm);
 	if(w <= 0 || h <= 0 || stride < w * 4)
-		return;
+		return 0;
 	if(fmt != WL_SHM_FORMAT_XRGB8888 && fmt != WL_SHM_FORMAT_ARGB8888)
-		return;
+		return 0;
+	has_alpha = (fmt == WL_SHM_FORMAT_ARGB8888);
 
 	need = w * h * 4;
 	wl_shm_buffer_begin_access(shm);
 	src = (const unsigned char*)wl_shm_buffer_get_data(shm);
 
-	resized = (surf->pixels == NULL || surf->pix_w != w || surf->pix_h != h);
+	resized = (surf->pixels == NULL || surf->pix_w != w || surf->pix_h != h
+		|| surf->pix_has_alpha != has_alpha);
 	if(need > surf->pix_cap){
 		unsigned char *nb = (unsigned char*)realloc(surf->pixels, (size_t)need);
 		if(nb == NULL){
 			wl_shm_buffer_end_access(shm);
-			return;
+			return 0;
 		}
 		surf->pixels = nb;
 		surf->pix_cap = need;
@@ -3041,7 +3933,7 @@ copy_shm_to_slot(WlSurface *surf, struct wl_shm_buffer *shm,
 		ry1 = dy1 > h ? h : dy1;
 		if(rx0 >= rx1 || ry0 >= ry1){
 			wl_shm_buffer_end_access(shm);
-			return;
+			return 0;
 		}
 	}
 
@@ -3050,12 +3942,16 @@ copy_shm_to_slot(WlSurface *surf, struct wl_shm_buffer *shm,
 		const uint32_t *srow = (const uint32_t*)(src + (size_t)y * stride);
 		uint32_t *drow = (uint32_t*)(surf->pixels + (size_t)y * w * 4);
 		if(resized){
-			for(int x = 0; x < w; x++)
-				drow[x] = srow[x] | 0xFF000000u;
+			if(has_alpha)
+				memcpy(drow, srow, (size_t)w * sizeof(uint32_t));
+			else
+				for(int x = 0; x < w; x++)
+					drow[x] = srow[x] | 0xFF000000u;
+			minx = 0; miny = 0; maxx = w; maxy = h;
 		}else{
 			int row_hit = 0;
 			for(int x = rx0; x < rx1; x++){
-				uint32_t px = srow[x] | 0xFF000000u;
+				uint32_t px = has_alpha ? srow[x] : (srow[x] | 0xFF000000u);
 				if(drow[x] != px){
 					drow[x] = px;
 					if(x < minx) minx = x;
@@ -3073,15 +3969,16 @@ copy_shm_to_slot(WlSurface *surf, struct wl_shm_buffer *shm,
 	if(resized){
 		surf->pix_w = w;
 		surf->pix_h = h;
+		surf->pix_has_alpha = has_alpha;
 	}
 	wl_shm_buffer_end_access(shm);
 
-	if(surf->slot == NULL || surf != slot_top_surface(surf->slot))
-		return;
-	if(resized)
-		publish_surface_to_slot(surf->slot, surf, 0, 0, w, h, 1);
-	else if(minx < maxx && miny < maxy)
-		publish_surface_to_slot(surf->slot, surf, minx, miny, maxx, maxy, 0);
+	if(out_resized) *out_resized = resized;
+	if(out_x0) *out_x0 = minx;
+	if(out_y0) *out_y0 = miny;
+	if(out_x1) *out_x1 = maxx;
+	if(out_y1) *out_y1 = maxy;
+	return resized || (minx < maxx && miny < maxy);
 }
 
 static void
@@ -3102,6 +3999,51 @@ pending_buf_destroy_cb(struct wl_listener *listener, void *data)
 	surf->pending_buf = NULL;
 	surf->pending_buf_set = 0;
 }
+static void
+cached_buf_clear(WlSurface *surf)
+{
+	if(surf->cached_buf != NULL){
+		wl_list_remove(&surf->cached_buf_listener.link);
+		surf->cached_buf = NULL;
+	}
+}
+
+static void
+cached_buf_destroy_cb(struct wl_listener *listener, void *data)
+{
+	WlSurface *surf = wl_container_of(listener, surf, cached_buf_listener);
+	(void)data;
+	wl_list_remove(&surf->cached_buf_listener.link);
+	surf->cached_buf = NULL;
+	surf->cached_buf_set = 0;
+}
+
+static void
+frame_cb_append_list(WlFrameCb **dst, WlFrameCb **src)
+{
+	WlFrameCb **tail;
+	if(*src == NULL)
+		return;
+	tail = dst;
+	while(*tail != NULL)
+		tail = &(*tail)->next;
+	*tail = *src;
+	*src = NULL;
+}
+
+static void
+frame_cb_free_list(WlFrameCb **list)
+{
+	WlFrameCb *cb = *list;
+	*list = NULL;
+	while(cb != NULL){
+		WlFrameCb *next = cb->next;
+		if(cb->res != NULL)
+			wl_resource_set_user_data(cb->res, NULL);
+		free(cb);
+		cb = next;
+	}
+}
 
 static void
 frame_cb_destroy_cb(struct wl_resource *res)
@@ -3119,12 +4061,37 @@ surface_destroy_cb(struct wl_resource *res)
 {
 	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(res);
 	WlSurface **pp;
-	WlFrameCb *cb;
+	WlSurface *root;
 	WlSeatRes *pr;
 
 	if(surf == NULL)
 		return;
+	root = surface_root(surf);
 	pending_buf_clear(surf);
+	if(surf->cached_buf != NULL){
+		struct wl_resource *old = surf->cached_buf;
+		cached_buf_clear(surf);
+		wl_buffer_send_release(old);
+	}
+	if(surf->subsurface_res != NULL){
+		wl_resource_set_user_data(surf->subsurface_res, NULL);
+		surf->subsurface_res = NULL;
+	}
+	sub_detach_from_parent(surf);
+	while(surf->sub_below != NULL){
+		WlSurface *c = surf->sub_below;
+		surf->sub_below = c->sub_next;
+		c->sub_parent = NULL;
+		c->sub_next = NULL;
+		c->sub_in_above = 0;
+	}
+	while(surf->sub_above != NULL){
+		WlSurface *c = surf->sub_above;
+		surf->sub_above = c->sub_next;
+		c->sub_parent = NULL;
+		c->sub_next = NULL;
+		c->sub_in_above = 0;
+	}
 	if(surf->xdg_toplevel != NULL){
 		wl_resource_set_user_data(surf->xdg_toplevel, NULL);
 		surf->xdg_toplevel = NULL;
@@ -3158,9 +4125,14 @@ surface_destroy_cb(struct wl_resource *res)
 	free(surf->app_id);
 	surf->title = NULL;
 	surf->app_id = NULL;
-	for(WlSurface *s = wl_surfaces; s != NULL; s = s->next)
+	for(WlSurface *s = wl_surfaces; s != NULL; s = s->next){
 		if(s->tl_parent == surf)
 			s->tl_parent = NULL;
+		if(s->pending_sub_sibling == surf){
+			s->pending_sub_sibling = NULL;
+			s->pending_sub_place = 0;
+		}
+	}
 	for(pr = wl_pointers; pr != NULL; pr = pr->next){
 		if(pr->entered_surf == res)
 			pr->entered_surf = NULL;
@@ -3173,15 +4145,16 @@ surface_destroy_cb(struct wl_resource *res)
 	}
 	if(surf->slot != NULL)
 		slot_detach_surface(surf);
+	if(root != NULL && root != surf && root->slot != NULL
+	&& root == slot_top_surface(root->slot))
+		composite_slot(root->slot, root);
+	free(surf->input_ops);
+	free(surf->pending_input_ops);
+	free(surf->cached_input_ops);
 	free(surf->pixels);
-	cb = surf->frame_cbs;
-	while(cb != NULL){
-		WlFrameCb *next = cb->next;
-		if(cb->res != NULL)
-			wl_resource_set_user_data(cb->res, NULL);
-		free(cb);
-		cb = next;
-	}
+	frame_cb_free_list(&surf->frame_cbs);
+	frame_cb_free_list(&surf->pending_frame_cbs);
+	frame_cb_free_list(&surf->cached_frame_cbs);
 	free(surf);
 }
 
@@ -3236,15 +4209,45 @@ surface_frame(struct wl_client *c, struct wl_resource *r, uint32_t id)
 		return;
 	}
 	node->res = cbres;
-	node->next = surf->frame_cbs;
-	surf->frame_cbs = node;
+	node->next = surf->pending_frame_cbs;
+	surf->pending_frame_cbs = node;
 	wl_resource_set_implementation(cbres, NULL, node, frame_cb_destroy_cb);
 }
 
 static void surface_set_opaque(struct wl_client *c, struct wl_resource *r, struct wl_resource *reg)
 { (void)c; (void)r; (void)reg; }
-static void surface_set_input(struct wl_client *c, struct wl_resource *r, struct wl_resource *reg)
-{ (void)c; (void)r; (void)reg; }
+static void
+surface_set_input_region(struct wl_client *c, struct wl_resource *r,
+	struct wl_resource *region_res)
+{
+	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(r);
+	(void)c;
+	if(surf == NULL)
+		return;
+	/* Snapshot immediately: Firefox destroys the wl_region right
+	 * after this call, before committing. */
+	free(surf->pending_input_ops);
+	surf->pending_input_ops = NULL;
+	surf->pending_ninput_ops = 0;
+	surf->pending_input_dirty = 1;
+	if(region_res == NULL){
+		surf->pending_input_set = 0;	/* infinite */
+		return;
+	}
+	surf->pending_input_set = 1;
+	{
+		WlRegion *reg = (WlRegion*)wl_resource_get_user_data(region_res);
+		if(reg != NULL && reg->nops > 0){
+			surf->pending_input_ops = (WlRegionOp*)malloc(
+				(size_t)reg->nops * sizeof(*surf->pending_input_ops));
+			if(surf->pending_input_ops != NULL){
+				memcpy(surf->pending_input_ops, reg->ops,
+					(size_t)reg->nops * sizeof(*surf->pending_input_ops));
+				surf->pending_ninput_ops = reg->nops;
+			}
+		}
+	}
+}
 
 /* ---------- toplevel adoption ---------- */
 
@@ -3313,10 +4316,10 @@ alloc_adopted_slot(WlSurface *surf, pid_t cpid)
 
 /*
  * Attach an xdg_toplevel surface to an Embed window.  Order of
- * preference: explicit child/modal dialogs stay stacked in their
- * parent's pane; a pre-allocated empty Embed slot matching the client's
- * pid adopts it; otherwise the surface either joins another window of
- * the same client or gets a fresh auto-adopted window queued for Acme.
+ * preference: explicit child/modal dialogs (set_parent) allocate their
+ * own auto-adopted Acme panes; a pre-allocated empty Embed slot matching
+ * the client's pid/pgrp adopts it; otherwise the surface gets a fresh
+ * auto-adopted window queued for Acme.
  */
 static void
 bind_toplevel_surface(WlSurface *surf)
@@ -3331,11 +4334,10 @@ bind_toplevel_surface(WlSurface *surf)
 	client = wl_resource_get_client(surf->res);
 	wl_client_get_credentials(client, &cpid, NULL, NULL);
 
-	/* 1. Explicit child/modal dialogs (set_parent) stay stacked in parent's pane */
-	if(surf->tl_parent != NULL && surf->tl_parent->slot != NULL
-	&& !__atomic_load_n(&surf->tl_parent->slot->destroying, __ATOMIC_ACQUIRE)
-	&& surf->tl_parent->slot->nsurfaces < 8){
-		slot = surf->tl_parent->slot;
+	/* 1. Child/modal dialogs get their own auto-adopted Acme pane */
+	if(surf->tl_parent != NULL){
+		slot = alloc_adopted_slot(surf, cpid);
+		is_new = (slot != NULL);
 	}
 
 	/* 2. Match a pre-allocated empty Embed slot, or create a new Embed window */
@@ -3345,16 +4347,21 @@ bind_toplevel_surface(WlSurface *surf)
 			if(s->destroying)
 				continue;
 			if(s->nsurfaces == 0){
-				if((s->xwl_pid > 0 && is_pid_descendant(cpid, s->xwl_pid))
-				|| (s->pid > 0 && is_pid_descendant(cpid, s->pid))){
+				if(pid_matches_slot(cpid, s)){
 					empty_pid = s;
 					break;
 				}
-				if(empty_any == NULL && !s->auto_adopted && !s->xwl_active && !s->ever_mapped)
+				/* A virgin pre-allocated Embed, or one whose app is
+				 * STILL RUNNING (wl_status_fd >= 0) after handing off:
+				 * the incoming main window must adopt it rather than
+				 * spawning an auto-adopted duplicate beside a blank
+				 * original pane. */
+				if(empty_any == NULL && !s->auto_adopted && !s->xwl_active
+				&& (!s->ever_mapped || s->wl_status_fd >= 0))
 					empty_any = s;
 			}else{
 				if(wl_resource_get_client(s->surfaces[0]->res) == client
-				|| (s->pid > 0 && is_pid_descendant(cpid, s->pid)))
+				|| pid_matches_slot(cpid, s))
 					from_bound_app = 1;
 			}
 		}
@@ -3419,11 +4426,152 @@ bind_toplevel_surface(WlSurface *surf)
 			(int)slot->pid, (int)cpid, slot->w, slot->h, slot->nsurfaces);
 }
 
+/* Adopt a freshly-committed pending input region (ops ownership
+ * transfers); 'set' false means infinite/full-surface input. */
+static void
+apply_input_region_state(WlSurface *surf, int set,
+	WlRegionOp **ops_src, int *nops_src)
+{
+	free(surf->input_ops);
+	surf->input_ops = NULL;
+	surf->ninput_ops = 0;
+	if(!set){
+		surf->input_region_set = 0;
+		free(*ops_src);
+		*ops_src = NULL;
+		*nops_src = 0;
+		return;
+	}
+	surf->input_region_set = 1;
+	surf->input_ops = *ops_src;
+	surf->ninput_ops = *nops_src;
+	*ops_src = NULL;
+	*nops_src = 0;
+}
+
+static int subsurface_apply_parent_commit(WlSurface *parent, int *armed_frames);
+
+static int
+subsurface_apply_cached(WlSurface *surf, int *armed_frames)
+{
+	int changed = 0;
+
+	if(surf == NULL)
+		return 0;
+	if(surf->has_cached_state){
+		surf->has_cached_state = 0;
+		if(surf->cached_input_set){
+			apply_input_region_state(surf, surf->cached_input_set,
+				&surf->cached_input_ops, &surf->n_cached_input_ops);
+			surf->cached_input_set = 0;
+		}
+		if(surf->cached_buf_set){
+			struct wl_resource *buf = surf->cached_buf;
+			cached_buf_clear(surf);
+			surf->cached_buf_set = 0;
+			if(buf != NULL){
+				struct wl_shm_buffer *shm = wl_shm_buffer_get(buf);
+				if(shm != NULL){
+					if(copy_shm_to_surface(surf, shm,
+						surf->cached_dmg_x0, surf->cached_dmg_y0,
+						surf->cached_dmg_x1, surf->cached_dmg_y1,
+						surf->cached_dmg_full,
+						NULL, NULL, NULL, NULL, NULL))
+						changed = 1;
+					surf->mapped = 1;
+				}
+				wl_buffer_send_release(buf);
+			}else{
+				if(surf->pix_w > 0 || surf->pix_h > 0)
+					changed = 1;
+				surf->pix_w = 0;
+				surf->pix_h = 0;
+				surf->mapped = 0;
+			}
+		}
+		surf->cached_dmg_x0 = 0x7fffffff;
+		surf->cached_dmg_y0 = 0x7fffffff;
+		surf->cached_dmg_x1 = 0;
+		surf->cached_dmg_y1 = 0;
+		surf->cached_dmg_full = 0;
+		if(surf->cached_frame_cbs != NULL){
+			frame_cb_append_list(&surf->frame_cbs, &surf->cached_frame_cbs);
+			if(armed_frames != NULL)
+				*armed_frames = 1;
+		}
+	}
+	return changed;
+}
+
+/* Flush any newly-effectively-desync descendants: a desync child of a
+ * node that just became desync must not stay blocked on cached state */
+static void
+subsurface_flush_desync_tree(WlSurface *surf, int *armed_frames)
+{
+	int i;
+	WlSurface *kids[64];
+	int nkids = 0;
+
+	if(surf == NULL)
+		return;
+	for(WlSurface *c = surf->sub_below; c != NULL && nkids < 64; c = c->sub_next)
+		kids[nkids++] = c;
+	for(WlSurface *c = surf->sub_above; c != NULL && nkids < 64; c = c->sub_next)
+		kids[nkids++] = c;
+
+	for(i = 0; i < nkids; i++){
+		WlSurface *c = kids[i];
+
+		if(!surface_is_effectively_sync(c) && subsurface_apply_cached(c, armed_frames)){
+			WlSurface *root = surface_root(c);
+			if(root != NULL && root->slot != NULL
+			&& root == slot_top_surface(root->slot))
+				composite_slot(root->slot, root);
+		}
+		subsurface_flush_desync_tree(c, armed_frames);
+	}
+}
+
+static int
+subsurface_apply_parent_commit(WlSurface *parent, int *armed_frames)
+{
+	WlSurface *kids[64];
+	int nkids = 0, i, changed = 0;
+
+	for(WlSurface *c = parent->sub_below; c != NULL && nkids < 64; c = c->sub_next)
+		kids[nkids++] = c;
+	for(WlSurface *c = parent->sub_above; c != NULL && nkids < 64; c = c->sub_next)
+		kids[nkids++] = c;
+
+	for(i = 0; i < nkids; i++){
+		WlSurface *c = kids[i];
+		if(c->pending_sub_pos){
+			if(c->sub_x != c->pending_sub_x || c->sub_y != c->pending_sub_y)
+				changed = 1;
+			c->sub_x = c->pending_sub_x;
+			c->sub_y = c->pending_sub_y;
+			c->pending_sub_pos = 0;
+		}
+		if(c->pending_sub_place != 0){
+			sub_apply_place(parent, c);
+			changed = 1;
+		}
+		if(subsurface_apply_cached(c, armed_frames))
+			changed = 1;
+	}
+	return changed;
+}
+
 static void
 surface_commit(struct wl_client *c, struct wl_resource *r)
 {
 	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(r);
 	int dx0, dy0, dx1, dy1, full;
+	int null_attach = 0, pix_changed = 0, resized = 0;
+	int cx0 = 0, cy0 = 0, cx1 = 0, cy1 = 0;
+	int child_changed = 0, armed_frames = 0;
+	int detached = 0;
+	int geom_changed = 0;
 	(void)c;
 
 	if(surf == NULL)
@@ -3442,24 +4590,151 @@ surface_commit(struct wl_client *c, struct wl_resource *r)
 	surf->dmg_y1 = 0;
 	surf->dmg_full = 0;
 
+	if(surface_is_effectively_sync(surf)){
+		/* Cache state until the parent commits */
+		if(full)
+			surf->cached_dmg_full = 1;
+		else if(dx0 < dx1 && dy0 < dy1){
+			if(dx0 < surf->cached_dmg_x0) surf->cached_dmg_x0 = dx0;
+			if(dy0 < surf->cached_dmg_y0) surf->cached_dmg_y0 = dy0;
+			if(dx1 > surf->cached_dmg_x1) surf->cached_dmg_x1 = dx1;
+			if(dy1 > surf->cached_dmg_y1) surf->cached_dmg_y1 = dy1;
+		}
+		if(surf->pending_buf_set){
+			struct wl_resource *buf = surf->pending_buf;
+
+			pending_buf_clear(surf);
+			surf->pending_buf_set = 0;
+			if(surf->cached_buf != NULL && surf->cached_buf != buf){
+				struct wl_resource *old = surf->cached_buf;
+				cached_buf_clear(surf);
+				wl_buffer_send_release(old);
+			}else{
+				cached_buf_clear(surf);
+			}
+			surf->cached_buf = buf;
+			surf->cached_buf_set = 1;
+			if(buf != NULL){
+				surf->cached_buf_listener.notify = cached_buf_destroy_cb;
+				wl_resource_add_destroy_listener(buf, &surf->cached_buf_listener);
+			}
+		}
+		if(surf->pending_input_dirty){
+			free(surf->cached_input_ops);
+			surf->cached_input_ops = surf->pending_input_ops;
+			surf->n_cached_input_ops = surf->pending_ninput_ops;
+			surf->cached_input_set = surf->pending_input_set;
+			surf->pending_input_ops = NULL;
+			surf->pending_ninput_ops = 0;
+			surf->pending_input_dirty = 0;
+		}
+		frame_cb_append_list(&surf->cached_frame_cbs, &surf->pending_frame_cbs);
+		surf->has_cached_state = 1;
+		return;
+	}
+
+	if(surf->pending_geom_set){
+		if(!surf->geom_set
+		|| surf->geom_x != surf->pending_geom_x
+		|| surf->geom_y != surf->pending_geom_y
+		|| surf->geom_w != surf->pending_geom_w
+		|| surf->geom_h != surf->pending_geom_h)
+			geom_changed = 1;
+		surf->geom_set = 1;
+		surf->geom_x = surf->pending_geom_x;
+		surf->geom_y = surf->pending_geom_y;
+		surf->geom_w = surf->pending_geom_w;
+		surf->geom_h = surf->pending_geom_h;
+		surf->pending_geom_set = 0;
+	}
+
+	if(surf->pending_input_dirty){
+		apply_input_region_state(surf, surf->pending_input_set,
+			&surf->pending_input_ops, &surf->pending_ninput_ops);
+		surf->pending_input_dirty = 0;
+	}
+
 	if(surf->pending_buf_set){
 		struct wl_resource *buf = surf->pending_buf;
-		int null_attach;
+
 		pending_buf_clear(surf);
 		surf->pending_buf_set = 0;
 		null_attach = (buf == NULL);
 		if(buf != NULL){
 			struct wl_shm_buffer *shm = wl_shm_buffer_get(buf);
-			if(shm != NULL)
-				copy_shm_to_slot(surf, shm, dx0, dy0, dx1, dy1, full);
+			if(shm != NULL){
+				pix_changed = copy_shm_to_surface(surf, shm,
+					dx0, dy0, dx1, dy1, full,
+					&resized, &cx0, &cy0, &cx1, &cy1);
+				surf->mapped = 1;
+			}
 			wl_buffer_send_release(buf);
+		}else{
+			if(surf->pix_w > 0 || surf->pix_h > 0)
+				pix_changed = 1;
+			surf->pix_w = 0;
+			surf->pix_h = 0;
 		}
-		/* attach(NULL) + commit = unmap; pop mapped secondary surfaces */
-		if(null_attach && surf->slot != NULL && surf->slot->nsurfaces > 1)
-			slot_detach_surface(surf);
 	}
 
-	if(surf->frame_cbs != NULL)
+	child_changed = subsurface_apply_parent_commit(surf, &armed_frames);
+	if(surf->pending_frame_cbs != NULL){
+		frame_cb_append_list(&surf->frame_cbs, &surf->pending_frame_cbs);
+		armed_frames = 1;
+	}
+
+	/* Unmap on attach(NULL) + commit for secondary surfaces and mapped
+	 * auto-adopted single-surface panes (e.g. modal dialogs) */
+	if(null_attach && surf->slot != NULL){
+		if(surf->slot->nsurfaces > 1
+		|| (surf->slot->auto_adopted && surf->mapped)){
+			surf->mapped = 0;
+			slot_detach_surface(surf);
+			detached = 1;
+		}else{
+			surf->mapped = 0;
+		}
+	}
+	if(!detached){
+		/* Push-on-map: a popup that commits a buffer while unstacked
+		 * joins the slot stack WITHOUT stealing pointer/keyboard
+		 * focus.  Only xdg_popup.grab() (arriving later or never)
+		 * adds focus side effects -- this branch merely makes the
+		 * menu VISIBLE.  Covers GTK/Firefox paths where grab is
+		 * withheld or delayed past the first commit. */
+		if(surf->xdg_popup != NULL && surf->slot == NULL && surf->mapped
+		&& surf->pix_w > 0 && surf->popup_parent != NULL
+		&& surf->popup_parent->slot != NULL){
+			WlSlot *pslot = surf->popup_parent->slot;
+
+			if(pslot->nsurfaces < 8){
+				pslot->surfaces[pslot->nsurfaces++] = surf;
+				surf->slot = pslot;
+				if(wl_debug)
+					fprintf(stderr,
+						"foreign-wl: popup map push surf=%p"
+						" buf=(%d,%d) n=%d\n",
+						(void*)surf, surf->pix_w, surf->pix_h,
+						pslot->nsurfaces);
+			}
+		}
+		WlSurface *root = surface_root(surf);
+		if(root != NULL && root->slot != NULL && root == slot_top_surface(root->slot)){
+			if(surface_needs_composite(root) || child_changed || geom_changed || surf != root){
+				if(pix_changed || child_changed || geom_changed || null_attach)
+					composite_slot(root->slot, root);
+			}else if(pix_changed){
+				if(resized)
+					publish_surface_to_slot(root->slot, root, 0, 0,
+						root->pix_w, root->pix_h, 1);
+				else
+					publish_surface_to_slot(root->slot, root,
+						cx0, cy0, cx1, cy1, 0);
+			}
+		}
+	}
+
+	if(armed_frames || surf->frame_cbs != NULL)
 		arm_frame_timer();
 }
 
@@ -3490,7 +4765,7 @@ static const struct wl_surface_interface surface_impl = {
 	surface_damage,
 	surface_frame,
 	surface_set_opaque,
-	surface_set_input,
+	surface_set_input_region,
 	surface_commit,
 	surface_set_transform,
 	surface_set_scale,
@@ -3522,6 +4797,9 @@ compositor_create_surface(struct wl_client *client, struct wl_resource *res, uin
 	surf->dmg_x0 = 0x7fffffff;
 	surf->dmg_y0 = 0x7fffffff;
 	surf->dmg_full = 1;
+	surf->cached_dmg_x0 = 0x7fffffff;
+	surf->cached_dmg_y0 = 0x7fffffff;
+	surf->cached_dmg_full = 1;
 	surf->next = wl_surfaces;
 	wl_surfaces = surf;
 	wl_resource_set_implementation(sres, &surface_impl, surf, surface_destroy_cb);
@@ -3530,13 +4808,21 @@ compositor_create_surface(struct wl_client *client, struct wl_resource *res, uin
 static void
 compositor_create_region(struct wl_client *client, struct wl_resource *res, uint32_t id)
 {
-	struct wl_resource *rres = wl_resource_create(client, &wl_region_interface,
-		wl_resource_get_version(res), id);
-	if(rres == NULL){
+	WlRegion *reg = (WlRegion*)calloc(1, sizeof *reg);
+	struct wl_resource *rres;
+
+	if(reg == NULL){
 		wl_client_post_no_memory(client);
 		return;
 	}
-	wl_resource_set_implementation(rres, &region_impl, NULL, NULL);
+	rres = wl_resource_create(client, &wl_region_interface,
+		wl_resource_get_version(res), id);
+	if(rres == NULL){
+		free(reg);
+		wl_client_post_no_memory(client);
+		return;
+	}
+	wl_resource_set_implementation(rres, &region_iface, reg, region_destroy_cb);
 }
 
 static const struct wl_compositor_interface compositor_impl = {
@@ -3558,13 +4844,94 @@ bind_compositor(struct wl_client *client, void *data, uint32_t version, uint32_t
 
 /* ---------- xdg-shell (v2) ---------- */
 
-static void pos_destroy(struct wl_client *c, struct wl_resource *r) { (void)c; wl_resource_destroy(r); }
-static void pos_set_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) { (void)c;(void)r;(void)w;(void)h; }
-static void pos_set_anchor_rect(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y, int32_t w, int32_t h) { (void)c;(void)r;(void)x;(void)y;(void)w;(void)h; }
-static void pos_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t a) { (void)c;(void)r;(void)a; }
-static void pos_set_gravity(struct wl_client *c, struct wl_resource *r, uint32_t g) { (void)c;(void)r;(void)g; }
-static void pos_set_constraint(struct wl_client *c, struct wl_resource *r, uint32_t ca) { (void)c;(void)r;(void)ca; }
-static void pos_set_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) { (void)c;(void)r;(void)x;(void)y; }
+static void pos_destroy(struct wl_client *c, struct wl_resource *r);
+static void pos_set_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h);
+static void pos_set_anchor_rect(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y, int32_t w, int32_t h);
+static void pos_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t a);
+static void pos_set_gravity(struct wl_client *c, struct wl_resource *r, uint32_t g);
+static void pos_set_constraint(struct wl_client *c, struct wl_resource *r, uint32_t ca);
+static void pos_set_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y);
+
+/* Placement intent captured from xdg_positioner; handed to the popup
+ * at get_popup so the compositor can honour where the client WANTS
+ * the menu (anchor rect + gravity + offset are parent-surface-local). */
+typedef struct WlPosIntent {
+	int32_t		w, h;		/* requested menu size */
+	int32_t		ar_x, ar_y, ar_w, ar_h;	/* anchor rect (parent-local) */
+	uint32_t	anchor, gravity, constraint;
+	int32_t		off_x, off_y;
+} WlPosIntent;
+
+static void
+pos_destroy(struct wl_client *c, struct wl_resource *r)
+{
+	WlPosIntent *pi = (WlPosIntent*)wl_resource_get_user_data(r);
+	free(pi);
+	wl_resource_destroy(r);
+}
+
+static void
+pos_set_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h)
+{
+	WlPosIntent *pi = (WlPosIntent*)wl_resource_get_user_data(r);
+	(void)c;
+	if(pi != NULL){
+		pi->w = w;
+		pi->h = h;
+	}
+}
+
+static void
+pos_set_anchor_rect(struct wl_client *c, struct wl_resource *r,
+	int32_t x, int32_t y, int32_t w, int32_t h)
+{
+	WlPosIntent *pi = (WlPosIntent*)wl_resource_get_user_data(r);
+	(void)c;
+	if(pi != NULL){
+		pi->ar_x = x;
+		pi->ar_y = y;
+		pi->ar_w = w;
+		pi->ar_h = h;
+	}
+}
+
+static void
+pos_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t a)
+{
+	WlPosIntent *pi = (WlPosIntent*)wl_resource_get_user_data(r);
+	(void)c;
+	if(pi != NULL)
+		pi->anchor = a;
+}
+
+static void
+pos_set_gravity(struct wl_client *c, struct wl_resource *r, uint32_t g)
+{
+	WlPosIntent *pi = (WlPosIntent*)wl_resource_get_user_data(r);
+	(void)c;
+	if(pi != NULL)
+		pi->gravity = g;
+}
+
+static void
+pos_set_constraint(struct wl_client *c, struct wl_resource *r, uint32_t ca)
+{
+	WlPosIntent *pi = (WlPosIntent*)wl_resource_get_user_data(r);
+	(void)c;
+	if(pi != NULL)
+		pi->constraint = ca;
+}
+
+static void
+pos_set_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y)
+{
+	WlPosIntent *pi = (WlPosIntent*)wl_resource_get_user_data(r);
+	(void)c;
+	if(pi != NULL){
+		pi->off_x = x;
+		pi->off_y = y;
+	}
+}
 
 static const struct xdg_positioner_interface positioner_impl = {
 	pos_destroy,
@@ -3596,6 +4963,10 @@ toplevel_destroy_cb(struct wl_resource *res)
 			if(s->tl_parent == surf)
 				s->tl_parent = NULL;
 		surf->xdg_toplevel = NULL;
+		surf->configured = 0;	/* a reused wl_surface needs a fresh xdg_surface.configure */
+		surf->geom_set = 0;
+		surf->pending_geom_set = 0;
+		surf->mapped = 0;
 		slot_detach_surface(surf);
 	}
 }
@@ -3666,8 +5037,12 @@ static void
 xdg_surface_destroy_cb(struct wl_resource *res)
 {
 	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(res);
-	if(surf != NULL && surf->xdg_surface == res)
+	if(surf != NULL && surf->xdg_surface == res){
 		surf->xdg_surface = NULL;
+		surf->configured = 0;	/* fresh configure on re-create */
+		surf->geom_set = 0;
+		surf->pending_geom_set = 0;
+	}
 }
 
 static void xdgs_destroy(struct wl_client *c, struct wl_resource *r)
@@ -3706,12 +5081,30 @@ xdgp_grab(struct wl_client *client, struct wl_resource *res,
 	WlSlot *slot;
 	(void)seat; (void)serial;
 
-	if(surf == NULL || surf->slot != NULL)
+	if(surf == NULL){
+		if(wl_debug)
+			fprintf(stderr, "foreign-wl: popup grab rejected: no surf\n");
 		return;
+	}
+	if(surf->slot != NULL){
+		if(wl_debug)
+			fprintf(stderr,
+				"foreign-wl: popup grab ignored: surf=%p already stacked\n",
+				(void*)surf);
+		return;
+	}
 	slot = (surf->popup_parent != NULL && surf->popup_parent->slot != NULL)
 		? surf->popup_parent->slot : match_slot_for_client(client);
-	if(slot == NULL || slot->nsurfaces >= 8)
+	if(slot == NULL || slot->nsurfaces >= 8){
+		if(wl_debug)
+			fprintf(stderr,
+				"foreign-wl: popup grab rejected: slot=%p n=%d\n",
+				(void*)slot, slot != NULL ? slot->nsurfaces : -1);
 		return;
+	}
+	if(wl_debug)
+		fprintf(stderr, "foreign-wl: popup grab accepted surf=%p parent=%p\n",
+			(void*)surf, (void*)surf->popup_parent);
 
 	{
 		WlSurface *prev = slot_top_surface(slot);
@@ -3765,22 +5158,70 @@ xdgs_get_popup(struct wl_client *client, struct wl_resource *res,
 			? psurf->slot : match_slot_for_client(client);
 		surf->xdg_popup = pres;
 		surf->popup_parent = psurf;
+		if(pos_res != NULL){
+			WlPosIntent *pi = (WlPosIntent*)wl_resource_get_user_data(pos_res);
+			if(pi != NULL){
+				surf->pop_w = pi->w;
+				surf->pop_h = pi->h;
+				surf->pop_anchor_x = pi->ar_x;
+				surf->pop_anchor_y = pi->ar_y;
+				surf->pop_anchor_w = pi->ar_w;
+				surf->pop_anchor_h = pi->ar_h;
+				surf->pop_anchor = pi->anchor;
+				surf->pop_gravity = pi->gravity;
+				surf->pop_off_x = pi->off_x;
+				surf->pop_off_y = pi->off_y;
+			}
+		}
+		if(wl_debug)
+			fprintf(stderr,
+				"foreign-wl: get_popup surf=%p parent=%p slot=%p"
+				" size=(%d,%d) anchor_rect=(%d,%d,%d,%d)"
+				" anchor=%u gravity=%u adj=%u off=(%d,%d)\n",
+				(void*)surf, (void*)psurf, (void*)slot,
+				surf->pop_w, surf->pop_h,
+				surf->pop_anchor_x, surf->pop_anchor_y,
+				surf->pop_anchor_w, surf->pop_anchor_h,
+				surf->pop_anchor, surf->pop_gravity, 0,
+				surf->pop_off_x, surf->pop_off_y);
 		if(slot != NULL){
-			/* Configure immediately so GTK3 doesn't stall, but do NOT
-			 * push onto the slot stack here: only grab() pushes, so
-			 * tooltips never steal pointer or keyboard focus */
-			xdg_popup_send_configure(pres, 0, 0,
-				slot->w > 0 ? slot->w : 400,
-				slot->h > 0 ? slot->h : 300);
+			/* Advertise the CLIENT'S OWN requested size (clamped to
+			 * the pane), not the slot size: configuring slot-sized
+			 * made Firefox map a full-window popup surface before
+			 * shrinking to the menu.  Configure immediately so GTK3
+			 * doesn't stall, but do NOT push onto the slot stack
+			 * here: only grab()/map-push admit it, so tooltips
+			 * never steal pointer or keyboard focus. */
+			int pw = surf->pop_w > 0 ? surf->pop_w
+				: (slot->w > 0 ? slot->w : 400);
+			int ph = surf->pop_h > 0 ? surf->pop_h
+				: (slot->h > 0 ? slot->h : 300);
+
+			if(slot->w > 0 && pw > slot->w)
+				pw = slot->w;
+			if(slot->h > 0 && ph > slot->h)
+				ph = slot->h;
+			xdg_popup_send_configure(pres, 0, 0, pw, ph);
 			xdg_surface_send_configure(res, wl_display_next_serial(wl_dpy));
 		}
 	}
 	wl_resource_set_implementation(pres, &xdg_popup_impl, surf, xdgp_destroy_cb);
 }
 
-static void xdgs_set_geom(struct wl_client *c, struct wl_resource *r,
+static void
+xdgs_set_geom(struct wl_client *c, struct wl_resource *r,
 	int32_t x, int32_t y, int32_t w, int32_t h)
-{ (void)c; (void)r; (void)x; (void)y; (void)w; (void)h; }
+{
+	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(r);
+	(void)c;
+	if(surf == NULL || w <= 0 || h <= 0)
+		return;
+	surf->pending_geom_x = x;
+	surf->pending_geom_y = y;
+	surf->pending_geom_w = w;
+	surf->pending_geom_h = h;
+	surf->pending_geom_set = 1;
+}
 
 static void xdgs_ack_configure(struct wl_client *c, struct wl_resource *r, uint32_t serial)
 { (void)c; (void)r; (void)serial; }
@@ -3799,10 +5240,17 @@ static void wm_base_destroy(struct wl_client *c, struct wl_resource *r)
 static void
 wm_base_create_positioner(struct wl_client *client, struct wl_resource *res, uint32_t id)
 {
+	WlPosIntent *pi = (WlPosIntent*)calloc(1, sizeof *pi);
 	struct wl_resource *pres = wl_resource_create(client, &xdg_positioner_interface,
 		wl_resource_get_version(res), id);
-	if(pres != NULL)
-		wl_resource_set_implementation(pres, &positioner_impl, NULL, NULL);
+	if(pi == NULL || pres == NULL){
+		free(pi);
+		if(pres != NULL)
+			wl_resource_destroy(pres);
+		wl_client_post_no_memory(client);
+		return;
+	}
+	wl_resource_set_implementation(pres, &positioner_impl, pi, NULL);
 }
 
 static void
@@ -4724,9 +6172,25 @@ bind_primary_selection_mgr(struct wl_client *client, void *data, uint32_t versio
 
 /* ---------- wl_seat / wl_pointer / wl_keyboard ---------- */
 
-static void ptr_set_cursor(struct wl_client *c, struct wl_resource *r,
+static ulong n_set_cursor;
+static struct wl_resource *last_cur_surf;
+
+static void
+ptr_set_cursor(struct wl_client *c, struct wl_resource *r,
 	uint32_t ser, struct wl_resource *s, int32_t hx, int32_t hy)
-{ (void)c; (void)r; (void)ser; (void)s; (void)hx; (void)hy; }
+{
+	(void)c; (void)r; (void)ser;
+	/* Rate-limit: surface changes plus every 64th sample.  GTK emits
+	 * set_cursor as a REACTION to enter/motion -- it is the cheapest
+	 * proof that the client's input stack is consuming our events. */
+	n_set_cursor++;
+	if(wl_debug && (s != last_cur_surf || (n_set_cursor & 63) == 1)){
+		last_cur_surf = s;
+		fprintf(stderr,
+			"foreign-wl: set_cursor cl=%p res=%p n=%lu surf=%p hotspot=(%d,%d)\n",
+			(void*)c, (void*)r, n_set_cursor, (void*)s, hx, hy);
+	}
+}
 static void ptr_release(struct wl_client *c, struct wl_resource *r)
 { (void)c; wl_resource_destroy(r); }
 
@@ -4754,18 +6218,40 @@ seat_get_pointer(struct wl_client *client, struct wl_resource *res, uint32_t id)
 		wl_client_post_no_memory(client);
 		return;
 	}
+	/* NOTE: a client may legitimately bind wl_pointer several times
+	 * (GDK's device vs. in-process co-consumers), each at its own
+	 * negotiated version.  The objects are INDEPENDENT proxies and
+	 * destruction of one is INVISIBLE to the client -- destroying the
+	 * "duplicate" severs whichever consumer lost the race and leaves
+	 * the client expecting input through a dead proxy (observed:
+	 * enter/button streamed flawlessly, client utterly inert, zero
+	 * set_cursor acks).  So: never destroy on rebind; append and let
+	 * event delivery fan out to every proxy of this client. */
 	node = (WlSeatRes*)calloc(1, sizeof *node);
 	node->client = client;
 	node->res = pres;
 	node->next = wl_pointers;
 	wl_pointers = node;
 	wl_resource_set_implementation(pres, &pointer_impl, &wl_pointers, seat_res_destroy);
+	if(wl_debug)
+		fprintf(stderr, "foreign-wl: seat.get_pointer cl=%p res=%p ver=%u\n",
+			(void*)client, (void*)pres, wl_resource_get_version(pres));
 
 	if(hovered_slot != NULL && hovered_slot->visible && slot_top_surface(hovered_slot) != NULL
 	&& wl_resource_get_client(slot_top_surface(hovered_slot)->res) == client){
-		ensure_ptr_enter_res(node, slot_top_surface(hovered_slot)->res,
-			hovered_slot->has_last_xy ? hovered_slot->last_x : 0,
-			hovered_slot->has_last_xy ? hovered_slot->last_y : 0);
+		WlSurface *top = slot_top_surface(hovered_slot);
+		int px = (hovered_slot->has_last_xy ? hovered_slot->last_x : 0)
+			+ (top->geom_set ? top->geom_x : 0);
+		int py = (hovered_slot->has_last_xy ? hovered_slot->last_y : 0)
+			+ (top->geom_set ? top->geom_y : 0);
+		int lx = px, ly = py;
+		WlSurface *target = pick_pointer_surface(top, px, py, &lx, &ly);
+
+		if(target == NULL){
+			target = top;
+			lx = px; ly = py;
+		}
+		ensure_ptr_enter_res(node, target->res, lx, ly);
 	}
 }
 
@@ -4911,6 +6397,9 @@ static void
 handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 {
 	struct wl_client *client;
+	WlSurface *top, *target;
+	int lx = x, ly = y;
+	int mox = 0, moy = 0;
 	WlSeatRes *pr;
 	uint32_t t;
 	int changed, b, moved;
@@ -4924,8 +6413,64 @@ handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 		}
 		return;
 	}
-	if(!slot->visible || slot_top_surface(slot) == NULL)
+	top = slot_top_surface(slot);
+	if(!slot->visible || top == NULL)
 		return;
+	{
+		/* Layered hit-test, top-down through the slot stack: popups
+		 * accept pointers only inside their placed rect (their local
+		 * origin comes from the SAME slot_layer_origin used when
+		 * painting), the base layer covers the whole pane.  Legacy
+		 * behaviour (single-layer slots) is exactly layer 0. */
+		int i, sc0;
+
+		sc0 = (slot->nsurfaces > 0 && slot->surfaces[0] != NULL
+			&& slot->surfaces[0]->scale > 0)
+			? slot->surfaces[0]->scale : 1;
+		target = NULL;
+		for(i = slot->nsurfaces - 1; i >= 0 && target == NULL; i--){
+			WlSurface *m = slot->surfaces[i];
+			int msc = m->scale > 0 ? m->scale : 1;
+			int lw, lh, tbx, tby, tx, ty, rx, ry;
+			WlSurface *leaf;
+
+			if(m == NULL || !m->mapped || (m->pix_w <= 0 &&
+			!(m->geom_set && m->geom_w > 0)))
+				continue;
+			if(m->geom_set && m->geom_w > 0){
+				lw = m->geom_w;
+				lh = m->geom_h;
+				tbx = m->geom_x;
+				tby = m->geom_y;
+			}else{
+				lw = m->pix_w / msc;
+				lh = m->pix_h / msc;
+				tbx = 0;
+				tby = 0;
+			}
+			if(lw <= 0 || lh <= 0)
+				continue;
+			slot_layer_origin(slot, m, &mox, &moy);
+			tx = x - mox / sc0;
+			ty = y - moy / sc0;
+			if(tx < tbx || ty < tby || tx >= tbx + lw || ty >= tby + lh)
+				continue;
+			rx = tx;
+			ry = ty;
+			leaf = pick_pointer_surface(m, tx, ty, &rx, &ry);
+			if(leaf != NULL){
+				target = leaf;
+				lx = rx;
+				ly = ry;
+			}
+		}
+		if(target == NULL){
+			slot_layer_origin(slot, top, &mox, &moy);
+			target = top;
+			lx = x - mox / sc0;
+			ly = y - moy / sc0;
+		}
+	}
 
 	if(hovered_slot != slot){
 		if(hovered_slot != NULL)
@@ -4936,8 +6481,14 @@ handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 
 	moved = (!slot->has_last_xy || slot->last_x != x || slot->last_y != y);
 	changed = slot->last_buttons ^ (buttons & 7);
-	client = wl_resource_get_client(slot_top_surface(slot)->res);
+	client = wl_resource_get_client(target->res);
 	t = now_ms();
+	if(wl_debug)
+		fprintf(stderr,
+			"foreign-wl: pointer slot=%p top=%p target=%p xy=(%d,%d) local=(%d,%d)"
+			" btns=%d geom_set=%d layer=(%d,%d)\n",
+			(void*)slot, (void*)top, (void*)target, x, y, lx, ly,
+			buttons & 7, top->geom_set, mox, moy);
 
 	for(pr = wl_pointers; pr != NULL; pr = pr->next){
 		uint32_t ver;
@@ -4946,13 +6497,13 @@ handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 		if(pr->client != client)
 			continue;
 		ver = wl_resource_get_version(pr->res);
-		just_entered = (pr->entered_surf != slot_top_surface(slot)->res);
+		just_entered = (pr->entered_surf != target->res);
 		if(just_entered)
-			ensure_ptr_enter_res(pr, slot_top_surface(slot)->res, x, y);
+			ensure_ptr_enter_res(pr, target->res, lx, ly);
 
 		if(moved && !just_entered){
 			wl_pointer_send_motion(pr->res, t,
-				wl_fixed_from_int(x), wl_fixed_from_int(y));
+				wl_fixed_from_int(lx), wl_fixed_from_int(ly));
 			if(ver >= WL_POINTER_FRAME_SINCE_VERSION)
 				wl_pointer_send_frame(pr->res);
 		}
@@ -4960,13 +6511,18 @@ handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 		if(changed != 0){
 			for(b = 0; b < 3; b++){
 				if(changed & p9_bits[b]){
-					uint32_t state = (buttons & p9_bits[b])
-						? WL_POINTER_BUTTON_STATE_PRESSED
-						: WL_POINTER_BUTTON_STATE_RELEASED;
-					if(wl_debug && state == WL_POINTER_BUTTON_STATE_PRESSED)
-						fprintf(stderr, "foreign-wl: button surf=%p n=%d btn=%u press\n",
-							(void*)slot_top_surface(slot), slot->nsurfaces,
-							p9_to_btn[b]);
+				uint32_t state = (buttons & p9_bits[b])
+					? WL_POINTER_BUTTON_STATE_PRESSED
+					: WL_POINTER_BUTTON_STATE_RELEASED;
+				if(wl_debug)
+					fprintf(stderr,
+						"foreign-wl: button cl=%p pres=%p surf=%p n=%d"
+						" btn=%u %s\n",
+						(void*)client, (void*)pr->res,
+						(void*)target, slot->nsurfaces,
+						p9_to_btn[b],
+						state == WL_POINTER_BUTTON_STATE_PRESSED
+							? "press" : "release");
 					wl_pointer_send_button(pr->res, wl_display_next_serial(wl_dpy),
 						t, p9_to_btn[b], state);
 				}
@@ -5010,7 +6566,8 @@ static void
 destroy_slot_srv(WlSlot *slot, int killproc)
 {
 	WlSlot **pp;
-	pid_t pid = 0;
+	pid_t pid = 0, pgid = 0;
+	struct wl_client *sclient = NULL;
 	int is_xwl;
 
 	if(slot == NULL)
@@ -5031,8 +6588,14 @@ destroy_slot_srv(WlSlot *slot, int killproc)
 	}
 	is_xwl = slot->xwl_active;
 	slot->xwl_killproc = killproc;
-	if(!is_xwl)
+	if(!is_xwl){
 		pid = slot->pid;
+		pgid = slot->pgid;
+	}
+	/* Capture this slot's client BEFORE surfaces are detached, so we
+	 * can tell whether sibling slots of the same app survive us. */
+	sclient = (slot->nsurfaces > 0 && slot->surfaces[0] != NULL)
+		? wl_resource_get_client(slot->surfaces[0]->res) : NULL;
 	pthread_mutex_unlock(&slot_mu);
 
 	if(focused_slot == slot)
@@ -5056,13 +6619,42 @@ destroy_slot_srv(WlSlot *slot, int killproc)
 			ssize_t r = write(slot->xwl_stop_pipe[1], &q, 1);
 			(void)r;
 		}
-	}else if(pid > 0 && killproc){
-		/* slot->pid is the `sh -c` grandchild; the process group is
-		 * led by the monitor (see spawn_monitored_sh), so kill(-pid)
-		 * alone can miss with ESRCH.  Signal both, like
-		 * reap_pg_bounded does. */
-		kill(-pid, SIGTERM);
-		kill(pid, SIGTERM);
+	}else if(killproc){
+		/* Graceful-first: the xdg_toplevel.close events above let the
+		 * app close per-window and exit itself when its last window
+		 * goes.  Only SIGTERM when no OTHER slot is still bound to
+		 * the same client -- killing the shared process would take
+		 * every remaining window of e.g. Firefox down with it. */
+		int others = 0;
+		WlSlot *s2;
+
+		pthread_mutex_lock(&slot_mu);
+		for(s2 = wl_slots; s2 != NULL; s2 = s2->next){
+			if(s2 == slot || s2->destroying || s2->nsurfaces == 0
+			|| s2->surfaces[0] == NULL)
+				continue;
+			if(sclient != NULL
+			&& wl_resource_get_client(s2->surfaces[0]->res) == sclient){
+				others = 1;
+				break;
+			}
+		}
+		pthread_mutex_unlock(&slot_mu);
+
+		if(others){
+			if(wl_debug)
+				fprintf(stderr,
+					"foreign-wl: teardown pid=%d skipped:"
+					" sibling slots of same client remain\n", (int)pid);
+		}else{
+			if(pgid > 0)
+				kill(-pgid, SIGTERM);
+			if(pid > 0){
+				if(pid != pgid)
+					kill(-pid, SIGTERM);
+				kill(pid, SIGTERM);
+			}
+		}
 	}
 
 	/* Drop the primary ref held by Acme */
@@ -5675,6 +7267,7 @@ wl_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 	}
 
 	wl_display_init_shm(wl_dpy);
+	wl_global_create(wl_dpy, &wl_subcompositor_interface, 1, NULL, bind_subcompositor);
 	wl_global_create(wl_dpy, &wl_compositor_interface, 4, NULL, bind_compositor);
 	wl_global_create(wl_dpy, &xdg_wm_base_interface, 2, NULL, bind_wm_base);
 	wl_global_create(wl_dpy, &wl_output_interface, 2, NULL, bind_output);
@@ -5796,6 +7389,7 @@ wl_spawn(const char *cmd, const char *dir, int x, int y, int w, int h,
 
 	pthread_mutex_lock(&slot_mu);
 	s->pid = pid;
+	s->pgid = (s->pid > 0) ? getpgid(s->pid) : 0;
 	s->wl_status_fd = st_fd;
 	s->wl_err_fd = er_fd;
 	pthread_mutex_unlock(&slot_mu);
