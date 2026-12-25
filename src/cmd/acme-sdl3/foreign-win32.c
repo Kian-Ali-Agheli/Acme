@@ -1,19 +1,26 @@
 #include "foreign-backend.h"
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
 #ifdef _WIN32
-
+/* Pure Win32 TU: nothing from plan9's headers beyond foreign-backend.h
+ * (stddef-only) and appicon.h (plain ints) is used, so keep plan9
+ * types OUT entirely -- this avoids all four classic collisions
+ * (Rectangle fn-vs-typedef, Point, min/max macros, uchar). */
 #ifndef UNICODE
 #define UNICODE
 #endif
 #ifndef _UNICODE
 #define _UNICODE
 #endif
-
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+typedef unsigned char uchar;	/* plan9 spelling used below */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
 #include <io.h>

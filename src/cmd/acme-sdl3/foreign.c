@@ -2,17 +2,39 @@
 #include <libc.h>
 #include <errno.h>
 #ifdef _WIN32
-/* UCRT64 headers ship no <poll.h>: use the Winsock poll twin. */
+/* UCRT64 headers ship no <poll.h>: use the Winsock poll twin.
+ * Coexistence discipline (three classic collisions, three counter-
+ * measures, applied in the only order that works):
+ *   1. NOMINMAX: kill windows.h's min/max macros so acme's fns.h
+ *      `uint min(uint,uint)/max' prototypes survive.
+ *   2. Rename wingdi's Rectangle() FUNCTION *before* <windows.h>:
+ *      wingdi then declares Rectangle_gdi_fn, leaving the name
+ *      `Rectangle' free for draw.h's typedef in this TU (foreign.c
+ *      never calls the GDI function).  Undef after windows.h.
+ *   3. plan9 headers (draw.h etc.) come after, in the common block.
+ * usleep: u.h's _WIN32 branch has no <unistd.h>; park via plan9
+ * sleep(ms) -- call sites only need millisecond naps. */
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define Rectangle Rectangle_gdi_fn
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <stdio.h>
+#include <signal.h>
+#include <pthread.h>
+#include <stdlib.h>
+#undef Rectangle
+#define usleep(ms) sleep(ms)
 #define POLLIN_POLLMASK POLLRDNORM
 #else
 #include <poll.h>
 #define POLLIN_POLLMASK POLLIN
-#endif
 #include <stdio.h>
 #include <signal.h>
 #include <pthread.h>
+#endif
+#include <stdlib.h>
 #include <draw.h>
 #include <thread.h>
 #include <cursor.h>
