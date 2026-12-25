@@ -1,7 +1,15 @@
 #include <u.h>
 #include <libc.h>
 #include <errno.h>
+#ifdef _WIN32
+/* UCRT64 headers ship no <poll.h>: use the Winsock poll twin. */
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#define POLLIN_POLLMASK POLLRDNORM
+#else
 #include <poll.h>
+#define POLLIN_POLLMASK POLLIN
+#endif
 #include <stdio.h>
 #include <signal.h>
 #include <pthread.h>
@@ -178,12 +186,20 @@ foreignnotifyproc(void *arg)
 		 * only by unrelated events such as mouse motion.
 		 */
 		if(errno == EAGAIN){
+#ifdef _WIN32
+			WSAPOLLFD pf;
+#else
 			struct pollfd pf;
+#endif
 
 			pf.fd = fd;
-			pf.events = POLLIN;
+			pf.events = POLLIN_POLLMASK;
 			pf.revents = 0;
+#ifdef _WIN32
+			WSAPoll(&pf, 1, -1);
+#else
 			poll(&pf, 1, -1);
+#endif
 			continue;
 		}
 		break;

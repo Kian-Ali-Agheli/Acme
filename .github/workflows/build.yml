@@ -42,6 +42,27 @@ jobs:
           sudo ldconfig
           pkg-config --modversion sdl3 || \
             ls /usr/local/lib/*/pkgconfig/ /usr/local/lib/pkgconfig 2>/dev/null
+
+      - name: Build SDL3_image (also absent from jammy)
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            libpng-dev libjpeg-dev
+          git clone --depth 1 --branch release-3.2.6 \
+            https://github.com/libsdl-org/SDL_image sdlimg-src
+          cmake -S sdlimg-src -B sdlimg-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSDLIMAGE_SHARED=ON -DSDLIMAGE_STATIC=OFF \
+            -DSDLIMAGE_TESTS=OFF -DSDLIMAGE_SAMPLES=OFF \
+            -DSDLIMAGE_DEPS_SHARED=ON \
+            -DSDLIMAGE_AVIF=OFF -DSDLIMAGE_WEBP=OFF \
+            -DSDLIMAGE_JXL=OFF -DSDLIMAGE_TIFF=OFF \
+            -DSDLIMAGE_WIC=OFF -DSDLIMAGE_IMAGEIO=OFF \
+            -DSDLIMAGE_BMP=ON -DSDLIMAGE_GIF=ON -DSDLIMAGE_PNG=ON \
+            -DSDLIMAGE_JPG=ON
+          cmake --build sdlimg-build -j"$(nproc)"
+          sudo cmake --install sdlimg-build
+          sudo ldconfig
+          pkg-config --modversion sdl3-image || true
         # ubuntu-22.04 pins an older glibc => wider AppImage compatibility.
 
       - name: Build
@@ -106,6 +127,7 @@ jobs:
           pacboy: >-
             toolchain:p
             sdl3:p
+            sdl3-image:p
             fontconfig:p
             freetype:p
             harfbuzz:p
