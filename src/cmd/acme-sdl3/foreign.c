@@ -2,6 +2,9 @@
 #include <libc.h>
 #include <errno.h>
 #include <poll.h>
+#include <stdio.h>
+#include <signal.h>
+#include <pthread.h>
 #include <draw.h>
 #include <thread.h>
 #include <cursor.h>
@@ -15,6 +18,58 @@
 #include "fns.h"
 #include "foreign-backend.h"
 #include "foreign-menu.h"
+
+static void sd_alarm_fire(int);
+static void sd_completion_marker(void);
+static void *sd_exit_guard(void*);
+
+/*
+ * Supervised exits: threadexitsall can wedge in libthread teardown with
+ * raw pthreads around (observed: acme frames freeze in place, embed
+ * keeps scrolling, only pkill frees it).  Arm a guardian that force
+ * finishes the job if graceful unwind stalls. */
+void
+foreign_supervised_exits(char *msg)
+{
+	pthread_t gt;
+	int rc;
+
+	rc = pthread_create(&gt, NULL, sd_exit_guard, NULL);
+	if(rc == 0)
+		pthread_detach(gt);
+	else if(foreigndebug())
+		fprint(2, "[sd] exit-guard not armed (rc=%d)\n", rc);
+	if(foreigndebug())
+		fprint(2, "[sd] fast-exit path (short grace, then _exit)\n");
+	/* Brief courtesy window so a concurrent note-handler on another
+	 * thread can reach its breadcrumbs/backends; children are already
+	 * terminated with boungraded TERM/KILL ladders in the backends. */
+	usleep(400000);
+	if(foreigndebug())
+		fprint(2, "[sd] forcing _exit now\n");
+	fflush(stdout);
+	fflush(stderr);
+	/* Deterministic: the kernel tears down every thread, fd and lock.
+	 * libthread's cooperative unwind is bypassed -- it is precisely
+	 * the stage that wedged (hereditary: libdraw ships a commented-out
+	 * atexit for the same disease). */
+	_exit(0);
+	if(foreigndebug())
+		fprint(2, "[sd] UNREACHABLE\n");
+	(void)msg;
+}
+
+static void *
+sd_exit_guard(void *arg)
+{
+	(void)arg;
+	sleep(3);
+	fprintf(stderr, "[sd] threadexitsall did NOT complete in 3s;"
+		" forcing process exit\n");
+	fflush(stderr);
+	_exit(0);
+	return NULL;
+}
 
 struct Foreign
 {
@@ -571,9 +626,56 @@ foreignpastetext(Window *w, char *text, long len)
 void
 foreignshutdown(void)
 {
+	static int sd_started;
+
+	if(foreigndebug())
+		fprint(2, "[sd] begin be=%p\n", (void*)active_be);
+	if(sd_started == 0){
+		sd_started = 1;
+		/* Exits-watchdog: after shutdown begins, a natural exit that
+		 * doesn't finish within 30s aborts with a core for postmortem
+		 * (threadexitsall can wedge if a raw pthread resists unwind;
+		 * the frozen-but-present acme windows with a live Embed pane
+		 * are exactly that state).  Progress beacons each ~5s. */
+		atexit(sd_completion_marker);
+		alarm(0);
+		signal(SIGALRM, sd_alarm_fire);
+		alarm(30);
+	}
 	x11_shutdown();
+	if(foreigndebug())
+		fprint(2, "[sd] x11 done\n");
 	wl_shutdown();
+	if(foreigndebug())
+		fprint(2, "[sd] wl done\n");
 	win32_shutdown();
+	if(foreigndebug())
+		fprint(2, "[sd] all done\n");
+}
+
+static void
+sd_alarm_fire(int sig)
+{
+	static int calls;
+
+	USED(sig);
+	calls++;
+	fprintf(stderr, "[sd] exit incomplete after ~%ds (still wedged"
+		" in thread teardown); next check in 30s\n", calls * 30);
+	fflush(stderr);
+	alarm(30);
+	if(calls >= 2){
+		/* 60s wedged: force a core dump for postmortem */
+		fprintf(stderr, "[sd] forcing abort() for core dump\n");
+		fflush(stderr);
+		abort();
+	}
+}
+
+static void
+sd_completion_marker(void)
+{
+	fprintf(stderr, "[sd] natural exit reached atexit stage\n");
 }
 
 void

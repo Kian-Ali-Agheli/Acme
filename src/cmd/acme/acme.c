@@ -409,9 +409,17 @@ threadmain(int argc, char *argv[])
 /*	threadcreate(shutdownthread, nil, STACK); */
 	threadnotify(shutdown, 1);
 	recvul(cexit);
+	if(foreigndebug())
+		fprint(2, "[sd] exit requested\n");
 	foreignshutdown();
+	if(foreigndebug())
+		fprint(2, "[sd] shutdown ok\n");
 	killprocs();
-	threadexitsall(nil);
+	if(foreigndebug())
+		fprint(2, "[sd] killprocs ok, entering supervised exit\n");
+	foreign_supervised_exits(nil);
+	if(foreigndebug())
+		fprint(2, "[sd] UNREACHABLE: threadexitsall returned\n");
 }
 
 void
@@ -497,7 +505,7 @@ shutdown(void *v, char *msg)
 	}
 	for(i=0; oknotes[i]; i++)
 		if(strncmp(oknotes[i], msg, strlen(oknotes[i])) == 0)
-			threadexitsall(msg);
+			foreign_supervised_exits(msg);
 	if(msg != nil && !strstr(msg, "kill") && !strstr(msg, "exit") && !strstr(msg, "hangup"))
 		fprint(2, "acme: %s\n", msg);
 	return 0;

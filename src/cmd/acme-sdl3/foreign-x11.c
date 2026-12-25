@@ -3156,14 +3156,42 @@ x11_unfocus(void)
 void
 x11_shutdown(void)
 {
+	X11Slot *s;
+
 	if(!x11_started)
 		return;
+	if(x11_debug)
+		fprintf(stderr, "foreign-x11: shutdown begin\n");
+	/* Term the children we own -- mirroring wl_shutdown.  Without this,
+	 * an X11-embedded firefox survives acme's exit (orphan, still
+	 * painting) and contributes to the frozen-desktop look. */
+	pthread_mutex_lock(&x11_mu);
+	for(s = x11_slots; s != NULL; s = s->next){
+		if(s->pid > 0){
+			kill(-s->pid, SIGTERM);
+			kill(s->pid, SIGTERM);
+		}
+	}
+	pthread_mutex_unlock(&x11_mu);
+	/* Bounded grace, then hard kill stragglers (e.g. firefox's
+	 * process groups needing a shove). */
+	usleep(250000);
+	pthread_mutex_lock(&x11_mu);
+	for(s = x11_slots; s != NULL; s = s->next){
+		if(s->pid > 0){
+			kill(-s->pid, SIGKILL);
+			kill(s->pid, SIGKILL);
+		}
+	}
+	pthread_mutex_unlock(&x11_mu);
 	pthread_mutex_lock(&x11_mu);
 	if(x11_shield != None){
 		XDestroyWindow(x11_dpy, x11_shield);
 		x11_shield = None;
 	}
 	pthread_mutex_unlock(&x11_mu);
+	if(x11_debug)
+		fprintf(stderr, "foreign-x11: shutdown done\n");
 }
 
 static void
