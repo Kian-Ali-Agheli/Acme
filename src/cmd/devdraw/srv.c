@@ -422,7 +422,11 @@ gfx_mouseresized(Client *c)
 void
 gfx_mousetrack(Client *c, int x, int y, int b, uint ms)
 {
+	static int ringdbg = -1;
 	Mouse *m;
+
+	if(ringdbg < 0)
+		ringdbg = getenv("ACME_DEBUG_MOUSE") != nil;
 
 	qlock(&c->eventlk);
 	if(x == -1 && y == -1 && b == -1 && ms == -1) {
@@ -466,6 +470,9 @@ gfx_mousetrack(Client *c, int x, int y, int b, uint ms)
 			c->mouse.ri = 0;
 			c->mouse.wi = 1;
 			c->mouse.m[0] = *m;
+			if(ringdbg > 0)
+				fprint(2, "devdraw: mouse ring STALLED"
+					" (reader not draining; motion will coalesce)\n");
 		}
 		matchmouse(c);
 	}

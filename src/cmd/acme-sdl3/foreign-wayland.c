@@ -84,6 +84,7 @@ struct WlSurface
 	/* last buffer-space origin of this surface's tree in its slot image
 	 * (kept in sync by slot_layer_origin; pointer path shares it) */
 	int32_t			stk_x, stk_y;
+	int			n_cached_cbs;	/* bound check for cached_frame_cbs */
 	struct wl_resource	*pending_buf;
 	struct wl_listener	pending_buf_listener;
 	int			pending_buf_set;
@@ -188,6 +189,7 @@ struct WlSlot
 	int			visible;
 	WlSurface		*surfaces[8];
 	int			nsurfaces;
+	WlSurface		*grab_surf;	/* popup holding the pointer grab, or NULL */
 	ForeignMenu		*menu;
 	int			last_buttons;
 	int			last_x, last_y;
@@ -200,6 +202,7 @@ struct WlSlot
 	int			dirty_x0, dirty_y0, dirty_x1, dirty_y1;
 	int			destroying;
 	int			auto_adopted;	/* 1 = created on demand for spawned toplevel */
+	int			paint_due;	/* coalesced-repaint marker */
 	int			ever_mapped;	/* 1 = some toplevel has bound to this slot */
 	char			*title;		/* initial name for Acme tag */
 	WlSlot			*pending_next;
@@ -250,6 +253,17 @@ static struct wl_display	*wl_dpy;
 static struct wl_event_loop	*wl_loop;
 static struct wl_event_source	*wl_frame_timer;
 static int			wl_timer_armed;
+volatile const char	*wl_now_in;	/* diagnostic breadcrumb: set by WL_ENTER */
+static unsigned long long wl_now_in_ms;
+static volatile uint32_t wl_last_done_send_ms;	/* last frame-done outbound */
+static volatile uint32_t wl_last_input_ms;	/* last inbound ptr/key forward */
+#define WL_ENTER(name)	do{ wl_now_in = (name); }while(0)
+#define WL_LEAVE()	do{ wl_now_in = NULL; }while(0)
+
+static unsigned long long	wl_stat_commits, wl_stat_composites, wl_stat_shmcopies,
+				wl_stat_axis, wl_stat_ptrs, wl_cached_cbs_retired,
+				wl_cached_cbs_peak, wl_cached_cbs_peak_decay,
+				wl_stat_paintdefers;
 static char			wl_sock_name[64];
 static int			wl_started;
 static int			wl_debug;
@@ -426,6 +440,8 @@ slot_detach_surface(WlSurface *surf)
 	}
 	surf->slot = NULL;
 	surf->mapped = 0;
+	if(sl->grab_surf == surf)
+		sl->grab_surf = NULL;
 
 	if(sl->nsurfaces > 0 && was_top){
 		WlSurface *ntop = slot_top_surface(sl);
@@ -3030,9 +3046,12 @@ frame_timer_cb(void *data)
 {
 	WlSurface *s;
 	uint32_t t = now_ms();
+	static int nfired, acc;
+	static uint32_t last_log;
 
 	(void)data;
 	wl_timer_armed = 0;
+	wl_last_done_send_ms = t;
 	for(s = wl_surfaces; s != NULL; s = s->next){
 		WlFrameCb *cb = s->frame_cbs;
 		s->frame_cbs = NULL;
@@ -3045,9 +3064,20 @@ frame_timer_cb(void *data)
 			}
 			free(cb);
 			cb = next;
+			acc++;
 		}
 	}
-	return 0;
+	/* Presentation heartbeat: does the client keep asking for frames? */
+	nfired++;
+	if(wl_debug && t - last_log >= 2000){
+		if(acc != 0 || (nfired & 7) == 0)
+			fprintf(stderr,
+				"foreign-wl: frames done=%d in ~%.1fs beats=%d\n",
+				acc, (t - last_log) / 1000.0, nfired);
+		acc = 0;
+		last_log = t;
+	}
+	return 1;	/* re-arm */
 }
 
 static void
@@ -3057,6 +3087,60 @@ arm_frame_timer(void)
 		wl_event_source_timer_update(wl_frame_timer, 16);
 		wl_timer_armed = 1;
 	}
+}
+
+/* ---------- coalesced repaint ----------
+ * Surface_commit storms (heavy scroll: 200-500 commits/s) each paying a
+ * full composite+blend+publish starve the client of CPU and its frame
+ * clock collapses (observed: 1.2-1.6s dispatches, then 4-fps droughts).
+ * Commits now just mark the slot paint_due; an 8ms loop timer composites
+ * freshest state -- last commit wins, and per-second composite count is
+ * bounded regardless of commit rate.  Structural paths (popup push,
+ * detach) still paint immediately. */
+static struct wl_event_source	*wl_paint_timer;
+static int			wl_paint_armed;
+
+static void
+slot_request_paint(WlSlot *sl)
+{
+	if(sl == NULL)
+		return;
+	sl->paint_due = 1;
+	wl_stat_paintdefers++;
+	if(wl_paint_timer == NULL){
+		/* No loop timer (init ordering): fall back to immediate. */
+		WlSurface *r = sl->nsurfaces > 0 ? sl->surfaces[0] : NULL;
+
+		sl->paint_due = 0;
+		if(r != NULL && r->slot == sl && sl->visible)
+			composite_slot(sl, r);
+		return;
+	}
+	if(!wl_paint_armed){
+		wl_event_source_timer_update(wl_paint_timer, 8);
+		wl_paint_armed = 1;
+	}
+}
+
+static int
+paint_timer_cb(void *data)
+{
+	WlSlot *sl;
+	int n = 0;
+
+	(void)data;
+	wl_paint_armed = 0;
+	for(sl = wl_slots; sl != NULL; sl = sl->next){
+		if(!sl->paint_due)
+			continue;
+		sl->paint_due = 0;
+		if(sl->visible && sl->nsurfaces > 0
+		&& sl->surfaces[0] != NULL && sl->surfaces[0]->slot == sl){
+			composite_slot(sl, sl->surfaces[0]);
+			n++;
+		}
+	}
+	return n > 0;	/* keep ticking while backlog remains */
 }
 
 /* ---------- wl_region ---------- */
@@ -3799,6 +3883,7 @@ composite_slot(WlSlot *slot, WlSurface *root)
 
 	if(slot == NULL || root == NULL)
 		return;
+	wl_stat_composites++;
 	base = (slot->nsurfaces > 0 && slot->surfaces[0] != NULL)
 		? slot->surfaces[0] : root;
 	sc = base->scale > 0 ? base->scale : 1;
@@ -3898,6 +3983,8 @@ copy_shm_to_surface(WlSurface *surf, struct wl_shm_buffer *shm,
 	int has_alpha;
 	const unsigned char *src;
 
+	wl_stat_shmcopies++;
+	WL_ENTER("shm_copy");
 	w = wl_shm_buffer_get_width(shm);
 	h = wl_shm_buffer_get_height(shm);
 	stride = wl_shm_buffer_get_stride(shm);
@@ -4024,11 +4111,20 @@ frame_cb_append_list(WlFrameCb **dst, WlFrameCb **src)
 	WlFrameCb **tail;
 	if(*src == NULL)
 		return;
-	tail = dst;
-	while(*tail != NULL)
-		tail = &(*tail)->next;
+	for(tail = dst; *tail != NULL; tail = &(*tail)->next)
+		;
 	*tail = *src;
 	*src = NULL;
+}
+
+static int
+frame_cb_count(WlFrameCb *l)
+{
+	int n = 0;
+
+	for(; l != NULL; l = l->next)
+		n++;
+	return n;
 }
 
 static void
@@ -4460,6 +4556,8 @@ subsurface_apply_cached(WlSurface *surf, int *armed_frames)
 		return 0;
 	if(surf->has_cached_state){
 		surf->has_cached_state = 0;
+		wl_cached_cbs_peak_decay += surf->n_cached_cbs;
+		surf->has_cached_state = 0;
 		if(surf->cached_input_set){
 			apply_input_region_state(surf, surf->cached_input_set,
 				&surf->cached_input_ops, &surf->n_cached_input_ops);
@@ -4499,6 +4597,7 @@ subsurface_apply_cached(WlSurface *surf, int *armed_frames)
 			if(armed_frames != NULL)
 				*armed_frames = 1;
 		}
+		surf->n_cached_cbs = 0;
 	}
 	return changed;
 }
@@ -4574,6 +4673,7 @@ surface_commit(struct wl_client *c, struct wl_resource *r)
 	int geom_changed = 0;
 	(void)c;
 
+	wl_stat_commits++;
 	if(surf == NULL)
 		return;
 	if(surf->xdg_toplevel != NULL && surf->slot == NULL)
@@ -4629,6 +4729,41 @@ surface_commit(struct wl_client *c, struct wl_resource *r)
 			surf->pending_input_dirty = 0;
 		}
 		frame_cb_append_list(&surf->cached_frame_cbs, &surf->pending_frame_cbs);
+		{
+			/* Bound the cached frame-callback list: while a synced
+			 * subsurface outruns its parent (WebRender every scroll
+			 * tick, parent momentarily quiescent) callbacks piled up
+			 * without limit; the eventual promote paid O(n) and the
+			 * pacing degrade collapsed GTK's frame clock (progressive
+			 * 250->570ms dispatch stalls, then presentation stop).
+			 * Clients pace fine on a handful of dones, so retire the
+			 * surplus immediately. */
+			WlFrameCb **pp;
+			int excess;
+
+			surf->n_cached_cbs = frame_cb_count(surf->cached_frame_cbs);
+			excess = surf->n_cached_cbs - 4;
+			if(excess > 0){
+				pp = &surf->cached_frame_cbs;
+				while(excess > 0 && *pp != NULL){
+					WlFrameCb *cb = *pp;
+
+					*pp = cb->next;
+					if(cb->res != NULL){
+						wl_callback_send_done(cb->res, now_ms());
+						wl_resource_set_user_data(cb->res, NULL);
+						wl_resource_destroy(cb->res);
+					}
+					free(cb);
+					wl_cached_cbs_retired++;
+					surf->n_cached_cbs--;
+					excess--;
+				}
+				surf->n_cached_cbs = frame_cb_count(surf->cached_frame_cbs);
+			}
+			if(surf->n_cached_cbs > wl_cached_cbs_peak)
+				wl_cached_cbs_peak = surf->n_cached_cbs;
+		}
 		surf->has_cached_state = 1;
 		return;
 	}
@@ -4696,8 +4831,7 @@ surface_commit(struct wl_client *c, struct wl_resource *r)
 		}
 	}
 	if(!detached){
-		/* Push-on-map: a popup that commits a buffer while unstacked
-		 * joins the slot stack WITHOUT stealing pointer/keyboard
+		/* Push-on-map: a popup that commits a buffer while unstacked		 * joins the slot stack WITHOUT stealing pointer/keyboard
 		 * focus.  Only xdg_popup.grab() (arriving later or never)
 		 * adds focus side effects -- this branch merely makes the
 		 * menu VISIBLE.  Covers GTK/Firefox paths where grab is
@@ -4716,13 +4850,14 @@ surface_commit(struct wl_client *c, struct wl_resource *r)
 						" buf=(%d,%d) n=%d\n",
 						(void*)surf, surf->pix_w, surf->pix_h,
 						pslot->nsurfaces);
+				composite_slot(pslot, slot_top_surface(pslot));
 			}
 		}
 		WlSurface *root = surface_root(surf);
 		if(root != NULL && root->slot != NULL && root == slot_top_surface(root->slot)){
 			if(surface_needs_composite(root) || child_changed || geom_changed || surf != root){
 				if(pix_changed || child_changed || geom_changed || null_attach)
-					composite_slot(root->slot, root);
+					slot_request_paint(root->slot);
 			}else if(pix_changed){
 				if(resized)
 					publish_surface_to_slot(root->slot, root, 0, 0,
@@ -4736,6 +4871,7 @@ surface_commit(struct wl_client *c, struct wl_resource *r)
 
 	if(armed_frames || surf->frame_cbs != NULL)
 		arm_frame_timer();
+	WL_LEAVE();
 }
 
 static void surface_set_transform(struct wl_client *c, struct wl_resource *r, int32_t t)
@@ -5105,6 +5241,7 @@ xdgp_grab(struct wl_client *client, struct wl_resource *res,
 	if(wl_debug)
 		fprintf(stderr, "foreign-wl: popup grab accepted surf=%p parent=%p\n",
 			(void*)surf, (void*)surf->popup_parent);
+	slot->grab_surf = surf;
 
 	{
 		WlSurface *prev = slot_top_surface(slot);
@@ -6327,6 +6464,8 @@ bind_seat(struct wl_client *client, void *data, uint32_t version, uint32_t id)
 static void
 handle_key_srv(int scancode, int pressed)
 {
+	WL_ENTER("handle_key");
+	wl_last_input_ms = now_ms();
 	uint32_t evdev, t, serial;
 	struct wl_client *client;
 	WlSeatRes *kr;
@@ -6437,6 +6576,26 @@ handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 			if(m == NULL || !m->mapped || (m->pix_w <= 0 &&
 			!(m->geom_set && m->geom_w > 0)))
 				continue;
+			slot_layer_origin(slot, m, &mox, &moy);
+			if(m == slot->grab_surf){
+				/* Active xdg_popup.grab(): the popup OWNS the
+				 * pointer wherever it roams -- this mirrors real
+				 * compositor grab semantics and GTK's expectation.
+				 * Locals may lie outside the menu rect (legal);
+				 * Firefox uses exactly those to detect dismiss
+				 * gestures and suspend item hover.  Routing
+				 * outside-hover to the base instead made the menu
+				 * hallucinate a pointer while the user hovered
+				 * left/above it. */
+				target = m;
+				lx = x - mox / sc0;
+				ly = y - moy / sc0;
+				if(wl_debug)
+					fprintf(stderr,
+						"foreign-wl: popwalk surf=%p GRAB-route"
+						" local=(%d,%d)\n", (void*)m, lx, ly);
+				break;
+			}
 			if(m->geom_set && m->geom_w > 0){
 				lw = m->geom_w;
 				lh = m->geom_h;
@@ -6450,11 +6609,16 @@ handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 			}
 			if(lw <= 0 || lh <= 0)
 				continue;
-			slot_layer_origin(slot, m, &mox, &moy);
 			tx = x - mox / sc0;
 			ty = y - moy / sc0;
-			if(tx < tbx || ty < tby || tx >= tbx + lw || ty >= tby + lh)
+			if(tx < tbx || ty < tby || tx >= tbx + lw || ty >= tby + lh){
+				if(wl_debug && slot->nsurfaces > 1)
+					fprintf(stderr,
+						"foreign-wl: popwalk surf=%p SKIP rect-out"
+						" origin=(%d,%d) rect=(%d,%d,%d,%d) xy=(%d,%d)\n",
+						(void*)m, mox, moy, tbx, tby, lw, lh, x, y);
 				continue;
+			}
 			rx = tx;
 			ry = ty;
 			leaf = pick_pointer_surface(m, tx, ty, &rx, &ry);
@@ -6462,10 +6626,40 @@ handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 				target = leaf;
 				lx = rx;
 				ly = ry;
+			}else if(m->xdg_popup != NULL){
+				/* Popup subtrees can yield no leaf while their state
+				 * settles (input-region churn on the menu surface,
+				 * resizes).  A mapped popup occupying its placed
+				 * rect IS the pointer target there -- menus are
+				 * opaque interactive overlays; letting the point
+				 * fall through to the base delivered events in
+				 * PAGE coordinates while the menu was visibly
+				 * under the cursor (client saw the pointer
+				 * "down-right of where it appears"). */
+				if(wl_debug && slot->nsurfaces > 1)
+					fprintf(stderr,
+						"foreign-wl: popwalk surf=%p fallback-self"
+						" local=(%d,%d)\n", (void*)m, tx, ty);
+				target = m;
+				lx = tx;
+				ly = ty;
+			}else if(wl_debug && slot->nsurfaces > 1){
+				fprintf(stderr,
+					"foreign-wl: popwalk surf=%p no-leaf inreg=(%d,%d)"
+					" pix=(%d,%d) local=(%d,%d)\n",
+					(void*)m, m->input_region_set, m->ninput_ops,
+					m->pix_w, m->pix_h, tx, ty);
 			}
 		}
 		if(target == NULL){
-			slot_layer_origin(slot, top, &mox, &moy);
+			/* Nobody claimed: the BASE layer receives the point --
+			 * compute origin from the BASE (surfaces[0]), not from
+			 * top, which may itself be a popup sitting at a
+			 * completely different origin. */
+			WlSurface *b0 = (slot->nsurfaces > 0
+				&& slot->surfaces[0] != NULL) ? slot->surfaces[0] : top;
+
+			slot_layer_origin(slot, b0, &mox, &moy);
 			target = top;
 			lx = x - mox / sc0;
 			ly = y - moy / sc0;
@@ -6481,6 +6675,10 @@ handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 
 	moved = (!slot->has_last_xy || slot->last_x != x || slot->last_y != y);
 	changed = slot->last_buttons ^ (buttons & 7);
+	wl_stat_ptrs++;
+	wl_last_input_ms = now_ms();
+	if(wheel != 0)
+		wl_stat_axis++;
 	client = wl_resource_get_client(target->res);
 	t = now_ms();
 	if(wl_debug)
@@ -6556,6 +6754,7 @@ handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 	slot->last_y = y;
 	slot->has_last_xy = 1;
 	slot->last_buttons = buttons & 7;
+	WL_LEAVE();
 }
 
 static struct wl_event_source	*wl_paste_timer;
@@ -6873,10 +7072,14 @@ cmd_pipe_cb(int fd, uint32_t mask, void *data)
 				handle_pointer_srv(cmd->slot, cmd->a, cmd->b, cmd->c, cmd->d);
 			break;
 		case CMD_KEY:
+			WL_ENTER("handle_key");
 			handle_key_srv(cmd->a, cmd->b);
+			WL_LEAVE();
 			break;
 		case CMD_DESTROY:
+			WL_ENTER("destroy_slot");
 			destroy_slot_srv(cmd->slot, cmd->a);
+			WL_LEAVE();
 			break;
 		case CMD_WATCH_SLOT:
 			if(cmd->slot != NULL && !dead){
@@ -7209,14 +7412,139 @@ wl_shutdown(void)
 	post_cmd(CMD_SHUTDOWN, NULL, 0, 0, 0, 0);
 }
 
+static unsigned long long	wl_stat_flushslow, wl_stat_flushworst_us;
+
+static long
+us_since(struct timespec *t0)
+{
+	struct timespec t1;
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	return (t1.tv_sec - t0->tv_sec) * 1000000L
+		+ (t1.tv_nsec - t0->tv_nsec) / 1000L;
+}
+
+static void
+flush_clients_timed(void)
+{
+	struct timespec t0;
+	long us;
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	wl_display_flush_clients(wl_dpy);
+	us = us_since(&t0);
+	if(us > wl_stat_flushworst_us)
+		wl_stat_flushworst_us = us;
+	if(us > 15000 && wl_debug)
+		fprintf(stderr,
+			"foreign-wl: flush_clients SLOW %.1fms"
+			" (client not reading? sockq backed up)\n",
+			us / 1000.0);
+}
+
+
+static void wl_watchdog_tick(void);
+
+static void
+wl_watchdog_tick(void)
+{
+	static uint32_t last_done_ms, last_in_ms, last_report;
+	uint32_t now;
+
+	now = now_ms();
+	if(last_done_ms == 0){
+		last_done_ms = now;
+		last_in_ms = now;
+		return;
+	}
+	if(wl_last_done_send_ms > last_done_ms)
+		last_done_ms = wl_last_done_send_ms;
+	if(wl_last_input_ms > last_in_ms)
+		last_in_ms = wl_last_input_ms;
+	/* Client gone quiet while we keep forwarding its input: the felt
+	 * freeze lives inside the client (Gecko main thread), not here. */
+	if(now - last_done_ms > 1200 && now - last_in_ms < 500
+	&& now - last_report > 3000 && wl_debug){
+		fprintf(stderr,
+			"foreign-wl: CLIENT QUIET %.1fs while input flowing"
+			" (gecko main-thread pause suspected)\n",
+			(now - last_done_ms) / 1000.0);
+		last_report = now;
+	}
+}
+
+static void*
+wl_watchdog_thread(void *arg)
+{
+	(void)arg;
+	while(wl_running){
+		sleep(1);
+		if(wl_now_in != NULL){
+			wl_now_in_ms++;
+			if(wl_now_in_ms == 1 || wl_now_in_ms == 5
+			|| (wl_now_in_ms > 5 && wl_now_in_ms % 5 == 0))
+				fprintf(stderr,
+					"foreign-wl: handler '%s' resident %.1fs\n",
+					wl_now_in, (double)wl_now_in_ms);
+		}else
+			wl_now_in_ms = 0;
+		wl_watchdog_tick();
+	}
+	return NULL;
+}
+
 static void*
 wl_server_thread(void *arg)
 {
 	(void)arg;
 	while(wl_running){
-		wl_display_flush_clients(wl_dpy);
+		struct timespec t0, t1;
+		long dt;
+		const char *kind;
+		unsigned long long c0, cp0, s0, p0, a0;
+
+		c0 = wl_stat_commits;
+		cp0 = wl_stat_composites;
+		s0 = wl_stat_shmcopies;
+		p0 = wl_stat_ptrs;
+		a0 = wl_stat_axis;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		flush_clients_timed();
 		if(wl_event_loop_dispatch(wl_loop, -1) < 0 && errno != EINTR)
 			break;
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		dt = (t1.tv_sec - t0.tv_sec) * 1000L
+			+ (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+		if(dt > 250){
+			/* Classified STRICTLY over THIS dispatch window:
+			 * work-attributable deltas distinguish a handler stall
+			 * from client-induced idle (Gecko main-thread pauses
+			 * mid-scroll/menu-build). */
+			if(c0 == wl_stat_commits && cp0 == wl_stat_composites
+			&& s0 == wl_stat_shmcopies && p0 == wl_stat_ptrs
+			&& a0 == wl_stat_axis)
+				kind = "IDLE";
+			else
+				kind = "STALL";
+			fprintf(stderr,
+				"foreign-wl: wlloop %s %.3fs:"
+				" commits=%llu composites=%llu shmcopies=%llu"
+				" ptrs=%llu axis=%llu cbsretired=%llu"
+				" peakcachedcbs=%llu(+decay %llu)"
+				" flushslow=%llu worst=%lluus"
+				" paintdefers=%llu\n",
+				kind, dt / 1000.0,
+				wl_stat_commits - c0,
+				wl_stat_composites - cp0,
+				wl_stat_shmcopies - s0,
+				wl_stat_ptrs - p0,
+				wl_stat_axis - a0,
+				wl_cached_cbs_retired, wl_cached_cbs_peak,
+				wl_cached_cbs_peak_decay,
+				wl_stat_flushslow, wl_stat_flushworst_us,
+				wl_stat_paintdefers);
+			wl_stat_flushslow = 0;
+			wl_stat_flushworst_us = 0;
+		}
 	}
 	return NULL;
 }
@@ -7282,6 +7610,7 @@ wl_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 	wl_loop = wl_display_get_event_loop(wl_dpy);
 	wl_event_loop_add_fd(wl_loop, cmd_pipe[0], WL_EVENT_READABLE, cmd_pipe_cb, NULL);
 	wl_frame_timer = wl_event_loop_add_timer(wl_loop, frame_timer_cb, NULL);
+	wl_paint_timer = wl_event_loop_add_timer(wl_loop, paint_timer_cb, NULL);
 
 	/* Promote any snarf pushed before the first Embed window started */
 	pthread_mutex_lock(&clip_mu);
@@ -7302,6 +7631,12 @@ wl_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 		fprintf(stderr, "foreign-wl: listening on WAYLAND_DISPLAY=%s\n", wl_sock_name);
 
 	spawn_masked_thread(wl_server_thread, NULL);
+	{
+		pthread_t wdt;
+
+		if(pthread_create(&wdt, NULL, wl_watchdog_thread, NULL) == 0)
+			pthread_detach(wdt);
+	}
 	return 0;
 }
 
