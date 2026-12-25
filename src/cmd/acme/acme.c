@@ -676,11 +676,14 @@ mousethread(void *v)
 	Plumbmsg *pm;
 	Mouse m;
 	char *act;
+	int acmedbg, mt_lb;
 	enum { MResize, MMouse, MPlumb, MWarnings, MPtyout, NMALT };
 	enum { Shift = 5 };
 	static Alt alts[NMALT+1];
 
 	USED(v);
+	acmedbg = foreigndebug();
+	mt_lb = 0;
 	threadsetname("mousethread");
 	alts[MResize].c = mousectl->resizec;
 	alts[MResize].v = nil;
@@ -765,11 +768,29 @@ mousethread(void *v)
 			}
 			mousetext = t;
 			foreignhover(t, m);
-			if(t == nil)
+			if(t == nil){
+				if(acmedbg && m.buttons != mt_lb){
+					mt_lb = m.buttons;
+					fprint(2, "[mt] b=%d t=nil\n", m.buttons);
+				}
 				goto Continue;
+			}
 			w = t->w;
-			if(t==nil || m.buttons==0)
+			if(t==nil || m.buttons==0){
+				if(acmedbg && m.buttons != mt_lb){
+					mt_lb = m.buttons;
+					fprint(2, "[mt] b=%d t=%p what=%d kind=%d\n",
+						m.buttons, (void*)t, t->what,
+						w != nil ? w->kind : -1);
+				}
 				goto Continue;
+			}
+			if(acmedbg && m.buttons != mt_lb){
+				mt_lb = m.buttons;
+				fprint(2, "[mt] b=%d t=%p what=%d kind=%d\n",
+					m.buttons, (void*)t, t->what,
+					w != nil ? w->kind : -1);
+			}
 			but = 0;
 			if(m.buttons == 1)
 				but = 1;
@@ -875,8 +896,16 @@ mousethread(void *v)
 					if(t->w!=nil && t==&t->w->body)
 						activewin = t->w;
 				}else if(m.buttons & 2){
-					if(textselect2(t, &q0, &q1, &argt))
+					if(acmedbg)
+						fprint(2, "[mt] mid t=%p what=%d\n",
+							(void*)t, t->what);
+					if(textselect2(t, &q0, &q1, &argt)){
+						if(acmedbg)
+							fprint(2, "[mt] exec t=%p q0=%ud q1=%ud n=%ud\n",
+								(void*)t, q0, q1, q1-q0);
 						execute(t, q0, q1, FALSE, argt);
+					}else if(acmedbg)
+						fprint(2, "[mt] sel2 FAILED t=%p\n", (void*)t);
 				}else if(m.buttons & (4|(4<<Shift))){
 					if((m.buttons & ~(4|(4<<Shift))) != 0){
 						while(mousectl->m.buttons && nbrecv(mousectl->c, &mousectl->m) > 0)

@@ -595,7 +595,7 @@ static uint mousems;
  * not held; Ctrl/Alt-click change the mapping, so the release must
  * clear what the press set) and the time of its last release.
  */
-enum { Nsdlbut = 8, Debouncens = 40*1000*1000 };
+enum { Nsdlbut = 8, Debouncedownns = 40*1000*1000, Debounceupns = 8*1000*1000 };
 static int sdlbutmap[Nsdlbut];
 static Uint64 sdlbutdown[Nsdlbut];
 static Uint64 sdlbutup[Nsdlbut];
@@ -735,15 +735,19 @@ sdlloop(void)
 			if(b == 0 || sb >= Nsdlbut)
 				break;
 			/*
-			 * Drop duplicate presses within Debouncens (e.g. ThinkPad
-			 * X230 double-delivered middle click).  If sdlbutmap[sb] is
+			 * Drop duplicate presses within Debouncedownns (e.g. ThinkPad
+			 * X230 double-delivered middle click: electrical ghosts ride
+			 * the same USB frame, well under 10ms).  If sdlbutmap[sb] is
 			 * still set long after the prior press, its release was lost:
 			 * clear the stale entry instead of wedging the button.
 			 */
 			if(sdlbutmap[sb] != 0) {
-				if(ev.button.timestamp < sdlbutdown[sb] + Debouncens) {
+				if(ev.button.timestamp < sdlbutdown[sb] + Debouncedownns) {
 					if(debugmouse)
-						fprint(2, "acme: mouse down dropped as duplicate\n");
+						fprint(2, "acme: mouse down dropped as duplicate"
+							" (dt-down=%.2fms)\n",
+							(double)(ev.button.timestamp -
+								sdlbutdown[sb])/1e6);
 					break;
 				}
 				sdlbutmap[sb] = 0;
@@ -751,9 +755,18 @@ sdlloop(void)
 				if(buttons == 0)
 					kbuttons = 0;
 			}
-			if(sdlbutup[sb] != 0 && ev.button.timestamp < sdlbutup[sb] + Debouncens) {
+			/*
+			 * Bounce window after a release is SHORT: 40ms here silently
+			 * swallowed legitimate fast re-taps of the same button (the
+			 * press died AND its release then hit sdlbutmap==0, erasing
+			 * the entire click).  8ms still covers contact chatter.
+			 */
+			if(sdlbutup[sb] != 0 && ev.button.timestamp < sdlbutup[sb] + Debounceupns) {
 				if(debugmouse)
-					fprint(2, "acme: mouse down dropped as duplicate\n");
+					fprint(2, "acme: mouse down dropped as bounce"
+						" (dt-up=%.2fms)\n",
+						(double)(ev.button.timestamp -
+							sdlbutup[sb])/1e6);
 				break;
 			}
 			/* Clear any stale modifier bit that SDL already knows is up */
@@ -817,7 +830,7 @@ sdlloop(void)
 			mousems = (uint)(ev.motion.timestamp / 1000000);
 			/* Self-heal if a button-up was lost while the OS reports no buttons held */
 			if((buttons || kbuttons) && ev.motion.state == 0
-			&& ev.motion.timestamp >= lastbutdown + Debouncens) {
+			&& ev.motion.timestamp >= lastbutdown + Debouncedownns) {
 				memset(sdlbutmap, 0, sizeof sdlbutmap);
 				buttons = 0;
 				kbuttons = 0;

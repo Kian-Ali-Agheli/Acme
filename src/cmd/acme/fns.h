@@ -45,6 +45,7 @@ void	foreignunfocus(void);
 int	foreigngetsel(Window*, char**, long*);
 void	foreignpastetext(Window*, char*, long);
 void	foreignshutdown(void);
+int	foreigndebug(void);
 void	foreignclose(Window*);
 void	foreignkill(Window*);
 void	embedcmd(Text*, Text*, Text*, int, int, Rune*, int);

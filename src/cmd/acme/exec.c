@@ -231,6 +231,53 @@ isexecc(int c)
 	return c=='<' || c=='|' || c=='>';
 }
 
+/*
+ * Brief visual "there is nothing here to run" pulse over a window's tag
+ * (option D): snapshot the tag strip, tint it, restore the exact pixels.
+ * Silent, textless, and self-undoes.
+ */
+static QLock	fl_lk;
+static Image	*fl_save;	/* snapshot of the flashed strip */
+static Rectangle fl_saver;	/* fl_save capacity */
+static Image	*fl_tint;	/* pale-yellow mix */
+
+static void
+tagflash(Text *bt)
+{
+	Rectangle r;
+
+	if(bt == nil || bt->w == nil || display == nil || screen == nil)
+		return;
+	r = bt->fr.r;
+	if(rectclip(&r, bt->all) == 0 || Dx(r) <= 0 || Dy(r) <= 0)
+		return;
+	qlock(&fl_lk);
+	if(fl_tint == nil)
+		fl_tint = allocimagemix(display, DPaleyellow, DWhite);
+	if(fl_tint == nil){
+		qunlock(&fl_lk);
+		return;
+	}
+	if(fl_save == nil || Dx(r) > Dx(fl_saver) || Dy(r) > Dy(fl_saver)){
+		if(fl_save != nil)
+			freeimage(fl_save);
+		fl_save = allocimage(display, Rect(0, 0, Dx(r), Dy(r)),
+			screen->chan, 0, DWhite);
+		if(fl_save == nil){
+			qunlock(&fl_lk);
+			return;
+		}
+		fl_saver = fl_save->r;
+	}
+	draw(fl_save, fl_save->r, screen, nil, r.min);
+	draw(screen, r, fl_tint, nil, fl_tint->r.min);
+	flushimage(display, 1);
+	sleep(150);
+	draw(screen, r, fl_save, nil, fl_save->r.min);
+	flushimage(display, 1);
+	qunlock(&fl_lk);
+}
+
 void
 execute(Text *t, uint aq0, uint aq1, int external, Text *argt)
 {
@@ -248,24 +295,62 @@ execute(Text *t, uint aq0, uint aq1, int external, Text *argt)
 		if(t->q1>t->q0 && t->q0<=q0 && q0<=t->q1){
 			q0 = t->q0;
 			q1 = t->q1;
+			if(foreigndebug())
+				fprint(2, "[xc] sel q0=%ud q1=%ud\n", q0, q1);
 		}else{
 			while(q1<t->file->b.nc && isexecc(c=textreadc(t, q1)) && c!=':')
 				q1++;
 			while(q0>0 && isexecc(c=textreadc(t, q0-1)) && c!=':')
 				q0--;
-			if(q1 == q0)
+			if(q1 == q0){
+				tagflash(t->w != nil ? &t->w->tag : t);
+				if(foreigndebug()){
+					char *ctx, *cc;
+					Rune rb[34];
+					int i, nr, lo;
+
+					lo = (int)q0 - 16;
+					if(lo < 0)
+						lo = 0;
+					nr = t->file->b.nc - (uint)lo;
+					if(nr > 32)
+						nr = 32;
+					for(i = 0; i < nr; i++)
+						rb[i] = textreadc(t, (uint)lo + i);
+					ctx = runetobyte(rb, nr);
+					cc = runetobyte((Rune*)&c, 1);
+					fprint(2, "[xc] DEAD aq0=%ud nc=%ud sel=(%ud,%ud)"
+						" c@aq0='%s' ctx[%d..]='%s'\n",
+						aq0, t->file->b.nc, t->q0, t->q1,
+						cc != nil ? cc : "?", lo,
+						ctx != nil ? ctx : "");
+					free(ctx);
+					free(cc);
+				}
 				return;
+			}
 		}
 	}
 	r = runemalloc(q1-q0);
 	bufread(&t->file->b, q0, r, q1-q0);
+	if(foreigndebug()){
+		char *dbg = runetobyte(r, q1-q0);
+
+		fprint(2, "[xc] word q0=%ud q1=%ud '%s'\n", q0, q1, dbg);
+		free(dbg);
+	}
 	if(t->w != nil && t->w->kind == WBForeign && t == &t->w->tag){
 		if(foreignmenucmd(t->w, r, q1-q0, q0)){
+			if(foreigndebug())
+				fprint(2, "[xc] menu handled\n");
 			free(r);
 			return;
 		}
 	}
 	e = lookup(r, q1-q0);
+	if(foreigndebug())
+		fprint(2, "[xc] verdict e=%p wb=%d\n", (void*)e,
+			t->w != nil ? t->w->kind : -1);
 	if(!external && t->w!=nil && t->w->nopen[QWevent]>0){
 		f = 0;
 		if(e)
