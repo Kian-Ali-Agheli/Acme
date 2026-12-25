@@ -16,12 +16,17 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
+          # SDL3 isn't in the 22.04 archive; use the (third-party)
+          # kde-nepo PPA which packages libsdl3-dev for jammy, and the
+          # correct xkbcommon package spelling.
+          sudo add-apt-repository -y ppa:kde-nepo/sdl3
+          sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc make pkg-config \
             libsdl3-dev libfreetype-dev libfontconfig-dev zlib1g-dev \
             libharfbuzz-dev libwayland-dev wayland-protocols \
             libx11-dev libxext-dev libxres-dev libxtst-dev \
-            libdbus-1-dev xkbcommon-dev \
+            libdbus-1-dev libxkbcommon-dev \
             libfuse2 file
         # ubuntu-22.04 pins an older glibc => wider AppImage compatibility.
 
