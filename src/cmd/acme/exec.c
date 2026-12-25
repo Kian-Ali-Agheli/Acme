@@ -18,14 +18,33 @@
 #include <libsec.h>
 #include <9pclient.h>
 #include <signal.h>
-#ifdef _WIN32
-/* UCRT64 has no <poll.h>; Winsock's WSAPoll is the twin (see
- * foreign.c for the full coexistence commentary).  The pipe fds fed
- * to foreignpipeproc are C-runtime fds; _get_osfhandle bridges them
- * to SOCKET-sized HANDLES that WSAPoll demands. */
-#define WIN32_LEAN_AND_MEAN
+#if defined(_WIN32) && !defined(__CYGWIN__)
+/* Native-Windows coexistence (plan9 headers are already in: draw.h/
+ * thread.h at top of file). thread.h #defines recv/send ->
+ * chanrecv/chansend; winsock2's prototypes spelled recv/send would
+ * macro-expand into bogus chanrecv(SOCKET,...) redeclarations, so we
+ * disable those two mappings across the winsock inclusion and RESTORE
+ * them afterward (thread.h's mapping is documented, stable behavior):
+ *   - NOMINMAX keeps fns.h min/max prototypes valid;
+ *   - Rectangle/Point renamed across windows.h (wingdi fn + typedef);
+ *   - io.h gives _pipe/_get_osfhandle for the WSAPoll bridge below. */
+#pragma push_macro("recv")
+#pragma push_macro("send")
+#undef recv
+#undef send
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define Rectangle win_Rectangle
+#define Point     win_Point
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
+#include <io.h>
+#undef Rectangle
+#undef Point
+#pragma pop_macro("recv")
+#pragma pop_macro("send")
 #define POLLIN_POLLMASK POLLRDNORM
 #else
 #include <poll.h>
@@ -1954,6 +1973,15 @@ foreignpipeproc(void *v)
 	size_t inoff = 0;
 	Waitmsg *wm;
 
+#if defined(_WIN32) && !defined(__CYGWIN__)
+	/* Native Windows has no fork(); this whole code path is
+	 * POSIX-centric (fork/waitmsg/select-over-fds).  Compile the
+	 * portable branch on Linux/macOS/Cygwin; on native Windows the
+	 * >|< pipes go through the pipe/temp-file mechanism in pipecmd.c
+	 * instead (via cmd verb), so keep this routine as a no-op rather
+	 * than reimplementing a thread+ overlapped-pipes twin. */
+	return;
+#else
 	signal(SIGPIPE, SIG_IGN);
 
 	if(fp->op == '>' || fp->op == '|')
@@ -2117,6 +2145,7 @@ cleanup:
 		fsysdelid(fp->md);
 	winclose(fp->win);
 	free(fp);
+#endif /* !_WIN32 (foreignpipeproc body) */
 }
 
 void
