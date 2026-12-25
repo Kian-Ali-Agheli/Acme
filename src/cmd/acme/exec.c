@@ -18,7 +18,19 @@
 #include <libsec.h>
 #include <9pclient.h>
 #include <signal.h>
+#ifdef _WIN32
+/* UCRT64 has no <poll.h>; Winsock's WSAPoll is the twin (see
+ * foreign.c for the full coexistence commentary).  The pipe fds fed
+ * to foreignpipeproc are C-runtime fds; _get_osfhandle bridges them
+ * to SOCKET-sized HANDLES that WSAPoll demands. */
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#define POLLIN_POLLMASK POLLRDNORM
+#else
 #include <poll.h>
+#define POLLIN_POLLMASK POLLIN
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include "dat.h"
@@ -1986,25 +1998,47 @@ foreignpipeproc(void *v)
 
 	/* Simultaneously feed stdin and drain stdout/stderr to prevent pipe deadlock */
 	while(inpipe[1] >= 0 || outpipe[0] >= 0 || errpipe[0] >= 0){
+#ifdef _WIN32
+		WSAPOLLFD pfds_[3];
+#define PFDS pfds_
+#else
 		struct pollfd pfds[3];
+#define PFDS pfds
+#endif
 		int nfds = 0, i_in = -1, i_out = -1, i_err = -1;
 
 		if(inpipe[1] >= 0){
 			i_in = nfds;
+#ifdef _WIN32
+			pfds_[nfds].fd = (SOCKET)_get_osfhandle(inpipe[1]);
+#else
 			pfds[nfds].fd = inpipe[1];
+#endif
 			pfds[nfds++].events = POLLOUT;
 		}
 		if(outpipe[0] >= 0){
 			i_out = nfds;
+#ifdef _WIN32
+			pfds_[nfds].fd = (SOCKET)_get_osfhandle(outpipe[0]);
+#else
 			pfds[nfds].fd = outpipe[0];
+#endif
 			pfds[nfds++].events = POLLIN;
 		}
 		if(errpipe[0] >= 0){
 			i_err = nfds;
+#ifdef _WIN32
+			pfds_[nfds].fd = (SOCKET)_get_osfhandle(errpipe[0]);
+#else
 			pfds[nfds].fd = errpipe[0];
+#endif
 			pfds[nfds++].events = POLLIN;
 		}
+#ifdef _WIN32
+		if(WSAPoll(pfds_, nfds, -1) < 0){
+#else
 		if(poll(pfds, nfds, -1) < 0){
+#endif
 			if(errno == EINTR)
 				continue;
 			break;
