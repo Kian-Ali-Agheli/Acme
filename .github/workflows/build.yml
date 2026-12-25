@@ -79,7 +79,8 @@ jobs:
           APPDIR=Acme.AppDir
           mkdir -p $APPDIR/usr/bin \
                    $APPDIR/usr/share/icons/hicolor/256x256/apps \
-                   $APPDIR/usr/share/applications
+                   $APPDIR/usr/share/applications \
+                   $APPDIR/usr/share/metainfo
           cp bin/acme $APPDIR/usr/bin/
           for s in 256 128 64 48 32 16; do
             d=$APPDIR/usr/share/icons/hicolor/${s}x${s}/apps
@@ -87,7 +88,10 @@ jobs:
             inkscape --export-type=png --export-width=$s --export-height=$s \
               --export-filename=$d/acme.png icons/anvil.svg || true
           done
-          cp $APPDIR/usr/share/icons/hicolor/256x256/apps/acme.png $APPDIR/.DirIcon 2>/dev/null || true
+          # Icon: in AppDir TOP LEVEL (Icon=acme resolves here first);
+          # appimagetool generates .DirIcon from it.
+          cp $APPDIR/usr/share/icons/hicolor/256x256/apps/acme.png \
+             $APPDIR/acme.png
           printf '%s\n' \
             '[Desktop Entry]' \
             'Type=Application' \
@@ -97,9 +101,40 @@ jobs:
             'Exec=acme' \
             'Icon=acme' \
             'StartupWMClass=acme' \
-            'Categories=Development;Utility;TextEditor;' \
+            'Categories=Development;TextEditor;' \
             > $APPDIR/acme.desktop
           cp $APPDIR/acme.desktop $APPDIR/usr/share/applications/
+          # AppStream metadata (appimagetool warns; nice-to-have in menus)
+          printf '%s\n' \
+            '<?xml version="1.0" encoding="UTF-8"?>' \
+            '<component type="desktop-application">' \
+            '  <id>acme</id>' \
+            '  <metadata_license>MIT</metadata_license>' \
+            '  <project_license>MIT</project_license>' \
+            '  <name>Acme</name>' \
+            '  <summary>Plan 9 style editor with embedded applications</summary>' \
+            '  <description>' \
+            '    <p>Acme is the Plan 9 text editor/user-interface philosophy,' \
+            '    rebuilt as a standalone SDL3 application with live embedding' \
+            '    of X11/Wayland apps such as Firefox into editor panes.</p>' \
+            '  </description>' \
+            '  <launchable type="desktop-id">acme.desktop</launchable>' \
+            '  <url type="homepage">https://github.com/Kian-Ali-Agheli/Acme</url>' \
+            '  <provides><binary>acme</binary></provides>' \
+            '  <releases><release version="1.0" date="2026-12-25"/></releases>' \
+            '  <content_rating type="oars-1.1"/>' \
+            '</component>' \
+            > $APPDIR/usr/share/metainfo/acme.appdata.xml
+          # AppRun: prefer the upstream patched-linaro AppRun (sets
+          # LD_LIBRARY_PATH etc.); symlink-to-binary is minimal mode.
+          # Use the plain robust script: resolves $ORIGIN correctly.
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'HERE="$(dirname "$(readlink -f "$0")")"' \
+            'exec "$HERE/usr/bin/acme" "$@"' \
+            > $APPDIR/AppRun
+          chmod +x $APPDIR/AppRun
+          chmod -R a+rX $APPDIR
 
       - name: Package AppImage
         run: |
