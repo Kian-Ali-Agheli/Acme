@@ -21,6 +21,7 @@ jobs:
           # in the archive.
           sudo apt-get install -y --no-install-recommends \
             gcc make pkg-config cmake ninja-build git ca-certificates \
+            librsvg2-bin \
             libfreetype-dev libfontconfig-dev zlib1g-dev \
             libharfbuzz-dev libwayland-dev wayland-protocols \
             libx11-dev libxext-dev libxres-dev libxtst-dev \
@@ -82,14 +83,21 @@ jobs:
                    $APPDIR/usr/share/applications \
                    $APPDIR/usr/share/metainfo
           cp bin/acme $APPDIR/usr/bin/
+          # Icon ladder: rsvg-convert (librsvg2-bin, small) with
+          # inkscape as fallback; both render our anvil.svg.
           for s in 256 128 64 48 32 16; do
             d=$APPDIR/usr/share/icons/hicolor/${s}x${s}/apps
             mkdir -p $d
-            inkscape --export-type=png --export-width=$s --export-height=$s \
-              --export-filename=$d/acme.png icons/anvil.svg || true
+            if command -v rsvg-convert >/dev/null; then
+              rsvg-convert -w $s -h $s -o $d/acme.png icons/anvil.svg
+            elif command -v inkscape >/dev/null; then
+              inkscape --export-type=png --export-width=$s --export-height=$s \
+                --export-filename=$d/acme.png icons/anvil.svg
+            else
+              echo "no SVG rasterizer found" >&2; exit 1
+            fi
+            test -s $d/acme.png || { echo "empty icon $s" >&2; exit 1; }
           done
-          # Icon: in AppDir TOP LEVEL (Icon=acme resolves here first);
-          # appimagetool generates .DirIcon from it.
           cp $APPDIR/usr/share/icons/hicolor/256x256/apps/acme.png \
              $APPDIR/acme.png
           printf '%s\n' \
@@ -198,7 +206,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          brew install sdl3 fontconfig freetype harfbuzz pkg-config
+          brew install sdl3 fontconfig freetype harfbuzz pkg-config librsvg
 
       - name: Build
         run: |
@@ -227,18 +235,16 @@ jobs:
             '  <key>CFBundleIconFile</key><string>acme</string>' \
             '</dict>' \
             '</plist>'; } > $APP/Info.plist
-          # Icon: render anvil to iconset, convert with iconutil when available
-          if command -v inkscape >/dev/null; then
+          # Icon: render anvil to iconset via rsvg-convert (brew librsvg)
+          if command -v rsvg-convert >/dev/null; then
             for s in 16 32 128 256 512; do
-              inkscape --export-type=png --export-width=$s --export-height=$s \
-                --export-filename=/tmp/acme_$s.png icons/anvil.svg || true
+              rsvg-convert -w $s -h $s -o /tmp/acme_$s.png icons/anvil.svg
             done
             mkdir -p /tmp/acme.iconset
             cp /tmp/acme_16.png  /tmp/acme.iconset/icon_16x16.png
             cp /tmp/acme_32.png  /tmp/acme.iconset/icon_16x16@2x.png
             cp /tmp/acme_32.png  /tmp/acme.iconset/icon_32x32.png
-            d=/tmp/acme.iconset/icon_32x32@2x.png; s=64
-            inkscape --export-type=png --export-width=$s --export-height=$s --export-filename=$d icons/anvil.svg
+            rsvg-convert -w 64 -h 64 -o /tmp/acme.iconset/icon_32x32@2x.png icons/anvil.svg
             cp /tmp/acme_128.png /tmp/acme.iconset/icon_128x128.png
             cp /tmp/acme_256.png /tmp/acme.iconset/icon_128x128@2x.png
             cp /tmp/acme_256.png /tmp/acme.iconset/icon_256x256.png
