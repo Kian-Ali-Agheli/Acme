@@ -129,7 +129,9 @@ jobs:
 
   macos:
     name: macOS bundle
-    runs-on: macos-14
+    runs-on: macos-15 # macos-14 retired by GH (scheduling error
+    # '...-arm64-us-default is not supported'); macos-15 = current
+    # Apple Silicon image, brew sdl3 stable.
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
