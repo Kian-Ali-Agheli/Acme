@@ -1,0 +1,179 @@
+name: build
+
+on:
+  push:
+    branches: [master, main, ci]
+  workflow_dispatch:
+
+jobs:
+  linux:
+    name: Linux AppImage
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc make pkg-config \
+            libsdl3-dev libfreetype-dev libfontconfig-dev zlib1g-dev \
+            libharfbuzz-dev libwayland-dev wayland-protocols \
+            libx11-dev libxext-dev libxres-dev libxtst-dev \
+            libdbus-1-dev xkbcommon-dev \
+            libfuse2 file
+        # ubuntu-22.04 pins an older glibc => wider AppImage compatibility.
+
+      - name: Build
+        run: |
+          make -j"$(nproc)"
+          file bin/acme
+          ldd bin/acme | head -30 || true
+
+      - name: Assemble AppDir
+        run: |
+          APPDIR=Acme.AppDir
+          mkdir -p $APPDIR/usr/bin \
+                   $APPDIR/usr/share/icons/hicolor/256x256/apps \
+                   $APPDIR/usr/share/applications
+          cp bin/acme $APPDIR/usr/bin/
+          for s in 256 128 64 48 32 16; do
+            d=$APPDIR/usr/share/icons/hicolor/${s}x${s}/apps
+            mkdir -p $d
+            inkscape --export-type=png --export-width=$s --export-height=$s \
+              --export-filename=$d/acme.png icons/anvil.svg || true
+          done
+          cp $APPDIR/usr/share/icons/hicolor/256x256/apps/acme.png $APPDIR/.DirIcon 2>/dev/null || true
+          printf '%s\n' \
+            '[Desktop Entry]' \
+            'Type=Application' \
+            'Name=Acme' \
+            'GenericName=Editor' \
+            'Comment=Plan 9 style editor with embedded applications' \
+            'Exec=acme' \
+            'Icon=acme' \
+            'StartupWMClass=acme' \
+            'Categories=Development;Utility;TextEditor;' \
+            > $APPDIR/acme.desktop
+          cp $APPDIR/acme.desktop $APPDIR/usr/share/applications/
+
+      - name: Package AppImage
+        run: |
+          wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool-x86_64.AppImage
+          ARCH=x86_64 ./appimagetool-x86_64.AppImage --appimage-extract-and-run Acme.AppDir Acme-x86_64.AppImage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Acme-linux-x86_64
+          path: Acme-x86_64.AppImage
+
+  windows:
+    name: Windows exe
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: git make
+          pacboy: >-
+            toolchain:p
+            sdl3:p
+            fontconfig:p
+            freetype:p
+            harfbuzz:p
+
+      - name: Build
+        run: |
+          export PATH="/ucrt64/bin:/usr/bin:$PATH"
+          make -j"$(nproc)"
+          file bin/acme.exe || true
+
+      - name: Smoke test (loads, exits)
+        run: |
+          ./bin/acme.exe &
+          sleep 3
+          kill %1 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Acme-windows-x86_64
+          path: bin/acme.exe
+
+  macos:
+    name: macOS bundle
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          brew install sdl3 fontconfig freetype harfbuzz pkg-config
+
+      - name: Build
+        run: |
+          make -j"$(sysctl -n hw.ncpu)"
+          file bin/acme
+
+      - name: Assemble Acme.app
+        run: |
+          APP=Acme.app/Contents
+          mkdir -p $APP/MacOS $APP/Resources
+          cp bin/acme $APP/MacOS/acme
+          { printf '%s\n' \
+            '<?xml version="1.0" encoding="UTF-8"?>' \
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+            '<plist version="1.0">' \
+            '<dict>' \
+            '  <key>CFBundleName</key><string>Acme</string>' \
+            '  <key>CFBundleDisplayName</key><string>Acme</string>' \
+            '  <key>CFBundleIdentifier</key><string>io.github.kianaliagheli.acme</string>' \
+            '  <key>CFBundleExecutable</key><string>acme</string>' \
+            '  <key>CFBundlePackageType</key><string>APPL</string>' \
+            '  <key>CFBundleShortVersionString</key><string>1.0</string>' \
+            '  <key>CFBundleVersion</key><string>1</string>' \
+            '  <key>LSMinimumSystemVersion</key><string>12.0</string>' \
+            '  <key>NSHighResolutionCapable</key><true/>' \
+            '  <key>CFBundleIconFile</key><string>acme</string>' \
+            '</dict>' \
+            '</plist>'; } > $APP/Info.plist
+          # Icon: render anvil to iconset, convert with iconutil when available
+          if command -v inkscape >/dev/null; then
+            for s in 16 32 128 256 512; do
+              inkscape --export-type=png --export-width=$s --export-height=$s \
+                --export-filename=/tmp/acme_$s.png icons/anvil.svg || true
+            done
+            mkdir -p /tmp/acme.iconset
+            cp /tmp/acme_16.png  /tmp/acme.iconset/icon_16x16.png
+            cp /tmp/acme_32.png  /tmp/acme.iconset/icon_16x16@2x.png
+            cp /tmp/acme_32.png  /tmp/acme.iconset/icon_32x32.png
+            d=/tmp/acme.iconset/icon_32x32@2x.png; s=64
+            inkscape --export-type=png --export-width=$s --export-height=$s --export-filename=$d icons/anvil.svg
+            cp /tmp/acme_128.png /tmp/acme.iconset/icon_128x128.png
+            cp /tmp/acme_256.png /tmp/acme.iconset/icon_128x128@2x.png
+            cp /tmp/acme_256.png /tmp/acme.iconset/icon_256x256.png
+            cp /tmp/acme_512.png /tmp/acme.iconset/icon_256x256@2x.png
+            iconutil -c icns /tmp/acme.iconset -o $APP/Resources/acme.icns || true
+          fi
+
+      - name: Ad-hoc codesign
+        run: |
+          codesign --force --deep -s - Acme.app || true
+
+      - name: Zip bundle
+        run: |
+          zip -qry Acme-macos.zip Acme.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Acme-macos
+          path: Acme-macos.zip
