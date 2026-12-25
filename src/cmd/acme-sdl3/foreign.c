@@ -19,8 +19,6 @@
 #include "foreign-backend.h"
 #include "foreign-menu.h"
 
-static void sd_alarm_fire(int);
-static void sd_completion_marker(void);
 static void *sd_exit_guard(void*);
 
 /*
@@ -62,9 +60,22 @@ foreign_supervised_exits(char *msg)
 static void *
 sd_exit_guard(void *arg)
 {
+	vlong t0, dt;
+
 	(void)arg;
-	sleep(3);
-	fprintf(stderr, "[sd] threadexitsall did NOT complete in 3s;"
+	t0 = nsec();
+	/* Plain sleep() is sliced short by signal delivery -- and exit
+	 * time is a signal storm (mass child reaping delivers "sys:
+	 * child" notes for every process in the dying groups), which
+	 * made the guard fire at ~750ms believing 3s had passed.  Enforce
+	 * the deadline against the monotonic clock instead. */
+	for(;;){
+		usleep(50000);
+		dt = nsec() - t0;
+		if(dt >= 3000000000LL)
+			break;
+	}
+	fprintf(stderr, "[sd] graceful exit stalled >3s;"
 		" forcing process exit\n");
 	fflush(stderr);
 	_exit(0);
@@ -626,22 +637,8 @@ foreignpastetext(Window *w, char *text, long len)
 void
 foreignshutdown(void)
 {
-	static int sd_started;
-
 	if(foreigndebug())
 		fprint(2, "[sd] begin be=%p\n", (void*)active_be);
-	if(sd_started == 0){
-		sd_started = 1;
-		/* Exits-watchdog: after shutdown begins, a natural exit that
-		 * doesn't finish within 30s aborts with a core for postmortem
-		 * (threadexitsall can wedge if a raw pthread resists unwind;
-		 * the frozen-but-present acme windows with a live Embed pane
-		 * are exactly that state).  Progress beacons each ~5s. */
-		atexit(sd_completion_marker);
-		alarm(0);
-		signal(SIGALRM, sd_alarm_fire);
-		alarm(30);
-	}
 	x11_shutdown();
 	if(foreigndebug())
 		fprint(2, "[sd] x11 done\n");
@@ -651,31 +648,6 @@ foreignshutdown(void)
 	win32_shutdown();
 	if(foreigndebug())
 		fprint(2, "[sd] all done\n");
-}
-
-static void
-sd_alarm_fire(int sig)
-{
-	static int calls;
-
-	USED(sig);
-	calls++;
-	fprintf(stderr, "[sd] exit incomplete after ~%ds (still wedged"
-		" in thread teardown); next check in 30s\n", calls * 30);
-	fflush(stderr);
-	alarm(30);
-	if(calls >= 2){
-		/* 60s wedged: force a core dump for postmortem */
-		fprintf(stderr, "[sd] forcing abort() for core dump\n");
-		fflush(stderr);
-		abort();
-	}
-}
-
-static void
-sd_completion_marker(void)
-{
-	fprintf(stderr, "[sd] natural exit reached atexit stage\n");
 }
 
 void

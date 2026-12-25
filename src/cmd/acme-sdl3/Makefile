@@ -211,6 +211,11 @@ ACME_SRC = acme.c addr.c buff.c cols.c dat.c desk.c disk.c ecmd.c edit.c \
 # Devdraw sources (from ../devdraw/)
 DEVDRAW_SRC = devdraw.c sdl3-draw.c sdl3-screen.c sdl3-icon-x11.c latin1.c mouseswap.c winsize.c
 
+# Guard the default goal: helper/object rules must never shadow
+# 'all' (they appear before it textually, and GNU make picks the first
+# target as default unless told otherwise).
+.DEFAULT_GOAL := all
+
 # All object files
 LOCAL_OBJ = $(LOCAL_SRC:.c=.o)
 ACME_OBJ = $(ACME_SRC:.c=.o)
