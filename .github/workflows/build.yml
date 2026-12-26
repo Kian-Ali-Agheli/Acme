@@ -221,16 +221,20 @@ jobs:
   windows-cross:
     name: Windows exe (cross from Linux)
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install MinGW-w64 cross toolchain + static deps
+      - name: Install toolchains (llvm-mingw; gcc-mingw posix runtime for libstdc++)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends             gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 make pkg-config             cmake ninja-build git ca-certificates zstd             nlohmann-json3-dev || true
-          # Host toolchain for building the plan9 libs once on this runner
-          sudo apt-get install -y --no-install-recommends             libsdl3-dev libfreetype-dev libfontconfig-dev zlib1g-dev             libharfbuzz-dev || true
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64-posix-runtime make zstd
+          curl -sSL -o /tmp/llvm-mingw.tar.xz \
+            https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz
+          sudo mkdir -p /opt
+          sudo tar -xf /tmp/llvm-mingw.tar.xz -C /opt
+          echo "/opt/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin" >> "$GITHUB_PATH"
 
       - name: Fetch MSYS2 static libs (SDL3, image, freetype, fontconfig, harfbuzz)
         # Pull prebuilt UCRT64 packages from MSYS2's repo directly: they
@@ -281,17 +285,13 @@ jobs:
           # NOTE CC is passed BOTH as env-var and on the make line: some
           # library Makefiles use ?=, others =, so environment alone is
           # not reliable; command line beats both.
-          # AR follows the toolchain: llvm-mingw provides plain
-          # x86_64-w64-mingw32-ar (llvm-ar wrapper); gcc-mingw provides
-          # -gcc-ar.  Autodetect, defaulting to the plain one.
-          ARBIN=$(command -v x86_64-w64-mingw32-ar || command -v x86_64-w64-mingw32-gcc-ar)
-          test -n "$ARBIN" || { echo "::error::no mingw ar found"; exit 1; }
+          ARBIN=x86_64-w64-mingw32-ar  # llvm-mingw ships llvm-ar wrapper
           for d in lib9 libbio libregexp libthread libmux lib9pclient                    libauth libauthsrv libip libndb libsec libmp                    libcomplete libplumb libdraw libmemdraw libmemlayer                    libframe; do
             make -C "src/$d" CC="$CC" AR="$ARBIN" -j"$(nproc)" WIN_CROSS=1 || exit 1
           done
           make -C src/cmd/acme-sdl3 -j"$(nproc)" WIN_CROSS=1 \
             MSYS_PREFIX="$PWD/ucrt64" CC="$CC" \
-            EXTRA_LIBS="$PWD/ucrt64/lib/libSDL3_image.a $PWD/ucrt64/lib/libSDL3.a $PWD/ucrt64/lib/libfontconfig.a $PWD/ucrt64/lib/libfreetype.a $PWD/ucrt64/lib/libharfbuzz.a $PWD/ucrt64/lib/libavif.a $PWD/ucrt64/lib/libjpeg.a $PWD/ucrt64/lib/libwebp.a $PWD/ucrt64/lib/libwebpdemux.a $PWD/ucrt64/lib/libwebpmux.a $PWD/ucrt64/lib/libsharpyuv.a $PWD/ucrt64/lib/libyuv.dll.a $PWD/ucrt64/lib/libtiff.a $PWD/ucrt64/lib/libjbig.a $PWD/ucrt64/lib/libdeflate.a $PWD/ucrt64/lib/libzstd.a $PWD/ucrt64/lib/liblzma.a $PWD/ucrt64/lib/libLerc.a $PWD/ucrt64/lib/libpng16.a $PWD/ucrt64/lib/libz.a $PWD/ucrt64/lib/libaom.a $PWD/ucrt64/lib/libdav1d.a $PWD/ucrt64/lib/libSvtAv1Enc.a $PWD/ucrt64/lib/librav1e.a $PWD/ucrt64/lib/libintl.a $PWD/ucrt64/lib/libiconv.a $PWD/ucrt64/lib/libcharset.a $PWD/ucrt64/lib/libexpat.a"
+            EXTRA_LIBS="$PWD/ucrt64/lib/libSDL3_image.a $PWD/ucrt64/lib/libSDL3.a $PWD/ucrt64/lib/libfontconfig.a $PWD/ucrt64/lib/libfreetype.a $PWD/ucrt64/lib/libharfbuzz.a $PWD/ucrt64/lib/libavif.a $PWD/ucrt64/lib/libjpeg.a $PWD/ucrt64/lib/libwebp.a $PWD/ucrt64/lib/libwebpdemux.a $PWD/ucrt64/lib/libwebpmux.a $PWD/ucrt64/lib/libsharpyuv.a $PWD/ucrt64/lib/libyuv.dll.a $PWD/ucrt64/lib/libtiff.a $PWD/ucrt64/lib/libjbig.a $PWD/ucrt64/lib/libdeflate.a $PWD/ucrt64/lib/libzstd.a $PWD/ucrt64/lib/liblzma.a $PWD/ucrt64/lib/libLerc.a $PWD/ucrt64/lib/libpng16.a $PWD/ucrt64/lib/libz.a $PWD/ucrt64/lib/libaom.a $PWD/ucrt64/lib/libdav1d.a $PWD/ucrt64/lib/libSvtAv1Enc.a $PWD/ucrt64/lib/librav1e.a $PWD/ucrt64/lib/libintl.a $PWD/ucrt64/lib/libiconv.a $PWD/ucrt64/lib/libcharset.a $PWD/ucrt64/lib/libexpat.a /usr/lib/gcc/x86_64-w64-mingw32/13-posix/libstdc++.a"
             EXTRA_CFLAGS="-I$PWD/ucrt64/include -I$PWD/ucrt64/include/freetype2" \
             FONTCONFIG_LIBS="-lfontconfig -lexpat" \
             FREETYPE_LDFLAGS="-lfreetype" \
