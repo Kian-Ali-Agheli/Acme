@@ -18,6 +18,26 @@ ifneq (,$(findstring NT,$(UNAME_S)))
 MSYS_PREFIX ?= $(if $(MSYSTEM_PREFIX),$(MSYSTEM_PREFIX),/ucrt64)
 CC = $(MSYS_PREFIX)/bin/gcc
 PKG_CONFIG ?= $(MSYS_PREFIX)/bin/pkg-config
+else ifeq ($(WIN_CROSS),1)
+# Linux host cross-compiling to Windows: MSYS_PREFIX points at an
+# unpacked UCRT64 sysroot tree; CC comes from the environment
+# (x86_64-w64-mingw32-gcc).  No MSYS2 pkg-config exists here, so all
+# pkg-config probes must be neutralized and paths supplied explicitly.
+PKG_CONFIG ?= true
+SDL3_CFLAGS := $(subst -I,-idirafter ,-I$(MSYS_PREFIX)/include)
+SDL3_LDFLAGS :=
+SDL3_IMAGE_CFLAGS :=
+SDL3_IMAGE_LDFLAGS :=
+FONTCONFIG_CFLAGS := $(subst -I,-idirafter ,-I$(MSYS_PREFIX)/include)
+FONTCONFIG_LDFLAGS :=
+FREETYPE_CFLAGS := $(subst -I,-idirafter ,-I$(MSYS_PREFIX)/include)
+FREETYPE_LDFLAGS :=
+HARFBUZZ_CFLAGS :=
+HARFBUZZ_LDFLAGS :=
+USE_WAYLAND := 0
+USE_X11 := 0
+USE_HARFBUZZ ?= 0
+CC ?= x86_64-w64-mingw32-gcc
 else
 CC ?= cc
 PKG_CONFIG ?= pkg-config
@@ -50,6 +70,11 @@ HARFBUZZ_LDFLAGS := $(shell $(PKG_CONFIG) --libs harfbuzz 2>/dev/null || echo "-
 endif
 PLATFORM_WARN_FLAGS =
 PLATFORM_LDFLAGS = -lm -lpthread -framework CoreFoundation
+else ifeq ($(WIN_CROSS),1)
+# cross: suppress pkg-config-driven flags entirely (set in WIN_CROSS
+# block above); platform-specific extensions are unnecessary here.
+PLATFORM_WARN_FLAGS =
+PLATFORM_LDFLAGS =
 else ifneq (,$(findstring NT,$(UNAME_S)))
 # Use -idirafter so MSYS2 toolchain headers don't shadow MSYS system
 # headers.  -idirafter is searched AFTER standard system includes, so
@@ -134,6 +159,7 @@ endif
 CFLAGS = -O2 -c \
 	-I$(PLAN9)/include \
 	-I$(DEVDRAW) \
+	$(EXTRA_CFLAGS) \
 	$(FREETYPE_CFLAGS) \
 	$(HARFBUZZ_CFLAGS) \
 	$(SDL3_CFLAGS) \
@@ -166,7 +192,7 @@ LDFLAGS = -static -L$(PLAN9)/lib -L$(MSYS_PREFIX)/lib \
 	-lsec -lauth -lauthsrv -lmemdraw -lndb -lplumb \
 	-lmemlayer -lframe -ldraw -l9pclient -lip -lmp -lmux \
 	-lthread -lregexp9 -lcomplete -lbio -l9 -lthread -l9 -lsec -l9 \
-	-lSDL3 -lSDL3_image -lfontconfig -lfreetype \
+	-lSDL3 -lSDL3_image $(EXTRA_LIBS) -lfontconfig -lfreetype \
 	-lharfbuzz -lfreetype -lgraphite2 -lglib-2.0 \
 	-lexpat -lbrotlidec -lbrotlicommon -lbz2 -lpng16 -lz -lintl -liconv \
 	-lpcre2-8 \
@@ -182,6 +208,23 @@ SDL3_LDFLAGS_FIXED := $(SDL3_LDFLAGS)
 
 # Place HARFBUZZ_LDFLAGS and FREETYPE_LDFLAGS after -ldraw so static
 # archive references from libdraw/hbshape.o resolve cleanly on GNU ld.
+ifeq ($(WIN_CROSS),1)
+# Linux-host cross to Windows: replicate the MSYS2 static link block but
+# with our own EXTRA_* paths; pc files don't exist here so avoid pkg-config.
+LDFLAGS = -static -L$(PLAN9)/lib -L$(MSYS_PREFIX)/lib \
+	-lsec -lauth -lauthsrv -lmemdraw -lndb -lplumb \
+	-lmemlayer -lframe -ldraw -l9pclient -lip -lmp -lmux \
+	-lthread -lregexp9 -lcomplete -lbio -l9 -lthread -l9 -lsec -l9 \
+	-lSDL3 -lSDL3_image $(EXTRA_LIBS) -lfontconfig -lfreetype \
+	-lharfbuzz -lfreetype -lgraphite2 -lglib-2.0 \
+	-lexpat -lbrotlidec -lbrotlicommon -lbz2 -lpng16 -lz -lintl -liconv \
+	-lpcre2-8 \
+	-lm -lpthread -lstdc++ \
+	-lkernel32 -luser32 -lgdi32 -lwinmm -limm32 -lole32 -loleaut32 \
+	-lversion -luuid -ladvapi32 -lsetupapi -lshell32 -ldinput8 \
+	-lusp10 -lrpcrt4 -ldwrite -lws2_32 \
+	-mwindows -static-libgcc -static-libstdc++
+else
 LDFLAGS = -L$(PLAN9)/lib \
 	$(SDL3_LDFLAGS_FIXED) $(SDL3_IMAGE_LDFLAGS) $(FONTCONFIG_LDFLAGS) $(FREETYPE_LDFLAGS) -lz \
 	$(X11_LDFLAGS) \
@@ -193,6 +236,7 @@ LDFLAGS = -L$(PLAN9)/lib \
 	-lthread -lregexp9 -lcomplete -lbio -l9 -lthread -l9 -lsec -l9 \
 	$(HARFBUZZ_LDFLAGS) $(FREETYPE_LDFLAGS) \
 	$(PLATFORM_LDFLAGS)
+endif
 
 TARGET = $(PLAN9)/bin/acme
 endif

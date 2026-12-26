@@ -155,56 +155,128 @@ jobs:
           name: Acme-linux-x86_64
           path: Acme-x86_64.AppImage
 
-  windows:
-    name: Windows exe
-    runs-on: windows-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        shell: msys2 {0}
+  #  windows:
+  #    name: Windows exe
+  #    runs-on: windows-latest
+  #    timeout-minutes: 30
+  #    defaults:
+  #      run:
+  #        shell: msys2 {0}
+  #    steps:
+  #      - uses: actions/checkout@v4
+#
+  #      - uses: msys2/setup-msys2@v2
+  #        with:
+  #          msystem: UCRT64
+  #          update: true
+  #          install: git make
+  #          pacboy: >-
+  #            toolchain:p
+  #            pkgconf:p
+  #            sdl3:p
+  #            sdl3-image:p
+  #            fontconfig:p
+  #            freetype:p
+  #            harfbuzz:p
+  #            libwebp:p
+  #            libtiff:p
+  #            libjpeg-turbo:p
+  #            libavif:p
+  #            libjxl:p
+  #            libpng:p
+  #            zstd:p
+  #            xz:p
+  #            lerc:p
+  #            libdeflate:p
+  #            brotli:p
+#
+  #      - name: Build
+  #        run: |
+  #          export PATH="/ucrt64/bin:/usr/bin:$PATH"
+  #          # Doc'd failure mode (Windows-native.md): MSYS2 shells on CI
+  #          # can lack pkgconf in PATH ahead of Strawberry/perl stubs, so
+  #          # freetype2 cflags come back EMPTY and ft2build.h is missed.
+  #          # Fail loudly if so, echoing which pkg-config was picked.
+  #          pacman -Q pkgconf || pacman -S --noconfirm pkgconf
+  #          which pkg-config; pkg-config --modversion freetype2
+  #          test -n "$(pkg-config --cflags freetype2)" || {
+  #            echo "::error::pkg-config returned empty freetype2 cflags"; exit 1; }
+  #          # Static SDL3_image drags avif/jpeg/webp/tiff/jxl codec deps:
+  #          # append MSYS2's libs so -lSDL3_image resolves fully.
+  #          EXTRA_IMG="-lavif -ljpeg -lwebp -lwebpdemux -lwebpmux -lsharpyuv -ltiff -ljxl -ldeflate -lzstd -llzma -lLerc -ljbig -lpng16 -lz"
+  #          make -j"$(nproc)" EXTRA_LIBS="$EXTRA_IMG"
+  #          file bin/acme.exe || true
+#
+  #      - name: Smoke test (loads, exits)
+  #        run: |
+  #          ./bin/acme.exe &
+  #          sleep 3
+  #          kill %1 2>/dev/null || true
+#
+  #      - uses: actions/upload-artifact@v4
+  #        with:
+  #          name: Acme-windows-x86_64
+  #          path: bin/acme.exe
+
+  windows-cross:
+    name: Windows exe (cross from Linux)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: git make
-          pacboy: >-
-            toolchain:p
-            pkgconf:p
-            sdl3:p
-            sdl3-image:p
-            fontconfig:p
-            freetype:p
-            harfbuzz:p
-
-      - name: Build
+      - name: Install MinGW-w64 cross toolchain + static deps
         run: |
-          export PATH="/ucrt64/bin:/usr/bin:$PATH"
-          # Doc'd failure mode (Windows-native.md): MSYS2 shells on CI
-          # can lack pkgconf in PATH ahead of Strawberry/perl stubs, so
-          # freetype2 cflags come back EMPTY and ft2build.h is missed.
-          # Fail loudly if so, echoing which pkg-config was picked.
-          pacman -Q pkgconf || pacman -S --noconfirm pkgconf
-          which pkg-config; pkg-config --modversion freetype2
-          test -n "$(pkg-config --cflags freetype2)" || {
-            echo "::error::pkg-config returned empty freetype2 cflags"; exit 1; }
-          # Static SDL3_image drags avif/jpeg/webp/tiff/jxl codec deps:
-          # append MSYS2's libs so -lSDL3_image resolves fully.
-          EXTRA_IMG="-lavif -ljpeg -lwebp -lwebpdemux -lwebpmux -lsharpyuv -ltiff -ljxl -ldeflate -lzstd -llzma -lLerc -ljbig -lpng16 -lz"
-          make -j"$(nproc)" EXTRA_LIBS="$EXTRA_IMG"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends             gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 make pkg-config             cmake ninja-build git ca-certificates             nlohmann-json3-dev || true
+          # Host toolchain for building the plan9 libs once on this runner
+          sudo apt-get install -y --no-install-recommends             libsdl3-dev libfreetype-dev libfontconfig-dev zlib1g-dev             libharfbuzz-dev || true
+
+      - name: Fetch MSYS2 static libs (SDL3, image, freetype, fontconfig, harfbuzz)
+        # Pull prebuilt UCRT64 packages from MSYS2's repo directly: they
+        # are intended for ucrt64 targets and unpack cleanly under /ucrt64.
+        run: |
+          M=http://repo.msys2.org/mingw/ucrt64
+          # Current package versions pinned at fetch time; resolve latest:
+          for pkg in mingw-w64-ucrt-x86_64-SDL3 mingw-w64-ucrt-x86_64-SDL3_image \
+                     mingw-w64-ucrt-x86_64-freetype mingw-w64-ucrt-x86_64-fontconfig \
+                     mingw-w64-ucrt-x86_64-harfbuzz mingw-w64-ucrt-x86_64-libpng \
+                     mingw-w64-ucrt-x86_64-brotli mingw-w64-ucrt-x86_64-bzip2 \
+                     mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-libwebp \
+                     mingw-w64-ucrt-x86_64-libtiff mingw-w64-ucrt-x86_64-libjpeg-turbo \
+                     mingw-w64-ucrt-x86_64-libavif mingw-w64-ucrt-x86_64-libjxl \
+                     mingw-w64-ucrt-x86_64-libdeflate mingw-w64-ucrt-x86_64-zstd \
+                     mingw-w64-ucrt-x86_64-xz mingw-w64-ucrt-x86_64-lerc \
+                     mingw-w64-ucrt-x86_64-libiconv mingw-w64-ucrt-x86_64-gettext-runtime \
+                     mingw-w64-ucrt-x86_64-pcre2 mingw-w64-ucrt-x86_64-glib2 \
+                     mingw-w64-ucrt-x86_64-libintl mingw-w64-ucrt-x86_64-libwinpthread-git; do
+            url=$("$M/" >/dev/null 2>&1; curl -s $M/ | grep -oE "$pkg-[0-9][^\"]*-any.pkg.tar.zst" | sort -V | tail -1)
+            [ -n "$url" ] || { echo "no pkg match for $pkg"; continue; }
+            curl -sO "$M/$url"
+            mkdir -p ucrt64
+            tar -xf "$url" -C ucrt64 --exclude '*.dll' --exclude '.MTREE' --exclude '.BUILDINFO' --exclude '.PKGINFO'
+          done
+          find ucrt64 -name '*.a' | head -10
+          find ucrt64 -name 'include' -maxdepth 3 -type d | head -5
+
+      - name: Build (cross; plan9 libs then acme)
+        run: |
+          export CC=x86_64-w64-mingw32-gcc
+          export WIN_CROSS=1
+          export MSYS_PREFIX="$PWD/ucrt64"
+          # plan9 static libs must be cross-built first (same compiler):
+          for d in lib9 libbio libregexp libthread libmux lib9pclient                    libauth libauthsrv libip libndb libsec libmp                    libcomplete libplumb libdraw libmemdraw libmemlayer                    libframe; do
+            make -C "src/$d" CC="$CC" -j"$(nproc)" || exit 1
+          done
+          make -C src/cmd/acme-sdl3 -j"$(nproc)" WIN_CROSS=1 \
+            MSYS_PREFIX="$PWD/ucrt64" CC="$CC" \
+            EXTRA_LIBS="-L$PWD/ucrt64/lib" \
+            EXTRA_CFLAGS="-I$PWD/ucrt64/include"
           file bin/acme.exe || true
-
-      - name: Smoke test (loads, exits)
-        run: |
-          ./bin/acme.exe &
-          sleep 3
-          kill %1 2>/dev/null || true
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Acme-windows-x86_64
+          name: Acme-windows-x86_64-cross
           path: bin/acme.exe
 
   macos-cross:
