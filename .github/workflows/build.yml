@@ -226,10 +226,15 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install toolchains (llvm-mingw; g++-mingw posix for static libstdc++)
+        # NOTE: do NOT hardcode the gcc version dir (jammy=10-posix, noble=13-posix).
+        # DISCOVER libstdc++.a and export its absolute path for later steps.
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             g++-mingw-w64-x86-64-posix make zstd
+          STD=$(find /usr/lib/gcc/x86_64-w64-mingw32 -name 'libstdc++.a' | sort -V | tail -1)
+          test -n "$STD" || { echo "::error::libstdc++.a not provided by g++-mingw"; exit 1; }
+          echo "MINGW_LIBSTDCXX=$STD" >> "$GITHUB_ENV"
           curl -sSL -o /tmp/llvm-mingw.tar.xz \
             https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz
           sudo mkdir -p /opt
@@ -292,7 +297,7 @@ jobs:
           done
           make -C src/cmd/acme-sdl3 -j"$(nproc)" WIN_CROSS=1 \
             MSYS_PREFIX="$PWD/ucrt64" CC="$CC" \
-            EXTRA_LIBS="-L$PWD/ucrt64/lib $PWD/ucrt64/lib/libSDL3.a $PWD/ucrt64/lib/libSDL3_image.a -ljxl.dll -lavif -lwebp -lwebpdemux -lwebpmux -lsharpyuv -lyuv.dll -ltiff -ljbig -ldeflate -lzstd -llzma -lLerc -lpng16 -lz -laom -ldav1d -lSvtAv1Enc -lrav1e -liconv -lcharset /usr/lib/gcc/x86_64-w64-mingw32/13-posix/libstdc++.a $PWD/ucrt64/lib/libfontconfig.a $PWD/ucrt64/lib/libexpat.a $PWD/ucrt64/lib/libfreetype.a $PWD/ucrt64/lib/libharfbuzz.a $PWD/ucrt64/lib/libgraphite2.a $PWD/ucrt64/lib/libbrotlidec.a $PWD/ucrt64/lib/libbrotlicommon.a $PWD/ucrt64/lib/libbz2.a $PWD/ucrt64/lib/libpng16.a $PWD/ucrt64/lib/libintl.a $PWD/ucrt64/lib/libiconv.a $PWD/ucrt64/lib/libcharset.a $PWD/ucrt64/lib/libjpeg.a -lucrt -lmingwex"
+            EXTRA_LIBS="-L$PWD/ucrt64/lib $PWD/ucrt64/lib/libSDL3.a $PWD/ucrt64/lib/libSDL3_image.a -ljxl.dll -lavif -lwebp -lwebpdemux -lwebpmux -lsharpyuv -lyuv.dll -ltiff -ljbig -ldeflate -lzstd -llzma -lLerc -lpng16 -lz -laom -ldav1d -lSvtAv1Enc -lrav1e -liconv -lcharset $MINGW_LIBSTDCXX $PWD/ucrt64/lib/libfontconfig.a $PWD/ucrt64/lib/libexpat.a $PWD/ucrt64/lib/libfreetype.a $PWD/ucrt64/lib/libharfbuzz.a $PWD/ucrt64/lib/libgraphite2.a $PWD/ucrt64/lib/libbrotlidec.a $PWD/ucrt64/lib/libbrotlicommon.a $PWD/ucrt64/lib/libbz2.a $PWD/ucrt64/lib/libpng16.a $PWD/ucrt64/lib/libintl.a $PWD/ucrt64/lib/libiconv.a $PWD/ucrt64/lib/libcharset.a $PWD/ucrt64/lib/libjpeg.a -lucrt -lmingwex"
             EXTRA_CFLAGS="-I$PWD/ucrt64/include -I$PWD/ucrt64/include/freetype2" \
             FONTCONFIG_LIBS="-lfontconfig -lexpat" \
             FREETYPE_LDFLAGS="-lfreetype" \
