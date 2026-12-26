@@ -10,8 +10,17 @@ ifneq (,$(findstring NT,$(UNAME_S)))
 MSYS_PREFIX ?= $(if $(MSYSTEM_PREFIX),$(MSYSTEM_PREFIX),/ucrt64)
 CC = $(MSYS_PREFIX)/bin/gcc
 AR = $(MSYS_PREFIX)/bin/ar
-else
+else ifeq ($(WIN_CROSS),1)
+# Linux host cross-compiling for Windows: CC/AR come from the
+# environment (x86_64-w64-mingw32-{gcc,gcc-ar}); MSYS_PREFIX points at
+# an unpacked UCRT64 sysroot for any header probes the library does.
+CC ?= x86_64-w64-mingw32-gcc
+AR ?= x86_64-w64-mingw32-gcc-ar
+endif
+ifndef CC
 CC ?= cc
+endif
+ifndef AR
 AR ?= ar
 endif
 ARFLAGS = rcs
