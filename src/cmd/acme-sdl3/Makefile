@@ -220,11 +220,11 @@ LDFLAGS = -static -L$(PLAN9)/lib \
 	-lsec -lauth -lauthsrv -lmemdraw -lndb -lplumb \
 	-lmemlayer -lframe -ldraw -l9pclient -lip -lmp -lmux \
 	-lthread -lregexp9 -lcomplete -lbio -l9 -lthread -l9 -lsec -l9 \
-	-lSDL3 -lSDL3_image $(EXTRA_LIBS) \
+	$(EXTRA_LIBS) \
 	$(FONTCONFIG_LDFLAGS) $(FREETYPE_LDFLAGS) $(HARFBUZZ_LDFLAGS) \
-	-lws2_32 -lwinmm -lole32 -loleaut32 -lversion -luuid \
+	-lws2_32 -lwinmm -lole32 -loleaut32 -lversion -luuid -lrpcrt4 \
 	-ladvapi32 -lsetupapi -lshell32 -limm32 -lgdi32 -luser32 \
-	-lkernel32 -lbcrypt -lz \
+	-lkernel32 -lbcrypt -ldwrite -lntdll \
 	-lm -lpthread -lstdc++ \
 	-mwindows -static-libgcc -static-libstdc++
 else

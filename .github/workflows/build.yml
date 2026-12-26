@@ -281,8 +281,13 @@ jobs:
           # NOTE CC is passed BOTH as env-var and on the make line: some
           # library Makefiles use ?=, others =, so environment alone is
           # not reliable; command line beats both.
+          # AR follows the toolchain: llvm-mingw provides plain
+          # x86_64-w64-mingw32-ar (llvm-ar wrapper); gcc-mingw provides
+          # -gcc-ar.  Autodetect, defaulting to the plain one.
+          ARBIN=$(command -v x86_64-w64-mingw32-ar || command -v x86_64-w64-mingw32-gcc-ar)
+          test -n "$ARBIN" || { echo "::error::no mingw ar found"; exit 1; }
           for d in lib9 libbio libregexp libthread libmux lib9pclient                    libauth libauthsrv libip libndb libsec libmp                    libcomplete libplumb libdraw libmemdraw libmemlayer                    libframe; do
-            make -C "src/$d" CC="$CC" AR=x86_64-w64-mingw32-gcc-ar -j"$(nproc)" WIN_CROSS=1 || exit 1
+            make -C "src/$d" CC="$CC" AR="$ARBIN" -j"$(nproc)" WIN_CROSS=1 || exit 1
           done
           make -C src/cmd/acme-sdl3 -j"$(nproc)" WIN_CROSS=1 \
             MSYS_PREFIX="$PWD/ucrt64" CC="$CC" \
