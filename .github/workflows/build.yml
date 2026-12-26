@@ -315,15 +315,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Show SDK/prep caches
+      - name: Prep host toolchain (clang-18 + cmake + prereqs for osxcross)
         run: |
-          echo "SDK will be fetched from the osxcross-ready community image"
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            clang llvm lld cmake ninja-build git pkg-config \
-            libxml2-dev openssl ca-certificates xz-utils bzip2 \
-            libssl-dev uuid-dev libbz2-dev zlib1g-dev \
-            python3 autocutseldummy 2>/dev/null || true
+            clang-18 libclang-18-dev libclang-common-18-dev libllvm18 \
+            llvm-18-dev libpolly-18-dev lld-18 \
+            cmake ninja-build git pkg-config \
+            libxml2-dev libxml2 zlib1g-dev liblzma-dev libacl1-dev \
+            openssl ca-certificates xz-utils bzip2 \
+            libssl-dev uuid-dev libbz2-dev librhash0 libuv1 \
+            libarchive13t64 libjsoncpp25
+          sudo ln -sf /usr/lib/llvm-18/bin/clang /usr/local/bin/clang
+          sudo ln -sf /usr/lib/llvm-18/bin/clang++ /usr/local/bin/clang++
+          clang --version | head -1
+          cmake --version | head -1
           sudo apt-get install -y --no-install-recommends librsvg2-bin || true
 
       - name: Install osxcross toolchain (pinned SDK)
@@ -335,9 +341,10 @@ jobs:
           wget -q https://github.com/phracker/MacOSX-SDKs/releases/download/11.3/MacOSX11.3.sdk.tar.xz
           mkdir -p tarballs
           mv MacOSX11.3.sdk.tar.xz tarballs/
+          # UNATTENDED: skips interactive prompt; xar/llvm build ~10-15 min.
           TARGET_DIR="$HOME/osxcross-target" UNATTENDED=1 ./build.sh -j "$(nproc)" 2>&1 | tail -25
-          ls "$HOME/osxcross-target/bin" | head -8
-          "$HOME/osxcross-target/bin/x86_64-apple-darwin21.4-clang" --version | head -1
+          echo "$HOME/osxcross-target/bin" >> "$GITHUB_PATH"
+          x86_64-apple-darwin20.4-clang --version | head -1
 
       - name: "Cross-build dependencies (SDL3, freetype)"
         # Minimal closure for link-smoke of acme: freetype + SDL3 static.
@@ -347,8 +354,8 @@ jobs:
         # incrementally as each dependency's cross-build stabilizes.
         run: |
           export PATH="$HOME/osxcross-target/bin:$PATH"
-          export CC=x86_64-apple-darwin21.4-clang
-          export CXX=x86_64-apple-darwin21.4-clang++
+          export CC=x86_64-apple-darwin20.4-clang
+          export CXX=x86_64-apple-darwin20.4-clang++
           export MACOSX_DEPLOYMENT_TARGET=12.0
           mkdir -p osxdeps && cd osxdeps
 
@@ -357,7 +364,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=Darwin \
             -DCMAKE_OSX_SYSROOT="$HOME/osxcross-target/SDK/MacOSX11.3.sdk" \
-            -DCMAKE_C_COMPILER="$HOME/osxcross-target/bin/x86_64-apple-darwin21.4-clang" \
+            -DCMAKE_C_COMPILER="$HOME/osxcross-target/bin/x86_64-apple-darwin20.4-clang" \
             -DCMAKE_INSTALL_PREFIX="$PWD/dest" \
             -DBUILD_SHARED_LIBS=OFF \
             -DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON \
@@ -371,7 +378,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=Darwin \
             -DCMAKE_OSX_SYSROOT="$HOME/osxcross-target/SDK/MacOSX11.3.sdk" \
-            -DCMAKE_C_COMPILER="$HOME/osxcross-target/bin/x86_64-apple-darwin21.4-clang" \
+            -DCMAKE_C_COMPILER="$HOME/osxcross-target/bin/x86_64-apple-darwin20.4-clang" \
             -DCMAKE_INSTALL_PREFIX="$PWD/dest" \
             -DCMAKE_FIND_ROOT_PATH="$PWD/dest" \
             -DBUILD_SHARED_LIBS=OFF \
@@ -391,7 +398,7 @@ jobs:
         # dedicated Makefile preset is the follow-up hardening step.
         run: |
           export PATH="$HOME/osxcross-target/bin:$PATH"
-          export CC=x86_64-apple-darwin21.4-clang
+          export CC=x86_64-apple-darwin20.4-clang
           export MACOSX_DEPLOYMENT_TARGET=12.0
           SDK="$HOME/osxcross-target/SDK/MacOSX11.3.sdk"
           INC="-I$SDK/usr/include -Iinclude -Isrc/lib9 -Isrc/cmd/acme -Isrc/cmd/devdraw"
