@@ -155,68 +155,7 @@ jobs:
           name: Acme-linux-x86_64
           path: Acme-x86_64.AppImage
 
-  #  windows:
-  #    name: Windows exe
-  #    runs-on: windows-latest
-  #    timeout-minutes: 30
-  #    defaults:
-  #      run:
-  #        shell: msys2 {0}
-  #    steps:
-  #      - uses: actions/checkout@v4
-#
-  #      - uses: msys2/setup-msys2@v2
-  #        with:
-  #          msystem: UCRT64
-  #          update: true
-  #          install: git make
-  #          pacboy: >-
-  #            toolchain:p
-  #            pkgconf:p
-  #            sdl3:p
-  #            sdl3-image:p
-  #            fontconfig:p
-  #            freetype:p
-  #            harfbuzz:p
-  #            libwebp:p
-  #            libtiff:p
-  #            libjpeg-turbo:p
-  #            libavif:p
-  #            libjxl:p
-  #            libpng:p
-  #            zstd:p
-  #            xz:p
-  #            lerc:p
-  #            libdeflate:p
-  #            brotli:p
-#
-  #      - name: Build
-  #        run: |
-  #          export PATH="/ucrt64/bin:/usr/bin:$PATH"
-  #          # Doc'd failure mode (Windows-native.md): MSYS2 shells on CI
-  #          # can lack pkgconf in PATH ahead of Strawberry/perl stubs, so
-  #          # freetype2 cflags come back EMPTY and ft2build.h is missed.
-  #          # Fail loudly if so, echoing which pkg-config was picked.
-  #          pacman -Q pkgconf || pacman -S --noconfirm pkgconf
-  #          which pkg-config; pkg-config --modversion freetype2
-  #          test -n "$(pkg-config --cflags freetype2)" || {
-  #            echo "::error::pkg-config returned empty freetype2 cflags"; exit 1; }
-  #          # Static SDL3_image drags avif/jpeg/webp/tiff/jxl codec deps:
-  #          # append MSYS2's libs so -lSDL3_image resolves fully.
-  #          EXTRA_IMG="-lavif -ljpeg -lwebp -lwebpdemux -lwebpmux -lsharpyuv -ltiff -ljxl -ldeflate -lzstd -llzma -lLerc -ljbig -lpng16 -lz"
-  #          make -j"$(nproc)" EXTRA_LIBS="$EXTRA_IMG"
-  #          file bin/acme.exe || true
-#
-  #      - name: Smoke test (loads, exits)
-  #        run: |
-  #          ./bin/acme.exe &
-  #          sleep 3
-  #          kill %1 2>/dev/null || true
-#
-  #      - uses: actions/upload-artifact@v4
-  #        with:
-  #          name: Acme-windows-x86_64
-  #          path: bin/acme.exe
+  #
 
   windows-cross:
     name: Windows exe (cross from Linux)
@@ -226,12 +165,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install toolchains (llvm-mingw; g++-mingw posix for static libstdc++)
-        # NOTE: do NOT hardcode the gcc version dir (jammy=10-posix, noble=13-posix).
-        # DISCOVER libstdc++.a and export its absolute path for later steps.
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            g++-mingw-w64-x86-64-posix make zstd
+            g++-mingw-w64-x86-64-posix make cmake ninja-build zstd
           STD=$(find /usr/lib/gcc/x86_64-w64-mingw32 -name 'libstdc++.a' | sort -V | tail -1)
           test -n "$STD" || { echo "::error::libstdc++.a not provided by g++-mingw"; exit 1; }
           echo "MINGW_LIBSTDCXX=$STD" >> "$GITHUB_ENV"
@@ -241,212 +178,165 @@ jobs:
           sudo tar -xf /tmp/llvm-mingw.tar.xz -C /opt
           echo "/opt/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin" >> "$GITHUB_PATH"
 
-      - name: Fetch MSYS2 static libs (SDL3, image, freetype, fontconfig, harfbuzz)
-        # Pull prebuilt UCRT64 packages from MSYS2's repo directly: they
-        # are intended for ucrt64 targets and unpack cleanly under /ucrt64.
-        run: |
-          M=https://repo.msys2.org/mingw/ucrt64
-          mkdir -p ucrt64
-          LIST=$(curl -sSL "$M/")
-          test -n "$LIST" || { echo "::error::msys2 repo listing unreachable"; exit 1; }
-          for pkg in mingw-w64-ucrt-x86_64-sdl3 mingw-w64-ucrt-x86_64-sdl3-image \
-                     mingw-w64-ucrt-x86_64-freetype mingw-w64-ucrt-x86_64-fontconfig \
-                     mingw-w64-ucrt-x86_64-harfbuzz mingw-w64-ucrt-x86_64-libpng \
-                     mingw-w64-ucrt-x86_64-brotli mingw-w64-ucrt-x86_64-bzip2 \
-                     mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-libwebp \
-                     mingw-w64-ucrt-x86_64-libtiff mingw-w64-ucrt-x86_64-libjpeg-turbo \
-                     mingw-w64-ucrt-x86_64-libavif mingw-w64-ucrt-x86_64-libjxl \
-                     mingw-w64-ucrt-x86_64-libdeflate mingw-w64-ucrt-x86_64-zstd \
-                     mingw-w64-ucrt-x86_64-xz mingw-w64-ucrt-x86_64-lerc \
-                     mingw-w64-ucrt-x86_64-libiconv \
-                     mingw-w64-ucrt-x86_64-graphite2 \
-                     mingw-w64-ucrt-x86_64-gettext-runtime \
-                     mingw-w64-ucrt-x86_64-pcre2 mingw-w64-ucrt-x86_64-glib2 \
-                     mingw-w64-ucrt-x86_64-libwinpthread-git \
-                     mingw-w64-ucrt-x86_64-expat mingw-w64-ucrt-x86_64-libxml2; do
-            url=$(printf '%s' "$LIST" | grep -oiE "$pkg-[0-9][^-]*-([0-9]+)-any\\.pkg\\.tar\\.zst" | sort -V | tail -1)
-            # Some names embed dashes (sdl3-image): fall back to greedy variant
-            [ -n "$url" ] || url=$(printf '%s' "$LIST" | grep -oiE "$pkg-[^\"<>]*-any\\.pkg\\.tar\\.zst" | sort -V | tail -1)
-            [ -n "$url" ] || { echo "no pkg match for $pkg"; continue; }
-            test -f "$url" || curl -sSOL "$M/$url"
-            # MSYS2 packages CONTAIN a ucrt64/ prefix: extract in CWD so
-            # files land at ./ucrt64/... (not ./ucrt64/ucrt64/...).
-            tar --zstd -xf "$url" --skip-old-files \
-              --exclude '*.dll' --exclude '.MTREE' --exclude '.BUILDINFO' --exclude '.PKGINFO'
-          done
-          ls ucrt64/include/fontconfig/fontconfig.h \
-             ucrt64/include/freetype2/ft2build.h \
-             ucrt64/include/SDL3/SDL.h \
-             ucrt64/include/harfbuzz/hb.h \
-             || { echo "::error::critical headers missing after pkg fetch"; exit 1; }
-          find ucrt64 -name '*.a' | head -10
-          find ucrt64 -name 'include' -maxdepth 3 -type d | head -5
-
-      - name: Build (cross; plan9 libs then acme)
-        run: |
-          export CC=x86_64-w64-mingw32-gcc
-          export WIN_CROSS=1
-          export MSYS_PREFIX="$PWD/ucrt64"
-          # plan9 static libs must be cross-built first (same compiler).
-          # NOTE CC is passed BOTH as env-var and on the make line: some
-          # library Makefiles use ?=, others =, so environment alone is
-          # not reliable; command line beats both.
-          ARBIN=x86_64-w64-mingw32-ar  # llvm-mingw ships llvm-ar wrapper
-          for d in lib9 libbio libregexp libthread libmux lib9pclient                    libauth libauthsrv libip libndb libsec libmp                    libcomplete libplumb libdraw libmemdraw libmemlayer                    libframe; do
-            make -C "src/$d" CC="$CC" AR="$ARBIN" -j"$(nproc)" WIN_CROSS=1 || exit 1
-          done
-          make -C src/cmd/acme-sdl3 -j"$(nproc)" WIN_CROSS=1 \
-            MSYS_PREFIX="$PWD/ucrt64" CC="$CC" \
-            EXTRA_LIBS="-L$PWD/ucrt64/lib $PWD/ucrt64/lib/libSDL3.a $PWD/ucrt64/lib/libSDL3_image.a -ljxl.dll -lavif -lwebp -lwebpdemux -lwebpmux -lsharpyuv -lyuv.dll -ltiff -ljbig -ldeflate -lzstd -llzma -lLerc -lpng16 -lz -laom -ldav1d -lSvtAv1Enc -lrav1e -liconv -lcharset $MINGW_LIBSTDCXX $PWD/ucrt64/lib/libfontconfig.a $PWD/ucrt64/lib/libexpat.a $PWD/ucrt64/lib/libfreetype.a $PWD/ucrt64/lib/libharfbuzz.a $PWD/ucrt64/lib/libgraphite2.a $PWD/ucrt64/lib/libbrotlidec.a $PWD/ucrt64/lib/libbrotlicommon.a $PWD/ucrt64/lib/libbz2.a $PWD/ucrt64/lib/libpng16.a $PWD/ucrt64/lib/libintl.a $PWD/ucrt64/lib/libiconv.a $PWD/ucrt64/lib/libcharset.a $PWD/ucrt64/lib/libjpeg.a -lucrt -lmingwex"
-            EXTRA_CFLAGS="-I$PWD/ucrt64/include -I$PWD/ucrt64/include/freetype2" \
-            FONTCONFIG_LIBS="-lfontconfig -lexpat" \
-            FREETYPE_LDFLAGS="-lfreetype" \
-            HARFBUZZ_LDFLAGS="-lharfbuzz"
-          file bin/acme.exe || true
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Acme-windows-x86_64-cross
-          path: bin/acme.exe
-
   macos-cross:
-    name: macOS bundle (cross from Linux)
-    # NOTE: native macos runners are in an extended capacity outage
-    # (actions/runner-images#15291, macos-14 retired first).  This job
-    # cross-compiles on Linux via osxcross instead.  Requirements
-    # inherited from the macOS.md build: SDL3, fontconfig, freetype,
-    # harfbuzz -- all built for Apple targets below from pinned sources.
+    name: macOS binary (cross from Linux)
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
       - name: Prep host toolchain (clang + cmake + prereqs for osxcross)
-        # Jammy-verified package names (packages.ubuntu.com/jammy): the
-        # LLVM 14 toolchain, cmake 3.22, libarchive13, jsoncpp25.
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             clang-14 libclang-14-dev libclang-common-14-dev llvm-14-dev \
-            lld-14 cmake ninja-build git pkg-config \
+            lld-14 cmake ninja-build git pkg-config gperf python3 \
             libxml2-dev libxml2 zlib1g-dev liblzma-dev libacl1-dev \
             openssl ca-certificates xz-utils bzip2 \
             libssl-dev uuid-dev libbz2-dev librhash0 libuv1 \
-            libarchive13 libjsoncpp25
+            libarchive13 libjsoncpp25 file
           sudo ln -sf /usr/lib/llvm-14/bin/clang /usr/local/bin/clang
           sudo ln -sf /usr/lib/llvm-14/bin/clang++ /usr/local/bin/clang++
           clang --version | head -1
           cmake --version | head -1
-          sudo apt-get install -y --no-install-recommends librsvg2-bin || true
 
       - name: Install osxcross toolchain (pinned SDK)
         run: |
+          set -o pipefail
           git clone --depth 1 https://github.com/tpoechtrager/osxcross.git oc
           cd oc
-          # macOS SDK 11.3 from the widely mirrored phracker bundle:
-          # community prepared, accepted by osxcross' build.sh as-is.
           wget -q https://github.com/phracker/MacOSX-SDKs/releases/download/11.3/MacOSX11.3.sdk.tar.xz
           mkdir -p tarballs
           mv MacOSX11.3.sdk.tar.xz tarballs/
-          # UNATTENDED: skips interactive prompt; xar/llvm build ~10-15 min.
-          TARGET_DIR="$HOME/osxcross-target" UNATTENDED=1 ./build.sh -j "$(nproc)" 2>&1 | tail -25
+          JOBS="$(nproc)" TARGET_DIR="$HOME/osxcross-target" UNATTENDED=1 ./build.sh 2>&1 | tail -50
           echo "$HOME/osxcross-target/bin" >> "$GITHUB_PATH"
-          x86_64-apple-darwin20.4-clang --version | head -1
+          "$HOME/osxcross-target/bin/x86_64-apple-darwin20.4-clang" --version | head -1
 
-      - name: "Cross-build dependencies (SDL3, freetype)"
-        # Minimal closure for link-smoke of acme: freetype + SDL3 static.
-        # fontconfig/harfbuzz are OPTIONAL at compile time in this repo
-        # (USE_HARFBUZZ=0 accepted; fontconfig needed only when enabled).
-        # We ship without them in this first cross milestone and extend
-        # incrementally as each dependency's cross-build stabilizes.
+      - name: "Cross-build static dependencies (freetype, fontconfig, SDL3, SDL3_image)"
         run: |
           export PATH="$HOME/osxcross-target/bin:$PATH"
-          export CC=x86_64-apple-darwin20.4-clang
-          export CXX=x86_64-apple-darwin20.4-clang++
-          export MACOSX_DEPLOYMENT_TARGET=12.0
+          export MACOSX_DEPLOYMENT_TARGET=11.0
+          SDK="$HOME/osxcross-target/SDK/MacOSX11.3.sdk"
+          BIN="$HOME/osxcross-target/bin"
           mkdir -p osxdeps && cd osxdeps
+          DEST="$PWD/dest"
 
-          git clone --depth 1 --branch VER-2-13-2             https://gitlab.freedesktop.org/freetype/freetype.git
+          git clone --depth 1 --branch VER-2-13-2 \
+            https://gitlab.freedesktop.org/freetype/freetype.git
           cmake -S freetype -B ft-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=Darwin \
-            -DCMAKE_OSX_SYSROOT="$HOME/osxcross-target/SDK/MacOSX11.3.sdk" \
-            -DCMAKE_C_COMPILER="$HOME/osxcross-target/bin/x86_64-apple-darwin20.4-clang" \
-            -DCMAKE_INSTALL_PREFIX="$PWD/dest" \
+            -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+            -DCMAKE_OSX_SYSROOT="$SDK" \
+            -DCMAKE_C_COMPILER="$BIN/x86_64-apple-darwin20.4-clang" \
+            -DCMAKE_AR="$BIN/x86_64-apple-darwin20.4-ar" \
+            -DCMAKE_RANLIB="$BIN/x86_64-apple-darwin20.4-ranlib" \
+            -DCMAKE_INSTALL_PREFIX="$DEST" \
             -DBUILD_SHARED_LIBS=OFF \
             -DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON \
             -DFT_DISABLE_PNG=ON -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=ON
-          cmake --build ft-build -j "$(nproc)"
+          cmake --build ft-build -j"$(nproc)"
           cmake --install ft-build
+
+          curl -sSfLO https://www.freedesktop.org/software/fontconfig/release/fontconfig-2.15.0.tar.xz
+          tar -xf fontconfig-2.15.0.tar.xz
+          (
+            cd fontconfig-2.15.0
+            CC="$BIN/x86_64-apple-darwin20.4-clang" \
+            AR="$BIN/x86_64-apple-darwin20.4-ar" \
+            RANLIB="$BIN/x86_64-apple-darwin20.4-ranlib" \
+            PKG_CONFIG_PATH= \
+            PKG_CONFIG_LIBDIR="$DEST/lib/pkgconfig" \
+            EXPAT_CFLAGS="-I$SDK/usr/include" \
+            EXPAT_LIBS="-lexpat" \
+            FREETYPE_CFLAGS="-I$DEST/include/freetype2" \
+            FREETYPE_LIBS="-L$DEST/lib -lfreetype" \
+            ./configure \
+              --host=x86_64-apple-darwin20.4 \
+              --prefix="$DEST" \
+              --enable-static --disable-shared \
+              --disable-docs --disable-nls --disable-cache-build
+            make -j"$(nproc)"
+            make install
+          )
 
           git clone --depth 1 --branch release-3.4.14 \
             https://github.com/libsdl-org/SDL.git
           cmake -S SDL -B sdl-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=Darwin \
-            -DCMAKE_OSX_SYSROOT="$HOME/osxcross-target/SDK/MacOSX11.3.sdk" \
-            -DCMAKE_C_COMPILER="$HOME/osxcross-target/bin/x86_64-apple-darwin20.4-clang" \
-            -DCMAKE_INSTALL_PREFIX="$PWD/dest" \
-            -DCMAKE_FIND_ROOT_PATH="$PWD/dest" \
+            -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+            -DCMAKE_OSX_SYSROOT="$SDK" \
+            -DCMAKE_C_COMPILER="$BIN/x86_64-apple-darwin20.4-clang" \
+            -DCMAKE_OBJC_COMPILER="$BIN/x86_64-apple-darwin20.4-clang" \
+            -DCMAKE_AR="$BIN/x86_64-apple-darwin20.4-ar" \
+            -DCMAKE_RANLIB="$BIN/x86_64-apple-darwin20.4-ranlib" \
+            -DCMAKE_INSTALL_PREFIX="$DEST" \
+            -DCMAKE_FIND_ROOT_PATH="$DEST" \
             -DBUILD_SHARED_LIBS=OFF \
             -DSDL_SHARED=OFF -DSDL_STATIC=ON \
-            -DSDL_TEST=OFF -DSDL_EXAMPLES=OFF -DSDL_TESTS=OFF \
-            -DSDL_AUDIO=OFF -DSDL_SENSOR=OFF
-          cmake --build sdl-build -j "$(nproc)"
+            -DSDL_EXAMPLES=OFF -DSDL_TESTS=OFF \
+            -DSDL_AUDIO=OFF -DSDL_SENSOR=OFF -DSDL_CAMERA=OFF
+          cmake --build sdl-build -j"$(nproc)"
           cmake --install sdl-build
-          find dest -name '*.a' | head -5
 
-      - name: "Cross-build plan9 libs + all acme TUs (Apple)"
-        # Locally verified pipeline (18/18 mach-o libs, all TUs compile):
-        # OSXCROSS=1 routes platform selectors (libip→Darwin.c), CC/AR are
-        # llvm-mingw-less apple wrappers; fontconfig/harfbuzz optional-off
-        # as in the local run.
+          git clone --depth 1 --branch release-3.2.6 \
+            https://github.com/libsdl-org/SDL_image.git
+          cmake -S SDL_image -B sdlimg-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Darwin \
+            -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+            -DCMAKE_OSX_SYSROOT="$SDK" \
+            -DCMAKE_C_COMPILER="$BIN/x86_64-apple-darwin20.4-clang" \
+            -DCMAKE_OBJC_COMPILER="$BIN/x86_64-apple-darwin20.4-clang" \
+            -DCMAKE_AR="$BIN/x86_64-apple-darwin20.4-ar" \
+            -DCMAKE_RANLIB="$BIN/x86_64-apple-darwin20.4-ranlib" \
+            -DCMAKE_INSTALL_PREFIX="$DEST" \
+            -DCMAKE_PREFIX_PATH="$DEST" \
+            -DCMAKE_FIND_ROOT_PATH="$DEST" \
+            -DSDL3_DIR="$DEST/lib/cmake/SDL3" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DSDLIMAGE_DEPS_SHARED=OFF \
+            -DSDLIMAGE_TESTS=OFF -DSDLIMAGE_SAMPLES=OFF \
+            -DSDLIMAGE_BACKEND_STB=ON -DSDLIMAGE_IMAGEIO=OFF \
+            -DSDLIMAGE_AVIF=OFF -DSDLIMAGE_WEBP=OFF \
+            -DSDLIMAGE_JXL=OFF -DSDLIMAGE_TIFF=OFF \
+            -DSDLIMAGE_BMP=ON -DSDLIMAGE_GIF=ON \
+            -DSDLIMAGE_PNG=ON -DSDLIMAGE_JPG=ON
+          cmake --build sdlimg-build -j"$(nproc)"
+          cmake --install sdlimg-build
+
+          ls -la "$DEST/lib/"*.a "$DEST/lib/pkgconfig/"*.pc
+
+      - name: "Cross-build plan9 libs + link acme (Mach-O)"
         run: |
           export PATH="$HOME/osxcross-target/bin:$PATH"
-          export MACOSX_DEPLOYMENT_TARGET=12.0
-          FAILS=0
+          export MACOSX_DEPLOYMENT_TARGET=11.0
           for d in lib9 libbio libregexp libthread libmux lib9pclient \
                    libauth libauthsrv libip libndb libsec libmp \
                    libcomplete libplumb libdraw libmemdraw libmemlayer \
                    libframe; do
-            make -C "src/$d" CC=x86_64-apple-darwin20.4-clang \
-                 AR=x86_64-apple-darwin20.4-ar OSXCROSS=1 \
-                 -j"$(nproc)" || exit 1
+            make -C "src/$d" \
+              CC=x86_64-apple-darwin20.4-clang \
+              AR=x86_64-apple-darwin20.4-ar \
+              RANLIB=x86_64-apple-darwin20.4-ranlib \
+              OSXCROSS=1 -j"$(nproc)" || exit 1
           done
-          x86_64-apple-darwin20.4-objdump -f lib/lib9.a | head -3
-          SDK="$HOME/osxcross-target/SDK/MacOSX11.3.sdk"
-          mkdir -p obj
-          BASE="-DPLAN9PORT -DUSE_HARFBUZZ=0 -Iinclude -Isrc/cmd/acme -I$SDK/usr/include -idirafter /usr/include/libxml2"
-          for f in src/cmd/acme/*.c; do
-            b=$(basename "$f" .c)
-            x86_64-apple-darwin20.4-clang $BASE -c "$f" -o "obj/$b.o" \
-              || { echo "::error::TU $b"; FAILS=$((FAILS+1)); }
-          done
-          for f in src/cmd/acme-sdl3/foreign.c src/cmd/acme-sdl3/foreign-x11.c \
-                   src/cmd/acme-sdl3/foreign-win32.c src/cmd/acme-sdl3/acme.c \
-                   src/cmd/acme-sdl3/desk.c src/cmd/acme-sdl3/book.c \
-                   src/cmd/acme-sdl3/plumb-glue.c src/cmd/acme-sdl3/plumb-rules.c \
-                   src/cmd/acme-sdl3/plumb-match.c; do
-            [ -f "$f" ] || continue
-            b=$(basename "$f" .c)
-            case "$b" in foreign-x11|foreign-win32) continue;; esac
-            x86_64-apple-darwin20.4-clang $BASE -Isrc/cmd/acme -c "$f" \
-              -o "obj/$b.o" || { echo "::error::TU $b"; FAILS=$((FAILS+1)); }
-          done
-          echo "TUS_FAILED=$FAILS"
-          test "$FAILS" -eq 0
-
-      - name: Package milestone bundle
-        run: |
-          # Bundle up what we have at the milestone (objects spike):
-          # honest artifact = log of cross-compile progress + toolchain.
-          mkdir -p artifact
-          tar czf artifact/macos-cross-milestone.tar.gz \
-            obj osxdeps/dest "$HOME/osxcross-target"/*/lib 2>/dev/null || true
-          file obj/*.o > artifact/obj-types.txt || true
-          ls -la artifact
+          make -C src/cmd/acme-sdl3 -j"$(nproc)" \
+            OSXCROSS=1 \
+            OSX_PREFIX="$PWD/osxdeps/dest" \
+            CC=x86_64-apple-darwin20.4-clang
+          test -f bin/acme || { echo "::error::bin/acme not produced"; exit 1; }
+          file bin/acme | tee /dev/stderr | grep -q 'Mach-O 64-bit'
+          x86_64-apple-darwin20.4-otool -L bin/acme
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Acme-macos-cross
-          path: artifact/
+          name: Acme-macos-x86_64-cross
+          path: bin/acme

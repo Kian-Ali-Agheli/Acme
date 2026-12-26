@@ -22,8 +22,8 @@ else ifeq ($(WIN_CROSS),1)
 # Linux host cross-compiling to Windows: MSYS_PREFIX points at an
 # unpacked UCRT64 sysroot tree; CC comes from the environment
 # (x86_64-w64-mingw32-gcc).  No MSYS2 pkg-config exists here, so all
-# pkg-config probes must be neutralized and paths supplied explicitly.
-PKG_CONFIG ?= true
+# pkg-config probes must fail cleanly and paths are supplied explicitly.
+PKG_CONFIG ?= false
 SDL3_CFLAGS := $(subst -I,-idirafter ,-I$(MSYS_PREFIX)/include)
 SDL3_LDFLAGS :=
 SDL3_IMAGE_CFLAGS :=
@@ -32,12 +32,26 @@ FONTCONFIG_CFLAGS := $(subst -I,-idirafter ,-I$(MSYS_PREFIX)/include)
 FONTCONFIG_LDFLAGS :=
 FREETYPE_CFLAGS := -I$(MSYS_PREFIX)/include/freetype2
 FREETYPE_LDFLAGS :=
-HARFBUZZ_CFLAGS :=
-HARFBUZZ_LDFLAGS :=
 USE_WAYLAND := 0
 USE_X11 := 0
 USE_HARFBUZZ ?= 0
+ifeq ($(USE_HARFBUZZ),1)
+HARFBUZZ_CFLAGS := -DHAVE_HARFBUZZ -idirafter $(MSYS_PREFIX)/include/harfbuzz
+else
+HARFBUZZ_CFLAGS :=
+endif
+HARFBUZZ_LDFLAGS :=
 CC ?= x86_64-w64-mingw32-gcc
+else ifeq ($(OSXCROSS),1)
+# Linux host cross-compiling to macOS via osxcross.  Isolate pkg-config
+# to OSX_PREFIX so host Linux .pc files (X11, Wayland, D-Bus, etc.) are
+# never picked up.
+OSX_PREFIX ?= $(PLAN9)/osxdeps/dest
+CC ?= x86_64-apple-darwin20.4-clang
+PKG_CONFIG ?= env PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR=$(OSX_PREFIX)/lib/pkgconfig pkg-config
+USE_WAYLAND := 0
+USE_X11 := 0
+USE_HARFBUZZ ?= 0
 else
 CC ?= cc
 PKG_CONFIG ?= pkg-config
@@ -70,6 +84,21 @@ HARFBUZZ_LDFLAGS := $(shell $(PKG_CONFIG) --libs harfbuzz 2>/dev/null || echo "-
 endif
 PLATFORM_WARN_FLAGS =
 PLATFORM_LDFLAGS = -lm -lpthread -framework CoreFoundation
+else ifeq ($(OSXCROSS),1)
+FREETYPE_CFLAGS := $(shell $(PKG_CONFIG) --cflags freetype2 2>/dev/null || echo "-I$(OSX_PREFIX)/include/freetype2 -I$(OSX_PREFIX)/include")
+FREETYPE_LDFLAGS := $(shell $(PKG_CONFIG) --static --libs freetype2 2>/dev/null || echo "-L$(OSX_PREFIX)/lib -lfreetype")
+SDL3_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl3 2>/dev/null || echo "-I$(OSX_PREFIX)/include")
+SDL3_LDFLAGS := $(shell $(PKG_CONFIG) --static --libs sdl3 2>/dev/null || echo "-L$(OSX_PREFIX)/lib -lSDL3")
+FONTCONFIG_CFLAGS := $(shell $(PKG_CONFIG) --cflags fontconfig 2>/dev/null || echo "-I$(OSX_PREFIX)/include")
+FONTCONFIG_LDFLAGS := $(shell $(PKG_CONFIG) --static --libs fontconfig 2>/dev/null || echo "-L$(OSX_PREFIX)/lib -lfontconfig -lexpat")
+SDL3_IMAGE_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl3-image 2>/dev/null || echo "-I$(OSX_PREFIX)/include")
+SDL3_IMAGE_LDFLAGS := $(shell $(PKG_CONFIG) --static --libs sdl3-image 2>/dev/null || echo "-L$(OSX_PREFIX)/lib -lSDL3_image")
+ifeq ($(USE_HARFBUZZ),1)
+HARFBUZZ_CFLAGS := -DHAVE_HARFBUZZ $(shell $(PKG_CONFIG) --cflags harfbuzz 2>/dev/null || echo "-I$(OSX_PREFIX)/include/harfbuzz")
+HARFBUZZ_LDFLAGS := $(shell $(PKG_CONFIG) --static --libs harfbuzz 2>/dev/null || echo "-L$(OSX_PREFIX)/lib -lharfbuzz")
+endif
+PLATFORM_WARN_FLAGS =
+PLATFORM_LDFLAGS = -lm -lpthread -liconv -lexpat -framework CoreFoundation
 else ifeq ($(WIN_CROSS),1)
 # cross: suppress pkg-config-driven flags entirely (set in WIN_CROSS
 # block above); platform-specific extensions are unnecessary here.
@@ -138,10 +167,10 @@ endif
 # wiring when dbus-1.pc exists, and stub implementations of its API
 # otherwise (its #else branch).  Skipping it on Windows left
 # foreign_menu_exec/_get_tag undefined at link (the Windows error).
-DBUS_EXISTS := $(shell pkg-config --exists dbus-1 && echo 1)
+DBUS_EXISTS := $(shell $(PKG_CONFIG) --exists dbus-1 && echo 1)
 ifeq ($(DBUS_EXISTS),1)
-FOREIGN_CFLAGS += -DHAVE_DBUS $(shell pkg-config --cflags dbus-1)
-FOREIGN_LIBS   += $(shell pkg-config --libs dbus-1)
+FOREIGN_CFLAGS += -DHAVE_DBUS $(shell $(PKG_CONFIG) --cflags dbus-1)
+FOREIGN_LIBS   += $(shell $(PKG_CONFIG) --libs dbus-1)
 endif
 # NB: foreign-menu.o comes via LOCAL_SRC (LOCAL_OBJ).  Do NOT also add it
 # here — double membership produced 'multiple definition' link errors.
@@ -204,19 +233,11 @@ LDFLAGS = -static -L$(PLAN9)/lib -L$(MSYS_PREFIX)/lib \
 	-mwindows -static-libgcc -static-libstdc++
 
 TARGET = $(PLAN9)/bin/acme.exe
-else
-SDL3_LDFLAGS_FIXED := $(SDL3_LDFLAGS)
-
-# Place HARFBUZZ_LDFLAGS and FREETYPE_LDFLAGS after -ldraw so static
-# archive references from libdraw/hbshape.o resolve cleanly on GNU ld.
-ifeq ($(WIN_CROSS),1)
-# Linux-host cross to Windows: replicate the MSYS2 static link block,
-# driven by the libs verified in a real cross-link test.  FONTCONFIG/
-# FREETYPE/HARFBUZZ *_LDFLAGS come from the CI env (plain -l names);
-# static SDL3_image codec closure travels in EXTRA_LIBS.  No pkg-config.
-# NOTE: do NOT -L$(MSYS_PREFIX)/lib globally — MSYS2's libmingw32/
-# libmingwex shadow llvm-mingw's CRT pieces (__xp_a/__xp_z) and break
-# every link. CI passes msys2 libs as FULL PATHS in EXTRA_LIBS.
+else ifeq ($(WIN_CROSS),1)
+# Linux-host cross to Windows (llvm-mingw): do NOT pass -L$(MSYS_PREFIX)/lib
+# globally (MSYS2's CRT archives shadow llvm-mingw's __xp_a/__xp_z).
+# CI passes MSYS2 static archives as full paths in EXTRA_LIBS.
+# -static already enforces static runtime; omit -static-libstdc++ (unused in clang C mode).
 LDFLAGS = -static -L$(PLAN9)/lib \
 	-lsec -lauth -lauthsrv -lmemdraw -lndb -lplumb \
 	-lmemlayer -lframe -ldraw -l9pclient -lip -lmp -lmux \
@@ -224,13 +245,19 @@ LDFLAGS = -static -L$(PLAN9)/lib \
 	$(EXTRA_LIBS) \
 	$(FONTCONFIG_LDFLAGS) $(FREETYPE_LDFLAGS) $(HARFBUZZ_LDFLAGS) \
 	-lws2_32 -lwinmm -lole32 -loleaut32 -lversion -luuid -lrpcrt4 \
-	-ladvapi32 -lsetupapi -lshell32 -limm32 -lgdi32 -luser32 \
-	-lkernel32 -lbcrypt -ldwrite -lntdll \
+	-ladvapi32 -lsetupapi -lshell32 -lshlwapi -limm32 -lgdi32 -luser32 \
+	-lkernel32 -lbcrypt -ldwrite -ldinput8 -lusp10 -lcfgmgr32 -lntdll \
 	-lm -lpthread -lstdc++ \
-	-mwindows -static-libgcc -static-libstdc++
+	-mwindows
+
+TARGET = $(PLAN9)/bin/acme.exe
 else
+SDL3_LDFLAGS_FIXED := $(SDL3_LDFLAGS)
+
+# Place HARFBUZZ_LDFLAGS and FREETYPE_LDFLAGS after -ldraw so static
+# archive references from libdraw/hbshape.o resolve cleanly on GNU ld.
 LDFLAGS = -L$(PLAN9)/lib \
-	$(SDL3_LDFLAGS_FIXED) $(SDL3_IMAGE_LDFLAGS) $(FONTCONFIG_LDFLAGS) $(FREETYPE_LDFLAGS) -lz \
+	$(SDL3_IMAGE_LDFLAGS) $(SDL3_LDFLAGS_FIXED) $(FONTCONFIG_LDFLAGS) $(FREETYPE_LDFLAGS) -lz \
 	$(X11_LDFLAGS) \
 	$(WAYLAND_LDFLAGS) \
 	$(FOREIGN_LIBS) \
@@ -240,7 +267,6 @@ LDFLAGS = -L$(PLAN9)/lib \
 	-lthread -lregexp9 -lcomplete -lbio -l9 -lthread -l9 -lsec -l9 \
 	$(HARFBUZZ_LDFLAGS) $(FREETYPE_LDFLAGS) \
 	$(PLATFORM_LDFLAGS)
-endif
 
 TARGET = $(PLAN9)/bin/acme
 endif
@@ -297,18 +323,22 @@ $(TARGET): $(OBJS) $(LIBARCHS)
 	$(CC) -o $@ $(OBJS) $(LDFLAGS)
 
 # latin1.h is generated from lib/keyboard by the host tool mklatinkbd.
-# The repo ships a prebuilt Linux ELF mklatinkbd binary in $(DEVDRAW),
-# which is unusable on macOS/Windows, so we always build a fresh host
-# binary here from mklatinkbd.c.
+# When cross-compiling (WIN_CROSS / OSXCROSS), $(CC) produces a foreign
+# binary that cannot run on the host; use the checked-in latin1.h.
 MKLATINKBD = mklatinkbd-host
 KEYBOARD = $(PLAN9)/lib/keyboard
 
+ifeq ($(filter 1,$(WIN_CROSS) $(OSXCROSS)),)
 $(MKLATINKBD): $(DEVDRAW)/mklatinkbd.c
 	$(CC) -O2 -I$(PLAN9)/include -o $@ $< \
 		-L$(PLAN9)/lib -lbio -l9 $(PLATFORM_LDFLAGS)
 
 $(DEVDRAW)/latin1.h: $(MKLATINKBD) $(KEYBOARD)
 	./$(MKLATINKBD) -r $(KEYBOARD) | sed 's/, }/ }/' > $@
+else
+$(DEVDRAW)/latin1.h:
+	@test -f $@ || { echo "error: $@ missing during cross-build" >&2; exit 1; }
+endif
 
 latin1.o: $(DEVDRAW)/latin1.h
 
@@ -440,6 +470,11 @@ pjw.o: $(FONTSRV)/pjw.c
 	$(CC) $(CFLAGS) -I$(FONTSRV) $(FONTSRV)/pjw.c
 
 clean:
-	rm -f *.o $(MKLATINKBD) $(DEVDRAW)/latin1.h xdg-shell-protocol.h xdg-shell-protocol.c appmenu-protocol.h appmenu-protocol.c gtk-shell-protocol.h gtk-shell-protocol.c primary-selection-unstable-v1-protocol.h primary-selection-unstable-v1-protocol.c
+	rm -f *.o $(MKLATINKBD) $(DEVDRAW)/latin1.h \
+		xdg-shell-protocol.h xdg-shell-protocol.c \
+		appmenu-protocol.h appmenu-protocol.c \
+		gtk-shell-protocol.h gtk-shell-protocol.c \
+		toplevel-icon-protocol.h toplevel-icon-protocol.c \
+		primary-selection-unstable-v1-protocol.h primary-selection-unstable-v1-protocol.c
 
 .PHONY: all clean
