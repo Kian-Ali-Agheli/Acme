@@ -190,7 +190,10 @@ jobs:
           which pkg-config; pkg-config --modversion freetype2
           test -n "$(pkg-config --cflags freetype2)" || {
             echo "::error::pkg-config returned empty freetype2 cflags"; exit 1; }
-          make -j"$(nproc)"
+          # Static SDL3_image drags avif/jpeg/webp/tiff/jxl codec deps:
+          # append MSYS2's libs so -lSDL3_image resolves fully.
+          EXTRA_IMG="-lavif -ljpeg -lwebp -lwebpdemux -lwebpmux -lsharpyuv -ltiff -ljxl -ldeflate -lzstd -llzma -lLerc -ljbig -lpng16 -lz"
+          make -j"$(nproc)" EXTRA_LIBS="$EXTRA_IMG"
           file bin/acme.exe || true
 
       - name: Smoke test (loads, exits)

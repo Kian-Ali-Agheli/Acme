@@ -61,7 +61,7 @@ SDL3_LDFLAGS := $(shell $(PKG_CONFIG) --libs sdl3 2>/dev/null || echo "-lSDL3")
 FONTCONFIG_CFLAGS := $(subst -I,-idirafter ,$(shell $(PKG_CONFIG) --cflags fontconfig 2>/dev/null))
 FONTCONFIG_LDFLAGS := $(shell $(PKG_CONFIG) --libs fontconfig 2>/dev/null || echo "-lfontconfig")
 SDL3_IMAGE_CFLAGS := $(subst -I,-idirafter ,$(shell $(PKG_CONFIG) --cflags sdl3-image 2>/dev/null))
-SDL3_IMAGE_LDFLAGS := $(shell $(PKG_CONFIG) --libs --static sdl3-image 2>/dev/null || echo "-lSDL3_image")
+SDL3_IMAGE_LDFLAGS := $(shell $(PKG_CONFIG) --static --libs sdl3-image 2>/dev/null || echo "-lSDL3_image")
 ifeq ($(USE_HARFBUZZ),1)
 HARFBUZZ_CFLAGS := -DHAVE_HARFBUZZ $(subst -I,-idirafter ,$(shell $(PKG_CONFIG) --cflags harfbuzz 2>/dev/null))
 HARFBUZZ_LDFLAGS :=
@@ -109,6 +109,10 @@ FOREIGN_OBJS += primary-selection-unstable-v1-protocol.o
 endif
 
 # D-Bus application menu integration
+# foreign-menu.o is built on EVERY platform: it carries real dbus
+# wiring when dbus-1.pc exists, and stub implementations of its API
+# otherwise (its #else branch).  Skipping it on Windows left
+# foreign_menu_exec/_get_tag undefined at link (the Windows error).
 DBUS_EXISTS := $(shell pkg-config --exists dbus-1 && echo 1)
 ifeq ($(DBUS_EXISTS),1)
 FOREIGN_CFLAGS += -DHAVE_DBUS $(shell pkg-config --cflags dbus-1)
@@ -183,6 +187,7 @@ LDFLAGS = -L$(PLAN9)/lib \
 	$(X11_LDFLAGS) \
 	$(WAYLAND_LDFLAGS) \
 	$(FOREIGN_LIBS) \
+	$(EXTRA_LIBS) \
 	-lsec -lauth -lauthsrv -lmemdraw -lndb -lplumb \
 	-lmemlayer -lframe -ldraw -l9pclient -lip -lmp -lmux \
 	-lthread -lregexp9 -lcomplete -lbio -l9 -lthread -l9 -lsec -l9 \
