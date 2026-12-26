@@ -240,7 +240,7 @@ jobs:
           mkdir -p ucrt64
           LIST=$(curl -sSL "$M/")
           test -n "$LIST" || { echo "::error::msys2 repo listing unreachable"; exit 1; }
-          for pkg in mingw-w64-ucrt-x86_64-SDL3 mingw-w64-ucrt-x86_64-SDL3_image \
+          for pkg in mingw-w64-ucrt-x86_64-sdl3 mingw-w64-ucrt-x86_64-sdl3-image \
                      mingw-w64-ucrt-x86_64-freetype mingw-w64-ucrt-x86_64-fontconfig \
                      mingw-w64-ucrt-x86_64-harfbuzz mingw-w64-ucrt-x86_64-libpng \
                      mingw-w64-ucrt-x86_64-brotli mingw-w64-ucrt-x86_64-bzip2 \
@@ -254,7 +254,9 @@ jobs:
                      mingw-w64-ucrt-x86_64-pcre2 mingw-w64-ucrt-x86_64-glib2 \
                      mingw-w64-ucrt-x86_64-libwinpthread-git \
                      mingw-w64-ucrt-x86_64-expat mingw-w64-ucrt-x86_64-libxml2; do
-            url=$(printf '%s' "$LIST" | grep -oE "$pkg-[0-9][^\"-]*-[0-9][^\"-]*-any\.pkg\.tar\.zst" | sort -V | tail -1)
+            url=$(printf '%s' "$LIST" | grep -oiE "$pkg-[0-9][^-]*-([0-9]+)-any\\.pkg\\.tar\\.zst" | sort -V | tail -1)
+            # Some names embed dashes (sdl3-image): fall back to greedy variant
+            [ -n "$url" ] || url=$(printf '%s' "$LIST" | grep -oiE "$pkg-[^\"<>]*-any\\.pkg\\.tar\\.zst" | sort -V | tail -1)
             [ -n "$url" ] || { echo "no pkg match for $pkg"; continue; }
             test -f "$url" || curl -sSOL "$M/$url"
             tar -xf "$url" -C ucrt64 --skip-old-files \
