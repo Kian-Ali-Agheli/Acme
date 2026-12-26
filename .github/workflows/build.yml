@@ -392,25 +392,45 @@ jobs:
           cmake --install sdl-build
           find dest -name '*.a' | head -5
 
-      - name: "Cross-build acme (milestone: object-compile smoke)"
-        # First milestone compiles every repo TU for Apple and links a
-        # binary with SDL3+freetype only (fontconfig/harfbuzz disabled
-        # via USE_HARFBUZZ=0 and FONTCONFIG off-path placeholder).  The
-        # Makefile's compiler/env plumbing is host-oriented, so this
-        # drives the compiler directly via CFLAGS/CROSS overrides; a
-        # dedicated Makefile preset is the follow-up hardening step.
+      - name: "Cross-build plan9 libs + all acme TUs (Apple)"
+        # Locally verified pipeline (18/18 mach-o libs, all TUs compile):
+        # OSXCROSS=1 routes platform selectors (libip→Darwin.c), CC/AR are
+        # llvm-mingw-less apple wrappers; fontconfig/harfbuzz optional-off
+        # as in the local run.
         run: |
           export PATH="$HOME/osxcross-target/bin:$PATH"
-          export CC=x86_64-apple-darwin20.4-clang
           export MACOSX_DEPLOYMENT_TARGET=12.0
+          FAILS=0
+          for d in lib9 libbio libregexp libthread libmux lib9pclient \
+                   libauth libauthsrv libip libndb libsec libmp \
+                   libcomplete libplumb libdraw libmemdraw libmemlayer \
+                   libframe; do
+            make -C "src/$d" CC=x86_64-apple-darwin20.4-clang \
+                 AR=x86_64-apple-darwin20.4-ar OSXCROSS=1 \
+                 -j"$(nproc)" || exit 1
+          done
+          x86_64-apple-darwin20.4-objdump -f lib/lib9.a | head -3
           SDK="$HOME/osxcross-target/SDK/MacOSX11.3.sdk"
-          INC="-I$SDK/usr/include -Iinclude -Isrc/lib9 -Isrc/cmd/acme -Isrc/cmd/devdraw"
-          CFLAGS_BASE="-O2 -std=gnu11 -DPLAN9PORT -DDARWIN -DUSE_HARFBUZZ=0"
-          mkdir -p obj && echo "Milestone smoke: to be wired incrementally."
-          # Compile one representative TU as a spike:
-          $CC $CFLAGS_BASE $INC -c src/cmd/acme/util.c -o obj/util.o
-          $CC $CFLAGS_BASE $INC -c src/cmd/acme-sdl3/foreign.c -o obj/foreign.o || true
-          file obj/*.o
+          mkdir -p obj
+          BASE="-DPLAN9PORT -DUSE_HARFBUZZ=0 -Iinclude -Isrc/cmd/acme -I$SDK/usr/include -idirafter /usr/include/libxml2"
+          for f in src/cmd/acme/*.c; do
+            b=$(basename "$f" .c)
+            x86_64-apple-darwin20.4-clang $BASE -c "$f" -o "obj/$b.o" \
+              || { echo "::error::TU $b"; FAILS=$((FAILS+1)); }
+          done
+          for f in src/cmd/acme-sdl3/foreign.c src/cmd/acme-sdl3/foreign-x11.c \
+                   src/cmd/acme-sdl3/foreign-win32.c src/cmd/acme-sdl3/acme.c \
+                   src/cmd/acme-sdl3/desk.c src/cmd/acme-sdl3/book.c \
+                   src/cmd/acme-sdl3/plumb-glue.c src/cmd/acme-sdl3/plumb-rules.c \
+                   src/cmd/acme-sdl3/plumb-match.c; do
+            [ -f "$f" ] || continue
+            b=$(basename "$f" .c)
+            case "$b" in foreign-x11|foreign-win32) continue;; esac
+            x86_64-apple-darwin20.4-clang $BASE -Isrc/cmd/acme -c "$f" \
+              -o "obj/$b.o" || { echo "::error::TU $b"; FAILS=$((FAILS+1)); }
+          done
+          echo "TUS_FAILED=$FAILS"
+          test "$FAILS" -eq 0
 
       - name: Package milestone bundle
         run: |
