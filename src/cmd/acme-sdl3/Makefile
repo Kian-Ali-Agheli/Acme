@@ -337,7 +337,15 @@ $(DEVDRAW)/latin1.h: $(MKLATINKBD) $(KEYBOARD)
 	./$(MKLATINKBD) -r $(KEYBOARD) | sed 's/, }/ }/' > $@
 else
 $(DEVDRAW)/latin1.h:
-	@test -f $@ || { echo "error: $@ missing during cross-build" >&2; exit 1; }
+	@if [ ! -s $@ ] && [ -f $(DEVDRAW)/mklatinkbd ] && [ "$(UNAME_S)" = "Linux" ]; then \
+		chmod +x $(DEVDRAW)/mklatinkbd && \
+		$(DEVDRAW)/mklatinkbd -r $(KEYBOARD) > $@.raw && \
+		test -s $@.raw && \
+		sed 's/, }/ }/' $@.raw > $@.tmp && \
+		test -s $@.tmp && mv $@.tmp $@; \
+		rm -f $@.raw $@.tmp; \
+	fi
+	@test -s $@ || { echo "error: $@ missing during cross-build (generate it on host before cross-compiling lib9/libbio)" >&2; exit 1; }
 endif
 
 latin1.o: $(DEVDRAW)/latin1.h

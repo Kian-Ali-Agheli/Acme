@@ -318,6 +318,39 @@ jobs:
         run: |
           export PATH="$HOME/osxcross-target/bin:$PATH"
           export MACOSX_DEPLOYMENT_TARGET=11.0
+
+          # Generate src/cmd/devdraw/latin1.h on the Linux host before
+          # src/lib9 and src/libbio are replaced with Mach-O archives.
+          if [ ! -s src/cmd/devdraw/latin1.h ]; then
+            if [ -f src/cmd/devdraw/mklatinkbd ]; then
+              chmod +x src/cmd/devdraw/mklatinkbd
+              if src/cmd/devdraw/mklatinkbd -r lib/keyboard > /tmp/latin1.raw &&
+                 [ -s /tmp/latin1.raw ]; then
+                sed 's/, }/ }/' /tmp/latin1.raw > src/cmd/devdraw/latin1.h
+              fi
+              rm -f /tmp/latin1.raw
+            fi
+          fi
+          if [ ! -s src/cmd/devdraw/latin1.h ]; then
+            (
+              unset MACOSX_DEPLOYMENT_TARGET
+              make -C src/lib9 CC=/usr/bin/gcc AR=/usr/bin/ar RANLIB=/usr/bin/ranlib -j"$(nproc)"
+              make -C src/libbio CC=/usr/bin/gcc AR=/usr/bin/ar RANLIB=/usr/bin/ranlib -j"$(nproc)"
+              /usr/bin/gcc -O2 -Iinclude -o /tmp/mklatinkbd-host \
+                src/cmd/devdraw/mklatinkbd.c \
+                -Llib -lbio -l9 -lm -lutil -lresolv -lpthread -ldl
+              /tmp/mklatinkbd-host -r lib/keyboard > /tmp/latin1.raw
+              sed 's/, }/ }/' /tmp/latin1.raw > src/cmd/devdraw/latin1.h
+              rm -f /tmp/mklatinkbd-host /tmp/latin1.raw
+              make -C src/lib9 clean || true
+              make -C src/libbio clean || true
+              find src/lib9 src/libbio \( -name '*.o' -o -name '*.a' \) -delete
+              rm -f lib/lib9.a lib/libbio.a
+            )
+          fi
+          test -s src/cmd/devdraw/latin1.h || {
+            echo "::error::failed to generate src/cmd/devdraw/latin1.h"; exit 1; }
+
           for d in lib9 libbio libregexp libthread libmux lib9pclient \
                    libauth libauthsrv libip libndb libsec libmp \
                    libcomplete libplumb libdraw libmemdraw libmemlayer \
@@ -328,10 +361,12 @@ jobs:
               RANLIB=x86_64-apple-darwin20.4-ranlib \
               OSXCROSS=1 -j"$(nproc)" || exit 1
           done
+
           make -C src/cmd/acme-sdl3 -j"$(nproc)" \
             OSXCROSS=1 \
             OSX_PREFIX="$PWD/osxdeps/dest" \
             CC=x86_64-apple-darwin20.4-clang
+
           test -f bin/acme || { echo "::error::bin/acme not produced"; exit 1; }
           file bin/acme | tee /dev/stderr | grep -q 'Mach-O 64-bit'
           x86_64-apple-darwin20.4-otool -L bin/acme
