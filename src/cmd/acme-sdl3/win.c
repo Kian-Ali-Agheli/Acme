@@ -32,7 +32,11 @@
 #define NOGDI		/* avoid Rectangle/Polygon function conflicts */
 #include <windows.h>
 
+#if __MINGW64_VERSION_MAJOR >= 12 || defined(CONSOLEAPI_PRESENT)
+/* newer mingw-w64 splits ConPTY into consoleapi.h; 11.x keeps it in
+ * wincon.h which windows.h already pulled in. */
 #include <consoleapi.h>
+#endif
 
 #include <io.h>
 #include <fcntl.h>
