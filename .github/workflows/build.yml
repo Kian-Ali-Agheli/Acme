@@ -225,11 +225,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install toolchains (llvm-mingw; gcc-mingw posix runtime for libstdc++)
+      - name: Install toolchains (llvm-mingw; g++-mingw posix for static libstdc++)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            gcc-mingw-w64-x86-64-posix-runtime make zstd
+            g++-mingw-w64-x86-64-posix make zstd
           curl -sSL -o /tmp/llvm-mingw.tar.xz \
             https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz
           sudo mkdir -p /opt
@@ -254,6 +254,7 @@ jobs:
                      mingw-w64-ucrt-x86_64-libdeflate mingw-w64-ucrt-x86_64-zstd \
                      mingw-w64-ucrt-x86_64-xz mingw-w64-ucrt-x86_64-lerc \
                      mingw-w64-ucrt-x86_64-libiconv \
+                     mingw-w64-ucrt-x86_64-graphite2 \
                      mingw-w64-ucrt-x86_64-gettext-runtime \
                      mingw-w64-ucrt-x86_64-pcre2 mingw-w64-ucrt-x86_64-glib2 \
                      mingw-w64-ucrt-x86_64-libwinpthread-git \
@@ -291,7 +292,7 @@ jobs:
           done
           make -C src/cmd/acme-sdl3 -j"$(nproc)" WIN_CROSS=1 \
             MSYS_PREFIX="$PWD/ucrt64" CC="$CC" \
-            EXTRA_LIBS="$PWD/ucrt64/lib/libSDL3.a $PWD/ucrt64/lib/libSDL3_image.a -L$PWD/ucrt64/lib -ljxl.dll -lavif -lwebp -lwebpdemux -lwebpmux -lsharpyuv -lyuv.dll -ltiff -ljbig -ldeflate -lzstd -llzma -lLerc -lpng16 -lz -laom -ldav1d -lSvtAv1Enc -lrav1e -liconv -lcharset /usr/lib/gcc/x86_64-w64-mingw32/13-posix/libstdc++.a $PWD/ucrt64/lib/libfontconfig.a $PWD/ucrt64/lib/libexpat.a $PWD/ucrt64/lib/libfreetype.a $PWD/ucrt64/lib/libharfbuzz.a $PWD/ucrt64/lib/libgraphite2.a $PWD/ucrt64/lib/libbrotlidec.a $PWD/ucrt64/lib/libbrotlicommon.a $PWD/ucrt64/lib/libbz2.a $PWD/ucrt64/lib/libpng16.a $PWD/ucrt64/lib/libintl.a $PWD/ucrt64/lib/libiconv.a $PWD/ucrt64/lib/libcharset.a $PWD/ucrt64/lib/libjpeg.a -lucrt -lmingwex"
+            EXTRA_LIBS="-L$PWD/ucrt64/lib $PWD/ucrt64/lib/libSDL3.a $PWD/ucrt64/lib/libSDL3_image.a -ljxl.dll -lavif -lwebp -lwebpdemux -lwebpmux -lsharpyuv -lyuv.dll -ltiff -ljbig -ldeflate -lzstd -llzma -lLerc -lpng16 -lz -laom -ldav1d -lSvtAv1Enc -lrav1e -liconv -lcharset /usr/lib/gcc/x86_64-w64-mingw32/13-posix/libstdc++.a $PWD/ucrt64/lib/libfontconfig.a $PWD/ucrt64/lib/libexpat.a $PWD/ucrt64/lib/libfreetype.a $PWD/ucrt64/lib/libharfbuzz.a $PWD/ucrt64/lib/libgraphite2.a $PWD/ucrt64/lib/libbrotlidec.a $PWD/ucrt64/lib/libbrotlicommon.a $PWD/ucrt64/lib/libbz2.a $PWD/ucrt64/lib/libpng16.a $PWD/ucrt64/lib/libintl.a $PWD/ucrt64/lib/libiconv.a $PWD/ucrt64/lib/libcharset.a $PWD/ucrt64/lib/libjpeg.a -lucrt -lmingwex"
             EXTRA_CFLAGS="-I$PWD/ucrt64/include -I$PWD/ucrt64/include/freetype2" \
             FONTCONFIG_LIBS="-lfontconfig -lexpat" \
             FREETYPE_LDFLAGS="-lfreetype" \
@@ -316,21 +317,19 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Prep host toolchain (clang + cmake + prereqs for osxcross)
-        # Version-agnostic: jammy's defaults are clang-14/cmake-3.22/libarchive13;
-        # osxcross needs clang>=8, so distro clang is sufficient.  LibreSSL
-        # built from source below (jammy's libssl3 lacks the openssl bin).
+        # Jammy-verified package names (packages.ubuntu.com/jammy): the
+        # LLVM 14 toolchain, cmake 3.22, libarchive13, jsoncpp25.
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            clang libclang-dev libclang-common-clang-dev llvm-dev \
-            cmake ninja-build git pkg-config \
+            clang-14 libclang-14-dev libclang-common-14-dev llvm-14-dev \
+            lld-14 cmake ninja-build git pkg-config \
             libxml2-dev libxml2 zlib1g-dev liblzma-dev libacl1-dev \
             openssl ca-certificates xz-utils bzip2 \
             libssl-dev uuid-dev libbz2-dev librhash0 libuv1 \
             libarchive13 libjsoncpp25
-          # Unversioned wrappers to whatever distro clang is current.
-          sudo ln -sf "$(command -v clang || command -v clang-14)" /usr/local/bin/clang
-          sudo ln -sf "$(command -v clang++ || command -v clang++-14)" /usr/local/bin/clang++
+          sudo ln -sf /usr/lib/llvm-14/bin/clang /usr/local/bin/clang
+          sudo ln -sf /usr/lib/llvm-14/bin/clang++ /usr/local/bin/clang++
           clang --version | head -1
           cmake --version | head -1
           sudo apt-get install -y --no-install-recommends librsvg2-bin || true
