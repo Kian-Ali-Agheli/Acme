@@ -283,8 +283,11 @@ jobs:
           done
           make -C src/cmd/acme-sdl3 -j"$(nproc)" WIN_CROSS=1 \
             MSYS_PREFIX="$PWD/ucrt64" CC="$CC" \
-            EXTRA_LIBS="-L$PWD/ucrt64/lib" \
-            EXTRA_CFLAGS="-I$PWD/ucrt64/include -I$PWD/ucrt64/include/freetype2"
+            EXTRA_LIBS="-L$PWD/ucrt64/lib -lavif -ljpeg -lwebp -lwebpdemux -lwebpmux -lsharpyuv -ltiff -ljxl -ldeflate -lzstd -llzma -lLerc -lpng16 -lz" \
+            EXTRA_CFLAGS="-I$PWD/ucrt64/include -I$PWD/ucrt64/include/freetype2" \
+            FONTCONFIG_LIBS="-lfontconfig -lexpat" \
+            FREETYPE_LDFLAGS="-lfreetype" \
+            HARFBUZZ_LDFLAGS="-lharfbuzz"
           file bin/acme.exe || true
 
       - uses: actions/upload-artifact@v4

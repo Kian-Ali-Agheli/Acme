@@ -209,20 +209,20 @@ SDL3_LDFLAGS_FIXED := $(SDL3_LDFLAGS)
 # Place HARFBUZZ_LDFLAGS and FREETYPE_LDFLAGS after -ldraw so static
 # archive references from libdraw/hbshape.o resolve cleanly on GNU ld.
 ifeq ($(WIN_CROSS),1)
-# Linux-host cross to Windows: replicate the MSYS2 static link block but
-# with our own EXTRA_* paths; pc files don't exist here so avoid pkg-config.
+# Linux-host cross to Windows: replicate the MSYS2 static link block,
+# driven by the libs verified in a real cross-link test.  FONTCONFIG/
+# FREETYPE/HARFBUZZ *_LDFLAGS come from the CI env (plain -l names);
+# static SDL3_image codec closure travels in EXTRA_LIBS.  No pkg-config.
 LDFLAGS = -static -L$(PLAN9)/lib -L$(MSYS_PREFIX)/lib \
 	-lsec -lauth -lauthsrv -lmemdraw -lndb -lplumb \
 	-lmemlayer -lframe -ldraw -l9pclient -lip -lmp -lmux \
 	-lthread -lregexp9 -lcomplete -lbio -l9 -lthread -l9 -lsec -l9 \
-	-lSDL3 -lSDL3_image $(EXTRA_LIBS) -lfontconfig -lfreetype \
-	-lharfbuzz -lfreetype -lgraphite2 -lglib-2.0 \
-	-lexpat -lbrotlidec -lbrotlicommon -lbz2 -lpng16 -lz -lintl -liconv \
-	-lpcre2-8 \
+	-lSDL3 -lSDL3_image $(EXTRA_LIBS) \
+	$(FONTCONFIG_LDFLAGS) $(FREETYPE_LDFLAGS) $(HARFBUZZ_LDFLAGS) \
+	-lexpat -lws2_32 -lwinmm -lole32 -loleaut32 -lversion -luuid \
+	-ladvapi32 -lsetupapi -lshell32 -limm32 -lgdi32 -luser32 \
+	-lkernel32 -lbcrypt -lz \
 	-lm -lpthread -lstdc++ \
-	-lkernel32 -luser32 -lgdi32 -lwinmm -limm32 -lole32 -loleaut32 \
-	-lversion -luuid -ladvapi32 -lsetupapi -lshell32 -ldinput8 \
-	-lusp10 -lrpcrt4 -ldwrite -lws2_32 \
 	-mwindows -static-libgcc -static-libstdc++
 else
 LDFLAGS = -L$(PLAN9)/lib \
