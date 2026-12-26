@@ -181,6 +181,13 @@ jobs:
       - name: Build
         run: |
           export PATH="/ucrt64/bin:/usr/bin:$PATH"
+          # Doc'd failure mode (Windows-native.md): MSYS2 shells on CI
+          # can lack pkgconf in PATH ahead of Strawberry/perl stubs, so
+          # freetype2 cflags come back EMPTY and ft2build.h is missed.
+          # Fail loudly if so, echoing which pkg-config was picked.
+          which pkg-config; pkg-config --modversion freetype2
+          test -n "$(pkg-config --cflags freetype2)" || {
+            echo "::error::pkg-config returned empty freetype2 cflags"; exit 1; }
           make -j"$(nproc)"
           file bin/acme.exe || true
 
