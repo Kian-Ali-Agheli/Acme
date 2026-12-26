@@ -55,7 +55,7 @@ jobs:
             https://github.com/libsdl-org/SDL_image sdlimg-src
           cmake -S sdlimg-src -B sdlimg-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DSDLIMAGE_SHARED=ON -DSDLIMAGE_STATIC=OFF \
+            -DBUILD_SHARED_LIBS=ON \
             -DSDLIMAGE_TESTS=OFF -DSDLIMAGE_SAMPLES=OFF \
             -DSDLIMAGE_DEPS_SHARED=ON \
             -DSDLIMAGE_AVIF=OFF -DSDLIMAGE_WEBP=OFF \
@@ -79,10 +79,13 @@ jobs:
         run: |
           APPDIR=Acme.AppDir
           mkdir -p $APPDIR/usr/bin \
+                   $APPDIR/usr/lib \
                    $APPDIR/usr/share/icons/hicolor/256x256/apps \
                    $APPDIR/usr/share/applications \
                    $APPDIR/usr/share/metainfo
           cp bin/acme $APPDIR/usr/bin/
+          # Bundle locally built SDL3 / SDL3_image shared libs (absent on jammy/noble hosts).
+          cp -a /usr/local/lib/libSDL3*.so* $APPDIR/usr/lib/ 2>/dev/null || true
           # Icon ladder: rsvg-convert (librsvg2-bin, small) with
           # inkscape as fallback; both render our anvil.svg.
           for s in 256 128 64 48 32 16; do
@@ -133,12 +136,10 @@ jobs:
             '  <content_rating type="oars-1.1"/>' \
             '</component>' \
             > $APPDIR/usr/share/metainfo/acme.appdata.xml
-          # AppRun: prefer the upstream patched-linaro AppRun (sets
-          # LD_LIBRARY_PATH etc.); symlink-to-binary is minimal mode.
-          # Use the plain robust script: resolves $ORIGIN correctly.
           printf '%s\n' \
             '#!/bin/sh' \
             'HERE="$(dirname "$(readlink -f "$0")")"' \
+            'export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"' \
             'exec "$HERE/usr/bin/acme" "$@"' \
             > $APPDIR/AppRun
           chmod +x $APPDIR/AppRun
@@ -150,12 +151,12 @@ jobs:
           chmod +x appimagetool-x86_64.AppImage
           ARCH=x86_64 ./appimagetool-x86_64.AppImage --appimage-extract-and-run Acme.AppDir Acme-x86_64.AppImage
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
         with:
           name: Acme-linux-x86_64
           path: Acme-x86_64.AppImage
-
-  #
+          if-no-files-found: error
 
   windows-cross:
     name: Windows exe (cross from Linux)
@@ -168,15 +169,147 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            g++-mingw-w64-x86-64-posix make cmake ninja-build zstd
+            g++-mingw-w64-x86-64-posix make cmake ninja-build zstd file
           STD=$(find /usr/lib/gcc/x86_64-w64-mingw32 -name 'libstdc++.a' | sort -V | tail -1)
           test -n "$STD" || { echo "::error::libstdc++.a not provided by g++-mingw"; exit 1; }
           echo "MINGW_LIBSTDCXX=$STD" >> "$GITHUB_ENV"
-          curl -sSL -o /tmp/llvm-mingw.tar.xz \
+          curl -sSfL -o /tmp/llvm-mingw.tar.xz \
             https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz
           sudo mkdir -p /opt
           sudo tar -xf /tmp/llvm-mingw.tar.xz -C /opt
           echo "/opt/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch MSYS2 static libs (SDL3, freetype, fontconfig, harfbuzz)
+        run: |
+          M=https://repo.msys2.org/mingw/ucrt64
+          mkdir -p ucrt64
+          LIST=$(curl -sSfL "$M/")
+          test -n "$LIST" || { echo "::error::msys2 repo listing unreachable"; exit 1; }
+          for pkg in mingw-w64-ucrt-x86_64-sdl3 \
+                     mingw-w64-ucrt-x86_64-freetype \
+                     mingw-w64-ucrt-x86_64-fontconfig \
+                     mingw-w64-ucrt-x86_64-harfbuzz \
+                     mingw-w64-ucrt-x86_64-libpng \
+                     mingw-w64-ucrt-x86_64-brotli \
+                     mingw-w64-ucrt-x86_64-bzip2 \
+                     mingw-w64-ucrt-x86_64-zlib \
+                     mingw-w64-ucrt-x86_64-libiconv \
+                     mingw-w64-ucrt-x86_64-graphite2 \
+                     mingw-w64-ucrt-x86_64-gettext-runtime \
+                     mingw-w64-ucrt-x86_64-pcre2 \
+                     mingw-w64-ucrt-x86_64-glib2 \
+                     mingw-w64-ucrt-x86_64-expat; do
+            url=$(printf '%s' "$LIST" \
+              | grep -oE "href=\"${pkg}-[0-9][^\"]*-any\\.pkg\\.tar\\.zst\"" \
+              | sed 's/^href="//;s/"$//' | sort -V | tail -1)
+            [ -n "$url" ] || { echo "::error::no MSYS2 package match for $pkg"; exit 1; }
+            test -f "$url" || curl -sSfOL "$M/$url"
+            # Keep .dll temporarily so SDL3Targets.cmake validates during SDL3_image build.
+            tar --zstd -xf "$url" --skip-old-files \
+              --exclude '.MTREE' --exclude '.BUILDINFO' --exclude '.PKGINFO'
+          done
+          ls ucrt64/include/fontconfig/fontconfig.h \
+             ucrt64/include/freetype2/ft2build.h \
+             ucrt64/include/SDL3/SDL.h \
+             ucrt64/include/harfbuzz/hb.h \
+             || { echo "::error::critical headers missing after pkg fetch"; exit 1; }
+
+      - name: Cross-build static SDL3_image (stb backend; zero external codec DLLs)
+        run: |
+          git clone --depth 1 --branch release-3.2.6 \
+            https://github.com/libsdl-org/SDL_image sdlimg-src
+          cmake -S sdlimg-src -B sdlimg-build -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Windows \
+            -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc \
+            -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres \
+            -DCMAKE_AR="$(command -v x86_64-w64-mingw32-ar)" \
+            -DCMAKE_RANLIB="$(command -v x86_64-w64-mingw32-ranlib)" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$PWD/ucrt64" \
+            -DSDL3_DIR="$PWD/ucrt64/lib/cmake/SDL3" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DSDLIMAGE_DEPS_SHARED=OFF \
+            -DSDLIMAGE_TESTS=OFF -DSDLIMAGE_SAMPLES=OFF \
+            -DSDLIMAGE_BACKEND_STB=ON -DSDLIMAGE_WIC=OFF \
+            -DSDLIMAGE_AVIF=OFF -DSDLIMAGE_WEBP=OFF \
+            -DSDLIMAGE_JXL=OFF -DSDLIMAGE_TIFF=OFF \
+            -DSDLIMAGE_BMP=ON -DSDLIMAGE_GIF=ON \
+            -DSDLIMAGE_PNG=ON -DSDLIMAGE_JPG=ON \
+            -DCMAKE_INSTALL_PREFIX="$PWD/ucrt64"
+          cmake --build sdlimg-build -j"$(nproc)"
+          cmake --install sdlimg-build
+          rm -f ucrt64/bin/*.dll ucrt64/lib/*.dll.a
+          test -f ucrt64/lib/libSDL3_image.a \
+            || { echo "::error::libSDL3_image.a not built"; exit 1; }
+
+      - name: Build (cross; plan9 libs then acme)
+        run: |
+          # Generate src/cmd/devdraw/latin1.h on the Linux host before
+          # src/lib9 and src/libbio are replaced with Windows archives.
+          if [ ! -s src/cmd/devdraw/latin1.h ]; then
+            if [ -f src/cmd/devdraw/mklatinkbd ]; then
+              chmod +x src/cmd/devdraw/mklatinkbd
+              if src/cmd/devdraw/mklatinkbd -r lib/keyboard > /tmp/latin1.raw &&
+                 [ -s /tmp/latin1.raw ]; then
+                sed 's/, }/ }/' /tmp/latin1.raw > src/cmd/devdraw/latin1.h
+              fi
+              rm -f /tmp/latin1.raw
+            fi
+          fi
+          if [ ! -s src/cmd/devdraw/latin1.h ]; then
+            (
+              make -C src/lib9 CC=/usr/bin/gcc AR=/usr/bin/ar RANLIB=/usr/bin/ranlib -j"$(nproc)"
+              make -C src/libbio CC=/usr/bin/gcc AR=/usr/bin/ar RANLIB=/usr/bin/ranlib -j"$(nproc)"
+              /usr/bin/gcc -O2 -Iinclude -o /tmp/mklatinkbd-host \
+                src/cmd/devdraw/mklatinkbd.c \
+                -Llib -lbio -l9 -lm -lutil -lresolv -lpthread -ldl
+              /tmp/mklatinkbd-host -r lib/keyboard > /tmp/latin1.raw
+              sed 's/, }/ }/' /tmp/latin1.raw > src/cmd/devdraw/latin1.h
+              rm -f /tmp/mklatinkbd-host /tmp/latin1.raw
+              make -C src/lib9 clean || true
+              make -C src/libbio clean || true
+              find src/lib9 src/libbio \( -name '*.o' -o -name '*.a' \) -delete
+              rm -f lib/lib9.a lib/libbio.a
+            )
+          fi
+          test -s src/cmd/devdraw/latin1.h || {
+            echo "::error::failed to generate src/cmd/devdraw/latin1.h"; exit 1; }
+
+          export CC=x86_64-w64-mingw32-gcc
+          export WIN_CROSS=1
+          export MSYS_PREFIX="$PWD/ucrt64"
+          ARBIN=x86_64-w64-mingw32-ar
+          RANLIBBIN=x86_64-w64-mingw32-ranlib
+          for d in lib9 libbio libregexp libthread libmux lib9pclient \
+                   libauth libauthsrv libip libndb libsec libmp \
+                   libcomplete libplumb libdraw libmemdraw libmemlayer \
+                   libframe; do
+            make -C "src/$d" CC="$CC" AR="$ARBIN" RANLIB="$RANLIBBIN" \
+              -j"$(nproc)" WIN_CROSS=1 || exit 1
+          done
+          L="$PWD/ucrt64/lib"
+          make -C src/cmd/acme-sdl3 -j"$(nproc)" WIN_CROSS=1 \
+            MSYS_PREFIX="$PWD/ucrt64" CC="$CC" \
+            EXTRA_LIBS="-Wl,--start-group $L/libSDL3_image.a $L/libSDL3.a $L/libfontconfig.a $L/libexpat.a $L/libfreetype.a $L/libharfbuzz.a $L/libgraphite2.a $L/libglib-2.0.a $L/libpcre2-8.a $L/libbrotlidec.a $L/libbrotlicommon.a $L/libbz2.a $L/libpng16.a $L/libz.a $L/libintl.a $L/libiconv.a $L/libcharset.a $MINGW_LIBSTDCXX -Wl,--end-group"
+
+          if [ ! -f bin/acme.exe ] && [ -f bin/acme ]; then
+            mv bin/acme bin/acme.exe
+          fi
+          test -f bin/acme.exe || { echo "::error::bin/acme.exe not produced"; exit 1; }
+          FILE_OUT=$(file bin/acme.exe)
+          echo "$FILE_OUT"
+          case "$FILE_OUT" in
+            *PE32+*) ;;
+            *) echo "::error::expected PE32+ executable, got: $FILE_OUT"; exit 1 ;;
+          esac
+          x86_64-w64-mingw32-objdump -p bin/acme.exe | grep -i "DLL Name" || true
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Acme-windows-x86_64-cross
+          path: bin/acme.exe
+          if-no-files-found: error
 
   macos-cross:
     name: macOS binary (cross from Linux)
@@ -406,10 +539,17 @@ jobs:
             EXTRA_LIBS="$PWD/osxdeps/dest/lib/os_version_check.o"
 
           test -f bin/acme || { echo "::error::bin/acme not produced"; exit 1; }
-          file bin/acme | tee /dev/stderr | grep -q 'Mach-O 64-bit'
+          FILE_OUT=$(file bin/acme)
+          echo "$FILE_OUT"
+          case "$FILE_OUT" in
+            *"Mach-O 64-bit"*) ;;
+            *) echo "::error::expected Mach-O 64-bit executable, got: $FILE_OUT"; exit 1 ;;
+          esac
           x86_64-apple-darwin20.4-otool -L bin/acme
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
         with:
           name: Acme-macos-x86_64-cross
           path: bin/acme
+          if-no-files-found: error
