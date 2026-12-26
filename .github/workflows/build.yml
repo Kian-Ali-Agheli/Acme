@@ -277,9 +277,12 @@ jobs:
           export CC=x86_64-w64-mingw32-gcc
           export WIN_CROSS=1
           export MSYS_PREFIX="$PWD/ucrt64"
-          # plan9 static libs must be cross-built first (same compiler):
+          # plan9 static libs must be cross-built first (same compiler).
+          # NOTE CC is passed BOTH as env-var and on the make line: some
+          # library Makefiles use ?=, others =, so environment alone is
+          # not reliable; command line beats both.
           for d in lib9 libbio libregexp libthread libmux lib9pclient                    libauth libauthsrv libip libndb libsec libmp                    libcomplete libplumb libdraw libmemdraw libmemlayer                    libframe; do
-            make -C "src/$d" CC="$CC" -j"$(nproc)" || exit 1
+            make -C "src/$d" CC="$CC" AR=x86_64-w64-mingw32-gcc-ar -j"$(nproc)" WIN_CROSS=1 || exit 1
           done
           make -C src/cmd/acme-sdl3 -j"$(nproc)" WIN_CROSS=1 \
             MSYS_PREFIX="$PWD/ucrt64" CC="$CC" \

@@ -251,7 +251,8 @@ LIBDRAW = ../../libdraw
 LOCAL_SRC = drawbridge.c srv-direct.c look.c fsys.c \
 	fontpipe.c openfont.c getsubfont.c \
 	plumb-glue.c plumb-rules.c plumb-match.c win.c pipecmd.c \
-	graphic.c sdlimg.c foreign.c foreign-x11.c foreign-wayland.c foreign-win32.c
+	graphic.c sdlimg.c foreign.c foreign-x11.c foreign-wayland.c \
+	foreign-win32.c foreign-menu.c
 
 # Acme sources (from ../acme/)
 ACME_SRC = acme.c addr.c buff.c cols.c dat.c desk.c disk.c ecmd.c edit.c \
@@ -408,13 +409,16 @@ primary-selection-unstable-v1-protocol.o: primary-selection-unstable-v1-protocol
 
 foreign-wayland.o: foreign-wayland.c foreign-backend.h xdg-shell-protocol.h appmenu-protocol.h gtk-shell-protocol.h primary-selection-unstable-v1-protocol.h
 	$(CC) $(CFLAGS) foreign-wayland.c
-
-foreign-menu.o: foreign-menu.c foreign-menu.h foreign-backend.h
-	$(CC) $(CFLAGS) foreign-menu.c
 else
 foreign-wayland.o: foreign-wayland.c foreign-backend.h
 	$(CC) $(CFLAGS) foreign-wayland.c
 endif
+
+# Built on EVERY platform: real dbus wiring under HAVE_DBUS, stubs
+# (foreign_menu_exec/_get_tag & co.) otherwise.  Was once trapped in
+# the wayland branch above -> undefined refs at Windows link.
+foreign-menu.o: foreign-menu.c foreign-menu.h foreign-backend.h
+	$(CC) $(CFLAGS) foreign-menu.c
 
 # Acme sources
 $(ACME_OBJ): %.o: $(ACME)/%.c
