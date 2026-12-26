@@ -1,0 +1,43 @@
+name: rerun-unacquired
+
+# Hosted macOS capacity outage (actions/runner-images#15291): arm64
+# macOS jobs are intermittently assigned a machine that never comes
+# online; GitHub cancels them after ~15 min with zero steps executed.
+# This watchdog re-runs ONLY runs whose macOS job died in the queue
+# (never-started), capped at 4 attempts so real test failures aren't
+# retried into oblivion. Free-plan friendly: the watchdog itself is a
+# 5-cent-of-a-second Linux job.
+
+on:
+  workflow_run:
+    workflows: [build]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  rerun:
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-run failed macOS acquisitions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          cancelled_zero_step=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs" \
+            --paginate \
+            --jq '[.jobs[]
+                   | select(.conclusion == "cancelled"
+                            and (.steps | length == 0))] | length')
+          echo "zero-step cancelled jobs: $cancelled_zero_step"
+          if [ "$cancelled_zero_step" -gt 0 ]; then
+            gh run rerun "$RUN_ID" --failed
+            echo "rerun dispatched for run $RUN_ID"
+          else
+            echo "no zero-step cancellations: genuine failure, not touching"
+          fi
