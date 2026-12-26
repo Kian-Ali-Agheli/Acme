@@ -286,7 +286,7 @@ jobs:
           done
           make -C src/cmd/acme-sdl3 -j"$(nproc)" WIN_CROSS=1 \
             MSYS_PREFIX="$PWD/ucrt64" CC="$CC" \
-            EXTRA_LIBS="-L$PWD/ucrt64/lib -lavif -ljpeg -lwebp -lwebpdemux -lwebpmux -lsharpyuv -ltiff -ljxl -ldeflate -lzstd -llzma -lLerc -lpng16 -lz" \
+            EXTRA_LIBS="-L$PWD/ucrt64/lib -ljxl.dll -lavif -ljpeg -lwebp -lwebpdemux -lwebpmux -lsharpyuv -ltiff -ldeflate -lzstd -llzma -lLerc -lpng16 -lz -laom -ldav1d -lSvtAv1Enc -liconv -lcharset"
             EXTRA_CFLAGS="-I$PWD/ucrt64/include -I$PWD/ucrt64/include/freetype2" \
             FONTCONFIG_LIBS="-lfontconfig -lexpat" \
             FREETYPE_LDFLAGS="-lfreetype" \
