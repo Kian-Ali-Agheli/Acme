@@ -362,10 +362,48 @@ jobs:
               OSXCROSS=1 -j"$(nproc)" || exit 1
           done
 
+          # Provide __isPlatformVersionAtLeast (normally in libclang_rt.osx.a,
+          # which osxcross's build.sh omits) for SDL3's @available() checks.
+          cat <<'EOF' > /tmp/os_version_check.c
+          #include <dlfcn.h>
+          #include <pthread.h>
+          #include <stdbool.h>
+          #include <stdint.h>
+
+          typedef struct {
+            uint32_t platform;
+            uint32_t version;
+          } dyld_build_version_t;
+
+          typedef bool (*avail_check_fn)(uint32_t count, dyld_build_version_t versions[]);
+
+          static avail_check_fn g_avail_check;
+          static pthread_once_t g_avail_once = PTHREAD_ONCE_INIT;
+
+          static void init_avail_check(void) {
+            g_avail_check = (avail_check_fn)dlsym(RTLD_DEFAULT, "_availability_version_check");
+          }
+
+          int32_t __isPlatformVersionAtLeast(uint32_t Platform, uint32_t Major,
+                                             uint32_t Minor, uint32_t Subminor) {
+            pthread_once(&g_avail_once, init_avail_check);
+            if (!g_avail_check)
+              return 0;
+            dyld_build_version_t v = {
+              Platform,
+              ((Major & 0xffffu) << 16) | ((Minor & 0xffu) << 8) | (Subminor & 0xffu)
+            };
+            return g_avail_check(1, &v) ? 1 : 0;
+          }
+          EOF
+          x86_64-apple-darwin20.4-clang -O2 -c /tmp/os_version_check.c \
+            -o "$PWD/osxdeps/dest/lib/os_version_check.o"
+
           make -C src/cmd/acme-sdl3 -j"$(nproc)" \
             OSXCROSS=1 \
             OSX_PREFIX="$PWD/osxdeps/dest" \
-            CC=x86_64-apple-darwin20.4-clang
+            CC=x86_64-apple-darwin20.4-clang \
+            EXTRA_LIBS="$PWD/osxdeps/dest/lib/os_version_check.o"
 
           test -f bin/acme || { echo "::error::bin/acme not produced"; exit 1; }
           file bin/acme | tee /dev/stderr | grep -q 'Mach-O 64-bit'
