@@ -213,13 +213,16 @@ ifeq ($(WIN_CROSS),1)
 # driven by the libs verified in a real cross-link test.  FONTCONFIG/
 # FREETYPE/HARFBUZZ *_LDFLAGS come from the CI env (plain -l names);
 # static SDL3_image codec closure travels in EXTRA_LIBS.  No pkg-config.
-LDFLAGS = -static -L$(PLAN9)/lib -L$(MSYS_PREFIX)/lib \
+# NOTE: do NOT -L$(MSYS_PREFIX)/lib globally — MSYS2's libmingw32/
+# libmingwex shadow llvm-mingw's CRT pieces (__xp_a/__xp_z) and break
+# every link. CI passes msys2 libs as FULL PATHS in EXTRA_LIBS.
+LDFLAGS = -static -L$(PLAN9)/lib \
 	-lsec -lauth -lauthsrv -lmemdraw -lndb -lplumb \
 	-lmemlayer -lframe -ldraw -l9pclient -lip -lmp -lmux \
 	-lthread -lregexp9 -lcomplete -lbio -l9 -lthread -l9 -lsec -l9 \
 	-lSDL3 -lSDL3_image $(EXTRA_LIBS) \
 	$(FONTCONFIG_LDFLAGS) $(FREETYPE_LDFLAGS) $(HARFBUZZ_LDFLAGS) \
-	-lexpat -lws2_32 -lwinmm -lole32 -loleaut32 -lversion -luuid \
+	-lws2_32 -lwinmm -lole32 -loleaut32 -lversion -luuid \
 	-ladvapi32 -lsetupapi -lshell32 -limm32 -lgdi32 -luser32 \
 	-lkernel32 -lbcrypt -lz \
 	-lm -lpthread -lstdc++ \

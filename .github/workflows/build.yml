@@ -286,7 +286,7 @@ jobs:
           done
           make -C src/cmd/acme-sdl3 -j"$(nproc)" WIN_CROSS=1 \
             MSYS_PREFIX="$PWD/ucrt64" CC="$CC" \
-            EXTRA_LIBS="-L$PWD/ucrt64/lib -ljxl.dll -lavif -ljpeg -lwebp -lwebpdemux -lwebpmux -lsharpyuv -ltiff -ldeflate -lzstd -llzma -lLerc -ljbig -lpng16 -lz -laom -ldav1d -lSvtAv1Enc -lrav1e -lyuv.dll -liconv -lcharset"
+            EXTRA_LIBS="$PWD/ucrt64/lib/libSDL3_image.a $PWD/ucrt64/lib/libSDL3.a $PWD/ucrt64/lib/libfontconfig.a $PWD/ucrt64/lib/libfreetype.a $PWD/ucrt64/lib/libharfbuzz.a $PWD/ucrt64/lib/libavif.a $PWD/ucrt64/lib/libjpeg.a $PWD/ucrt64/lib/libwebp.a $PWD/ucrt64/lib/libwebpdemux.a $PWD/ucrt64/lib/libwebpmux.a $PWD/ucrt64/lib/libsharpyuv.a $PWD/ucrt64/lib/libyuv.dll.a $PWD/ucrt64/lib/libtiff.a $PWD/ucrt64/lib/libjbig.a $PWD/ucrt64/lib/libdeflate.a $PWD/ucrt64/lib/libzstd.a $PWD/ucrt64/lib/liblzma.a $PWD/ucrt64/lib/libLerc.a $PWD/ucrt64/lib/libpng16.a $PWD/ucrt64/lib/libz.a $PWD/ucrt64/lib/libaom.a $PWD/ucrt64/lib/libdav1d.a $PWD/ucrt64/lib/libSvtAv1Enc.a $PWD/ucrt64/lib/librav1e.a $PWD/ucrt64/lib/libintl.a $PWD/ucrt64/lib/libiconv.a $PWD/ucrt64/lib/libcharset.a $PWD/ucrt64/lib/libexpat.a"
             EXTRA_CFLAGS="-I$PWD/ucrt64/include -I$PWD/ucrt64/include/freetype2" \
             FONTCONFIG_LIBS="-lfontconfig -lexpat" \
             FREETYPE_LDFLAGS="-lfreetype" \
