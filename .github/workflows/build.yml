@@ -259,11 +259,13 @@ jobs:
             [ -n "$url" ] || url=$(printf '%s' "$LIST" | grep -oiE "$pkg-[^\"<>]*-any\\.pkg\\.tar\\.zst" | sort -V | tail -1)
             [ -n "$url" ] || { echo "no pkg match for $pkg"; continue; }
             test -f "$url" || curl -sSOL "$M/$url"
-            tar -xf "$url" -C ucrt64 --skip-old-files \
+            # MSYS2 packages CONTAIN a ucrt64/ prefix: extract in CWD so
+            # files land at ./ucrt64/... (not ./ucrt64/ucrt64/...).
+            tar --zstd -xf "$url" --skip-old-files \
               --exclude '*.dll' --exclude '.MTREE' --exclude '.BUILDINFO' --exclude '.PKGINFO'
           done
           ls ucrt64/include/fontconfig/fontconfig.h \
-             ucrt64/include/ft2build.h \
+             ucrt64/include/freetype2/ft2build.h \
              ucrt64/include/SDL3/SDL.h \
              ucrt64/include/harfbuzz/hb.h \
              || { echo "::error::critical headers missing after pkg fetch"; exit 1; }
@@ -282,7 +284,7 @@ jobs:
           make -C src/cmd/acme-sdl3 -j"$(nproc)" WIN_CROSS=1 \
             MSYS_PREFIX="$PWD/ucrt64" CC="$CC" \
             EXTRA_LIBS="-L$PWD/ucrt64/lib" \
-            EXTRA_CFLAGS="-I$PWD/ucrt64/include"
+            EXTRA_CFLAGS="-I$PWD/ucrt64/include -I$PWD/ucrt64/include/freetype2"
           file bin/acme.exe || true
 
       - uses: actions/upload-artifact@v4
