@@ -13,7 +13,12 @@
  *      never calls the GDI function).  Undef after windows.h.
  *   3. plan9 headers (draw.h etc.) come after, in the common block.
  * usleep: u.h's _WIN32 branch has no <unistd.h>; park via plan9
- * sleep(ms) -- call sites only need millisecond naps. */
+ * sleep(ms) -- call sites only need millisecond naps.
+ * WSAPoll needs NT 6.0+; floor _WIN32_WINNT BEFORE windows headers
+ * (older gcc defaults don't expose it at all). */
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
