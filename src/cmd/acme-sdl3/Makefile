@@ -30,7 +30,7 @@ SDL3_IMAGE_CFLAGS :=
 SDL3_IMAGE_LDFLAGS :=
 FONTCONFIG_CFLAGS := $(subst -I,-idirafter ,-I$(MSYS_PREFIX)/include)
 FONTCONFIG_LDFLAGS :=
-FREETYPE_CFLAGS := $(subst -I,-idirafter ,-I$(MSYS_PREFIX)/include)
+FREETYPE_CFLAGS := -I$(MSYS_PREFIX)/include/freetype2
 FREETYPE_LDFLAGS :=
 HARFBUZZ_CFLAGS :=
 HARFBUZZ_LDFLAGS :=
@@ -143,7 +143,8 @@ ifeq ($(DBUS_EXISTS),1)
 FOREIGN_CFLAGS += -DHAVE_DBUS $(shell pkg-config --cflags dbus-1)
 FOREIGN_LIBS   += $(shell pkg-config --libs dbus-1)
 endif
-FOREIGN_OBJS += foreign-menu.o
+# NB: foreign-menu.o comes via LOCAL_SRC (LOCAL_OBJ).  Do NOT also add it
+# here — double membership produced 'multiple definition' link errors.
 ifneq ($(DEVDRAW_EXTRA_OBJS),)
 $(DEVDRAW_EXTRA_OBJS): %.o: ../devdraw/%.c toplevel-icon-protocol.h
 	$(CC) $(CFLAGS) -I. $<
