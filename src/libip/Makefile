@@ -9,6 +9,9 @@ else ifeq ($(WIN_CROSS),1)
 # Cross from Linux to Windows: none.c is the Windows backend
 # (Linux.c is the host OS's ioctl/netlink implementation).
 PLATFORM_SRC = none.c
+else ifeq ($(OSXCROSS),1)
+# Cross from Linux to macOS: Darwin.c is the correct Apple backend.
+PLATFORM_SRC = Darwin.c
 else
 PLATFORM_SRC = Linux.c
 endif
