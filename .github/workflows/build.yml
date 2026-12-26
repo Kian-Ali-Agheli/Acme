@@ -236,8 +236,10 @@ jobs:
         # Pull prebuilt UCRT64 packages from MSYS2's repo directly: they
         # are intended for ucrt64 targets and unpack cleanly under /ucrt64.
         run: |
-          M=http://repo.msys2.org/mingw/ucrt64
-          # Current package versions pinned at fetch time; resolve latest:
+          M=https://repo.msys2.org/mingw/ucrt64
+          mkdir -p ucrt64
+          LIST=$(curl -sSL "$M/")
+          test -n "$LIST" || { echo "::error::msys2 repo listing unreachable"; exit 1; }
           for pkg in mingw-w64-ucrt-x86_64-SDL3 mingw-w64-ucrt-x86_64-SDL3_image \
                      mingw-w64-ucrt-x86_64-freetype mingw-w64-ucrt-x86_64-fontconfig \
                      mingw-w64-ucrt-x86_64-harfbuzz mingw-w64-ucrt-x86_64-libpng \
@@ -247,15 +249,22 @@ jobs:
                      mingw-w64-ucrt-x86_64-libavif mingw-w64-ucrt-x86_64-libjxl \
                      mingw-w64-ucrt-x86_64-libdeflate mingw-w64-ucrt-x86_64-zstd \
                      mingw-w64-ucrt-x86_64-xz mingw-w64-ucrt-x86_64-lerc \
-                     mingw-w64-ucrt-x86_64-libiconv mingw-w64-ucrt-x86_64-gettext-runtime \
+                     mingw-w64-ucrt-x86_64-libiconv \
+                     mingw-w64-ucrt-x86_64-gettext-runtime \
                      mingw-w64-ucrt-x86_64-pcre2 mingw-w64-ucrt-x86_64-glib2 \
-                     mingw-w64-ucrt-x86_64-libintl mingw-w64-ucrt-x86_64-libwinpthread-git; do
-            url=$("$M/" >/dev/null 2>&1; curl -s $M/ | grep -oE "$pkg-[0-9][^\"]*-any.pkg.tar.zst" | sort -V | tail -1)
+                     mingw-w64-ucrt-x86_64-libwinpthread-git \
+                     mingw-w64-ucrt-x86_64-expat mingw-w64-ucrt-x86_64-libxml2; do
+            url=$(printf '%s' "$LIST" | grep -oE "$pkg-[0-9][^\"-]*-[0-9][^\"-]*-any\.pkg\.tar\.zst" | sort -V | tail -1)
             [ -n "$url" ] || { echo "no pkg match for $pkg"; continue; }
-            curl -sO "$M/$url"
-            mkdir -p ucrt64
-            tar -xf "$url" -C ucrt64 --exclude '*.dll' --exclude '.MTREE' --exclude '.BUILDINFO' --exclude '.PKGINFO'
+            test -f "$url" || curl -sSOL "$M/$url"
+            tar -xf "$url" -C ucrt64 --skip-old-files \
+              --exclude '*.dll' --exclude '.MTREE' --exclude '.BUILDINFO' --exclude '.PKGINFO'
           done
+          ls ucrt64/include/fontconfig/fontconfig.h \
+             ucrt64/include/ft2build.h \
+             ucrt64/include/SDL3/SDL.h \
+             ucrt64/include/harfbuzz/hb.h \
+             || { echo "::error::critical headers missing after pkg fetch"; exit 1; }
           find ucrt64 -name '*.a' | head -10
           find ucrt64 -name 'include' -maxdepth 3 -type d | head -5
 
