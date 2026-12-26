@@ -228,7 +228,7 @@ jobs:
       - name: Install MinGW-w64 cross toolchain + static deps
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends             gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 make pkg-config             cmake ninja-build git ca-certificates             nlohmann-json3-dev || true
+          sudo apt-get install -y --no-install-recommends             gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 make pkg-config             cmake ninja-build git ca-certificates zstd             nlohmann-json3-dev || true
           # Host toolchain for building the plan9 libs once on this runner
           sudo apt-get install -y --no-install-recommends             libsdl3-dev libfreetype-dev libfontconfig-dev zlib1g-dev             libharfbuzz-dev || true
 
