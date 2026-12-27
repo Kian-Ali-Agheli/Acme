@@ -830,31 +830,6 @@ attach_child_locked(X11Slot *s, Window child, int do_reparent)
 	timespec_add_ms(&s->poke_at, 150);
 }
 
-static int
-window_is_descendant_locked(Window w, Window ancestor)
-{
-	int depth;
-
-	if(w == None || ancestor == None)
-		return 0;
-	if(w == ancestor)
-		return 1;
-	for(depth = 0; depth < 32 && w != None; depth++){
-		Window root = None, parent = None, *children = NULL;
-		unsigned int nchildren = 0;
-		if(!XQueryTree(x11_dpy, w, &root, &parent, &children, &nchildren))
-			break;
-		if(children != NULL)
-			XFree(children);
-		if(parent == ancestor)
-			return 1;
-		if(parent == None || parent == root || parent == w)
-			break;
-		w = parent;
-	}
-	return 0;
-}
-
 /*
  * The embedded child we believe holds the X input focus, tracked from
  * FocusIn/FocusOut (attach_child_locked subscribes FocusChangeMask on
@@ -2213,20 +2188,6 @@ x11_watcher_thread(void *arg)
 				}
 				break;
 
-			case EnterNotify:
-				if(ev.xcrossing.mode == NotifyNormal && ev.xcrossing.detail != NotifyInferior
-				&& (ev.xcrossing.state & (Button1Mask | Button2Mask | Button3Mask)) == 0){
-					X11Slot *s;
-					for(s = x11_slots; s != NULL; s = s->next){
-						if(s->container == ev.xcrossing.window){
-							if(s->child != None && s->visible)
-								focus_slot_locked(s);
-							break;
-						}
-					}
-				}
-				break;
-
 			case ConfigureNotify:
 				if(ev.xconfigure.window == x11_host && x11_shield != None
 				&& ev.xconfigure.width > 0 && ev.xconfigure.height > 0){
@@ -3125,23 +3086,6 @@ x11_focus(void *handle)
 	pthread_mutex_unlock(&x11_mu);
 }
 
-static int
-any_slot_focused_locked(void)
-{
-	Window cur = None;
-	int rev = 0;
-	X11Slot *s;
-
-	XGetInputFocus(x11_dpy, &cur, &rev);
-	if(cur == None || cur == x11_host)
-		return 0;
-	for(s = x11_slots; s != NULL; s = s->next){
-		if(s->child != None && window_is_descendant_locked(cur, s->child))
-			return 1;
-	}
-	return 0;
-}
-
 static void
 x11_unfocus(void)
 {
@@ -3156,8 +3100,7 @@ x11_unfocus(void)
 			x11_focus_hold = 0;
 	}
 	if(x11_paste_req == 0 && x11_paste_pending == 0 && !x11_focus_hold
-	&& x11_prim_copy_state == 0 && x11_host != None
-	&& any_slot_focused_locked()){
+	&& x11_prim_copy_state == 0 && x11_host != None){
 		if(x11_debug)
 			fprintf(stderr, "foreign-x11: unfocus -> host=0x%lx\n", (unsigned long)x11_host);
 		XSetInputFocus(x11_dpy, x11_host, RevertToParent, CurrentTime);

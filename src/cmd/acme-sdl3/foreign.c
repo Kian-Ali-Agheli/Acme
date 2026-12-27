@@ -143,7 +143,6 @@ struct Foreign
 static ForeignBackend	*active_be;
 static int		notify_started;
 static Window		*hovered_win;
-static Text		*last_hover_text;
 static Window		*grabbed_win;
 
 static void
@@ -717,23 +716,8 @@ foreignhover(Text *t, Mouse m)
 	if(active_be == nil)
 		return;
 
-	/*
-	 * Native backends (e.g. X11, where pointer == nil) keep focus in the
-	 * embedded app across borders (t == nil) and inside its own tag bar so
-	 * middle-clicking Paste/|/</> never blurs the app. Unfocus only when
-	 * hovering onto a non-foreign Acme text area.
-	 */
-	if(active_be->pointer == nil){
-		if(t != last_hover_text){
-			last_hover_text = t;
-			if(t != nil
-			&& !(t->w != nil && t->w->kind == WBForeign
-			     && (t->what == Tag || t->what == Body)))
-				foreignunfocus();
-		}
+	if(active_be->pointer == nil)
 		return;
-	}
-
 	w = (t != nil && t->w != nil && t->w->kind == WBForeign && t->what == Body)
 		? t->w : nil;
 	if(w == nil){
@@ -854,8 +838,6 @@ foreignclose(Window *w)
 	f = w->frgn;
 	if(hovered_win == w)
 		hovered_win = nil;
-	if(last_hover_text != nil && last_hover_text->w == w)
-		last_hover_text = nil;
 	if(grabbed_win == w){
 		grabbed_win = nil;
 		if(f->be->pointer != nil)
@@ -882,8 +864,6 @@ foreignkill(Window *w)
 	f = w->frgn;
 	if(hovered_win == w)
 		hovered_win = nil;
-	if(last_hover_text != nil && last_hover_text->w == w)
-		last_hover_text = nil;
 	if(grabbed_win == w){
 		grabbed_win = nil;
 		if(f->be->pointer != nil)
