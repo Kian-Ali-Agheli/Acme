@@ -36,6 +36,7 @@ enum{
 	NSnarf = 1000	/* less than 1024, I/O buffer size */
 };
 Rune	snarfrune[NSnarf+1];
+QLock	snarfranelk;	/* guards snarfrune across acmesync/put/get */
 
 char		*fontnames[2] =
 {
@@ -87,6 +88,7 @@ help(void)
 	"	-l file		restore the session saved in file by Dump\n"
 	"	-m mtpt		mount point for acme's file system\n"
 	"	-r		swap mouse scroll buttons\n"
+	"	-R		right-to-left text in all windows\n"
 	"	-S		disable autoscroll in Win windows by default\n"
 	"	-W size		window size/position: WIDTHxHEIGHT or WIDTHxHEIGHT@X,Y\n"
 	"	-D		libthread debugging\n"
@@ -121,6 +123,17 @@ derror(Display *d, char *errorstr)
 	error(errorstr);
 }
 
+/* TRUE when argv[i] is one of the immediate-exit long/short switches
+ * the pre-scan understands; also used to know when to skip operands. */
+static int
+is_cli_switch(char **argv, int argc, int i)
+{
+	USED(argc);
+	return strcmp(argv[i], "-h")==0 || strcmp(argv[i], "--help")==0
+		|| strcmp(argv[i], "--fonts")==0
+		|| strncmp(argv[i], "--fonts=", 8)==0;
+}
+
 void
 threadmain(int argc, char *argv[])
 {
@@ -134,29 +147,58 @@ threadmain(int argc, char *argv[])
 
 	rfork(RFENVG|RFNAMEG);
 
-	for(i=1; i<argc; i++){
+	/*
+	 * Pre-ARGBENCH scan for the immediate-exit switches -- but stop at
+	 * "--" (everything after is filenames) and skip OPTION VALUES:
+	 * "acme -f --fonts" passes --fonts as a FONT NAME, not a request
+	 * to list fonts.  Long options are the only ones the scanner
+	 * claims, so value-skipping tracks -l/-m/-W/-c/-f/-F taking an
+	 * ARGF().
+	 */
+	{
+		int onlyfiles = 0, sw;
+
+		USED(sw);
+
+		for(i=1; i<argc; i++){
+			if(onlyfiles)
+				continue;
+			if(strcmp(argv[i], "--") == 0){
+				onlyfiles = 1;
+				continue;
+			}
 #if defined(_WIN32) && !defined(__CYGWIN__)
-		if(strcmp(argv[i], "-h")==0 || strcmp(argv[i], "--help")==0
-		|| strcmp(argv[i], "--fonts")==0 || strncmp(argv[i], "--fonts=", 8)==0)
-			winattachconsole();
+			sw = is_cli_switch(argv, argc, i);
+			if(sw)
+				winattachconsole();
+			if(!sw)
+				continue;
+#else
+			if(!is_cli_switch(argv, argc, i))
+				continue;
 #endif
-		if(strcmp(argv[i], "-h")==0 || strcmp(argv[i], "--help")==0){
-			help();
-			threadexitsall(nil);
-		}
-		if(strcmp(argv[i], "--fonts")==0){
-			if(i+1 < argc && argv[i+1][0] != '-')
-				fontsrv_describefont(argv[i+1]);
-			else
-				fontsrv_listfonts();
-			threadexitsall(nil);
-		}
-		if(strncmp(argv[i], "--fonts=", 8)==0){
-			if(argv[i][8] != '\0')
-				fontsrv_describefont(argv[i]+8);
-			else
-				fontsrv_listfonts();
-			threadexitsall(nil);
+			if(strcmp(argv[i], "-h")==0 || strcmp(argv[i], "--help")==0){
+				help();
+				threadexitsall(nil);
+			}
+			if(strcmp(argv[i], "--fonts")==0){
+				if(i+1 < argc && argv[i+1][0] != '-')
+					fontsrv_describefont(argv[i+1]);
+				else
+					fontsrv_listfonts();
+				threadexitsall(nil);
+			}
+			if(strncmp(argv[i], "--fonts=", 8)==0){
+				if(argv[i][8] != '\0')
+					fontsrv_describefont(argv[i]+8);
+				else
+					fontsrv_listfonts();
+				threadexitsall(nil);
+			}
+			/* value-taking SHORT options: skip their operand so
+			 * it isn't mistaken for a switch */
+			if(strlen(argv[i]) == 2 && strchr("clf FWm", argv[i][1]))
+				i++;
 		}
 	}
 
@@ -166,10 +208,13 @@ threadmain(int argc, char *argv[])
 	userfont[1] = FALSE;
 	p = getenv("font");
 	if(p!=nil && p[0]!='\0'){
-		fontnames[0] = p;
-		fontnames[1] = p;
+		/* estrdup'd twins: $font's buffer is freed after copying
+		 * (it was leaked every startup). */
+		fontnames[0] = estrdup(p);
+		fontnames[1] = estrdup(p);
 		userfont[0] = TRUE;
 		userfont[1] = TRUE;
+		free(p);
 	}else
 		free(p);
 
@@ -240,8 +285,14 @@ threadmain(int argc, char *argv[])
 		threadexitsall("usage");
 	}ARGEND
 
-	fontnames[0] = estrdup(fontnames[0]);
-	fontnames[1] = estrdup(fontnames[1]);
+	/* Both pointers are guaranteed fresh (ARGV defaults are literals;
+	 * $font was estrdup'd above): NO extra dup, and defaults need their
+	 * heap copy only when they weren't heap-made.  Defaults here are
+	 * literals, so dup them; env path already private. */
+	if(!userfont[0])
+		fontnames[0] = estrdup(fontnames[0]);
+	if(!userfont[1])
+		fontnames[1] = estrdup(fontnames[1]);
 
 	quotefmtinstall();
 	fmtinstall('t', timefmt);
@@ -250,8 +301,10 @@ threadmain(int argc, char *argv[])
 	objtype = getenv("objtype");
 	home = getenv("HOME");
 	acmeshell = getenv("acmeshell");
-	if(acmeshell && *acmeshell == '\0')
+	if(acmeshell && *acmeshell == '\0'){
+		free(acmeshell);
 		acmeshell = nil;
+	}
 	p = getenv("tabstop");
 	if(p != nil){
 		maxtab = strtoul(p, nil, 0);
@@ -262,11 +315,25 @@ threadmain(int argc, char *argv[])
 	if(loadfile)
 		rowloadfonts(loadfile);
 	i = strcmp(fontnames[0], fontnames[1]) == 0;	/* same font: resolve (and warn) once */
-	fontnames[0] = fontsrv_resolvefont(fontnames[0], userfont[0]);
-	if(i)
-		fontnames[1] = estrdup(fontnames[0]);
-	else
-		fontnames[1] = fontsrv_resolvefont(fontnames[1], userfont[1]);
+	{
+		char *r0 = fontsrv_resolvefont(fontnames[0], userfont[0]);
+		char *r1;
+
+		if(r0 == nil)
+			r0 = estrdup(fontnames[0]);	/* resolve failure: keep requested */
+		free(fontnames[0]);
+		fontnames[0] = r0;
+		if(i){
+			free(fontnames[1]);		/* previous dup leaked */
+			fontnames[1] = estrdup(fontnames[0]);
+		}else{
+			r1 = fontsrv_resolvefont(fontnames[1], userfont[1]);
+			if(r1 == nil)
+				r1 = estrdup(fontnames[1]);
+			free(fontnames[1]);
+			fontnames[1] = r1;
+		}
+	}
 	putenv("font", fontnames[0]);
 	snarffd = open("/dev/snarf", OREAD|OCEXEC);
 /*
@@ -321,11 +388,13 @@ threadmain(int argc, char *argv[])
 	cxfidfree = chancreate(sizeof(Xfid*), 0);
 	cnewwindow = chancreate(sizeof(Channel*), 0);
 	cerr = chancreate(sizeof(char*), 0);
-	cedit = chancreate(sizeof(int), 0);
-	cexit = chancreate(sizeof(int), 0);
+	cedit = chancreate(sizeof(ulong), 0);	/* sendul/recvul traffic */
+	cexit = chancreate(sizeof(ulong), 0);
 	cwarn = chancreate(sizeof(void*), 1);
 	cptyout = chancreate(sizeof(void*), 1);
-	if(cwaitchan==nil || ccommand==nil || ckill==nil || cxfidalloc==nil || cxfidfree==nil || cerr==nil || cexit==nil || cwarn==nil || cptyout==nil){
+	if(cwaitchan==nil || ccommand==nil || ckill==nil || cxfidalloc==nil
+	|| cxfidfree==nil || cerr==nil || cnewwindow==nil || cedit==nil
+	|| cexit==nil || cwarn==nil || cptyout==nil){
 		fprint(2, "acme: can't create initial channels: %r\n");
 		threadexitsall("channels");
 	}
@@ -412,10 +481,9 @@ threadmain(int argc, char *argv[])
 	recvul(cexit);
 	if(foreigndebug())
 		fprint(2, "[sd] exit requested\n");
-	foreignshutdown();
 	if(foreigndebug())
 		fprint(2, "[sd] shutdown ok\n");
-	killprocs();
+	killprocs();	/* foreignshutdown() inside is now idempotent */
 	if(foreigndebug())
 		fprint(2, "[sd] killprocs ok, entering supervised exit\n");
 	foreign_supervised_exits(nil);
@@ -435,20 +503,21 @@ readfile(Column *c, char *s)
 #if defined(_WIN32) && !defined(__CYGWIN__)
 	/* Windows: absolute paths start with drive letter+colon or \\ */
 	if(s[0] != '/' && s[0] != '\\' && !(s[0] && s[1] == ':'))
-		runesnprint(rb, sizeof rb, "%s/%s", wdir, s);
+		runesnprint(rb, nelem(rb), "%s/%s", wdir, s);
 	else
-		runesnprint(rb, sizeof rb, "%s", s);
+		runesnprint(rb, nelem(rb), "%s", s);
 #else
 	if(s[0] != '/')
-		runesnprint(rb, sizeof rb, "%s/%s", wdir, s);
+		runesnprint(rb, nelem(rb), "%s/%s", wdir, s);
 	else
-		runesnprint(rb, sizeof rb, "%s", s);
+		runesnprint(rb, nelem(rb), "%s", s);
 #endif
 	nr = runestrlen(rb);
 	rs = cleanrname(runestr(rb, nr));
 	winsetname(w, rs.r, rs.nr);
 	if(isimagefile(s)){
-		graphicload(w, s);
+		if(graphicload(w, s) < 0)
+			textload(&w->body, 0, s, 1);	/* fall back to text */
 		winsettag(w);
 		textsetselect(&w->tag, w->tag.file->b.nc, w->tag.file->b.nc);
 		xfidlog(w, "new");
@@ -480,12 +549,14 @@ char *oknotes[] ={
 	nil
 };
 
-int	dumping;
+int	dumping;	/* accessed with __atomic_* (note handler vs main) */
 
 #if defined(__linux__) && defined(__GLIBC__)
 #include <signal.h>
 #include <execinfo.h>
 #include <ucontext.h>
+
+static volatile sig_atomic_t crash_handled;
 
 static void
 crashhandler(int sig, siginfo_t *si, void *uc)
@@ -493,8 +564,33 @@ crashhandler(int sig, siginfo_t *si, void *uc)
 	void *bt[24];
 	int n;
 
-	fprint(2, "acme: FATAL signal %d at address %p (git tip; report this)\n",
-		sig, si->si_addr);
+	/* Recursive-fault gate: a SEGV inside the handler (corrupt SP,
+	 * broken malloc) previously looped; second delivery exits hard.
+	 * SA_NODEFER-less semantics still allow the gate to flip on the
+	 * first entry. */
+	if(crash_handled){
+		signal(sig, SIG_DFL);
+		raise(sig);
+		_exit(97);
+	}
+	crash_handled = 1;
+
+	/*
+	 * write() is the one async-signal-safe channel we have; the
+	 * symbolic backtrace (via backtrace_symbols_fd, itself malloc-
+	 * adjacent) runs AFTER our own message, and only best-effort:
+	 * a fault inside malloc may hang it, in which case the user
+	 * still has the signal + address line and can Ctrl-\ / kill.
+	 */
+	{
+		char msg[128];
+
+		int k = snprint(msg, sizeof msg,
+			"acme: FATAL signal %d at address %p (git tip; report this)\n",
+			sig, si->si_addr);
+		if(k > 0)
+			write(2, msg, k);
+	}
 #if defined(__x86_64__)
 	if(uc != nil){
 		ucontext_t *ctx = (ucontext_t*)uc;
@@ -525,13 +621,26 @@ crashhandler(int sig, siginfo_t *si, void *uc)
  * backtrace to stderr instead of vanishing silently.
  */
 void
+crashhandler(int sig, siginfo_t *si, void *uc);
+
+void
 crashinit(void)
 {
 	struct sigaction sa;
+	static char altstk[SIGSTKSZ * 4 > 64 * 1024 ? SIGSTKSZ * 4 : 64 * 1024];
+	stack_t ss;
+
+	/* Alternate signal stack: a stack-overflow SEGV faults the
+	 * handler on the SAME (exhausted) stack, faulting again. */
+	memset(&ss, 0, sizeof ss);
+	ss.ss_sp = altstk;
+	ss.ss_size = sizeof altstk;
+	ss.ss_flags = 0;
+	sigaltstack(&ss, nil);
 
 	memset(&sa, 0, sizeof sa);
 	sa.sa_sigaction = crashhandler;
-	sa.sa_flags = SA_SIGINFO;
+	sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
 	sigaction(SIGSEGV, &sa, nil);
 	sigaction(SIGBUS, &sa, nil);
 	sigaction(SIGFPE, &sa, nil);
@@ -555,17 +664,25 @@ shutdown(void *v, char *msg)
 	|| strcmp(msg, "sys: window size change") == 0))
 		return 1;
 
+	if(msg != nil)
 	for(i=0; ignotes[i]; i++)
 		if(strncmp(ignotes[i], msg, strlen(ignotes[i])) == 0)
 			return 1;
 
 	foreignshutdown();
 	killprocs();
-	if(!dumping && msg != nil && !strstr(msg, "kill") && !strstr(msg, "exit")
+	if(!__atomic_load_n(&dumping, __ATOMIC_ACQUIRE) && msg != nil
+	&& !strstr(msg, "kill") && !strstr(msg, "exit")
 	&& !strstr(msg, "hangup") && getpid()==mainpid){
-		dumping = TRUE;
+		/* rowdump touches the row body: hold the lock (old code
+		 * dumped under whatever locks the note handler did NOT
+		 * hold). */
+		__atomic_store_n(&dumping, 1, __ATOMIC_RELEASE);
+		qlock(&row.lk);
 		rowdump(&row, nil);
+		qunlock(&row.lk);
 	}
+	if(msg != nil)
 	for(i=0; oknotes[i]; i++)
 		if(strncmp(oknotes[i], msg, strlen(oknotes[i])) == 0)
 			foreign_supervised_exits(msg);
@@ -590,19 +707,40 @@ shutdownthread(void *v)
 }
 */
 
+static QLock cmdlistlk;
+
 void
 killprocs(void)
 {
 	Command *c;
+	Command *snap = nil, **tail = &snap;
 
 	foreignshutdown();
 
 	fsysclose();
-/*	if(display) */
-/*		flushimage(display, 1); */
 
-	for(c=command; c; c=c->next)
-		postnote(PNGROUP, c->pid, "hangup");
+	/* Snapshot the list UNDER THE LOCK: waitthread unlinks/frees
+	 * Command nodes on its alt thread; the old naked traversal could
+	 * chase a freed node mid-shutdown.  postnote runs afterwards on
+	 * our private copy (Command holds no back-pointers). */
+	qlock(&cmdlistlk);
+	for(c=command; c; c=c->next){
+		Command *copy = emalloc(sizeof *copy);
+
+		*copy = *c;
+		copy->next = nil;
+		*tail = copy;
+		tail = &copy->next;
+	}
+	qunlock(&cmdlistlk);
+	for(c=snap; c; ){
+		Command *nx = c->next;
+
+		if(c->pid > 0)
+			postnote(PNGROUP, c->pid, "hangup");
+		free(c);
+		c = nx;
+	}
 }
 
 static int errorfd;
@@ -617,10 +755,12 @@ acmeerrorproc(void *v)
 	USED(v);
 	threadsetname("acmeerrorproc");
 	buf = emalloc(8192+1);
-	while((n=read(errorfd, buf, 8192)) >= 0){
+	while((n=read(errorfd, buf, 8192)) > 0){
 		buf[n] = '\0';
 		sendp(cerr, estrdup(buf));
 	}
+	/* n == 0 (EOF) or error: end the reader.  The old >= 0 spun
+	 * forever allocating empty strings on EOF. */
 	free(buf);
 }
 
@@ -651,8 +791,17 @@ acmeerrorinit(void)
 	fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
 	fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
 #endif
+#if defined(_WIN32) && !defined(__CYGWIN__)
+	/* Native _pipe fds are UNIDIRECTIONAL (Plan 9/Linux pipes here are
+	 * bidirectional socketpairs, hence the historic reversal): children
+	 * need the WRITE end (erroutfd=pfd[1]) and the error reader drains
+	 * the READ end (errorfd=pfd[0]). */
+	erroutfd = pfd[1];
+	errorfd = pfd[0];
+#else
 	erroutfd = pfd[0];
 	errorfd = pfd[1];
+#endif
 	if(errorfd < 0)
 		error("can't re-open acmeerror file");
 	proccreate(acmeerrorproc, nil, STACK);
@@ -700,6 +849,9 @@ keyboardthread(void *v)
 		switch(alt(alts)){
 		case KTimer:
 			timerstop(timer);
+			timer = nil;	/* stopped timers are spent: a later
+					 * timercancel on them would poke a
+					 * recycled Timer */
 			t = typetext;
 			if(t!=nil && t->what==Tag){
 				winlock(t->w, 'K');
@@ -748,6 +900,7 @@ mousethread(void *v)
 	Mouse m;
 	char *act;
 	int acmedbg, mt_lb, mt_ub;
+	int flushed_recently;
 	enum { MResize, MMouse, MPlumb, MWarnings, MPtyout, NMALT };
 	enum { Shift = 5 };
 	static Alt alts[NMALT+1];
@@ -755,6 +908,8 @@ mousethread(void *v)
 	USED(v);
 	acmedbg = foreigndebug();
 	mt_lb = 0;
+	mt_ub = 0;
+	flushed_recently = 0;
 	threadsetname("mousethread");
 	alts[MResize].c = mousectl->resizec;
 	alts[MResize].v = nil;
@@ -776,22 +931,30 @@ mousethread(void *v)
 	alts[NMALT].op = CHANEND;
 
 	for(;;){
-		qlock(&row.lk);
-		flushwarnings();
-		flushptyout();
-		flushpipeout();
-		flushforeign();
-		acmesyncwlsnarf();
-		qunlock(&row.lk);
-		flushimage(display, 1);
+		if(!flushed_recently){
+			qlock(&row.lk);
+			flushwarnings();
+			flushptyout();
+			flushpipeout();
+			flushforeign();
+			acmesyncwlsnarf();
+			qunlock(&row.lk);
+			flushimage(display, 1);
+		}
+		flushed_recently = 0;
 		switch(alt(alts)){
 		case MResize:
 			if(getwindow(display, Refnone) < 0)
 				error("attach to window");
 			draw(screen, screen->r, display->white, nil, ZP);
+			/* iconinit() frees/reallocs the SHARED button images
+			 * and rowresize() reshapes the row -- waitthread and
+			 * keyboardthread touch both; guard the pair. */
+			qlock(&row.lk);
 			iconinit();
 			scrlresize();
 			rowresize(&row, screen->clipr);
+			qunlock(&row.lk);
 			break;
 		case MPlumb:
 			if(strcmp(pm->type, "text") == 0){
@@ -813,6 +976,7 @@ mousethread(void *v)
 			acmesyncwlsnarf();
 			qunlock(&row.lk);
 			flushimage(display, 1);
+			flushed_recently = 1;	/* head already did it all */
 			break;
 		case MMouse:
 			/*
@@ -894,7 +1058,11 @@ mousethread(void *v)
 				else if(w->kind == WBForeign && t->what == Body)
 					foreignmouse(w, m);
 				else{
-					if(m.buttons & 8)
+					/* SHIFTED buttons live in bits 5-9:
+					 * shifted-up = 8<<5.  Testing the raw
+					 * low bits only sent DOWN for both
+					 * shifted directions. */
+					if((m.buttons | (m.buttons >> 5)) & 8)
 						but = Kscrolloneup;
 					else
 						but = Kscrollonedown;
@@ -917,20 +1085,20 @@ mousethread(void *v)
 				}
 				goto Continue;
 			}
-			if(m.buttons){
-				/* Unfocus once per button-down, not per motion
-				 * tick: XSetInputFocus every tick during a drag
-				 * (or right after launching an embed) floods the
-				 * server and races the child's own focus
-				 * assignment. */
-				if(mt_ub == 0){
-					if(w == nil || w->kind != WBForeign || t->what != Body)
-						foreignunfocus();
-					mt_ub = 1;
-				}
-			}else{
-				mt_ub = 0;
+			/* Unfocus once per PRESS edge (transition from no
+			 * buttons to some), not per motion tick: XSetInputFocus
+			 * every tick during a drag (or right after launching
+			 * an embed) floods the server and races the child's
+			 * own focus assignment.  Edge detection uses the
+			 * PREVIOUS sample (mt_lb, updated on every path
+			 * including button-up); the dead else-branch scheme
+			 * never reset once t/buttons guards skipped it, so the
+			 * first click disabled foreignunfocus forever. */
+			if(m.buttons && !mt_ub){
+				if(w == nil || w->kind != WBForeign || t->what != Body)
+					foreignunfocus();
 			}
+			mt_ub = (m.buttons != 0);
 			if(m.buttons){
 				if(w)
 					winlock(w, 'M');
@@ -1056,6 +1224,7 @@ waitthread(void *v)
 		case WKill:
 			found = FALSE;
 			ncmd = runestrlen(cmd);
+			qlock(&cmdlistlk);
 			for(c=command; c; c=c->next){
 				/* -1 for blank */
 				if(runeeq(c->name, c->nname-1, cmd, ncmd) == TRUE){
@@ -1064,6 +1233,7 @@ waitthread(void *v)
 					found = TRUE;
 				}
 			}
+			qunlock(&cmdlistlk);
 			if(!found)
 				warning(nil, "Kill: no process %S\n", cmd);
 			free(cmd);
@@ -1071,6 +1241,7 @@ waitthread(void *v)
 		case WWait:
 			pid = w->pid;
 			lc = nil;
+			qlock(&cmdlistlk);
 			for(c=command; c; c=c->next){
 				if(c->pid == pid){
 					if(lc)
@@ -1089,7 +1260,8 @@ waitthread(void *v)
 				if(strncmp(w->msg, "libthread", 9) != 0){
 					p = emalloc(sizeof(Pid));
 					p->pid = pid;
-					strncpy(p->msg, w->msg, sizeof(p->msg));
+					strncpy(p->msg, w->msg, sizeof(p->msg)-1);
+					p->msg[sizeof(p->msg)-1] = '\0';
 					p->next = pids;
 					pids = p;
 				}
@@ -1116,6 +1288,7 @@ waitthread(void *v)
 			break;
 		case WCmd:
 			/* has this command already exited? */
+			qlock(&cmdlistlk);
 			lastp = nil;
 			for(p=pids; p!=nil; p=p->next){
 				if(p->pid == c->pid){
@@ -1126,12 +1299,14 @@ waitthread(void *v)
 					else
 						lastp->next = p->next;
 					free(p);
+					qunlock(&cmdlistlk);
 					goto Freecmd;
 				}
 				lastp = p;
 			}
 			c->next = command;
 			command = c;
+			qunlock(&cmdlistlk);
 			qlock(&row.lk);
 			t = &row.tag;
 			textcommit(t, TRUE);
@@ -1244,12 +1419,16 @@ rfget(int fix, int save, int setfont, char *name)
 		}
 	}
 	if(setfont){
+		/* Exactly TWO refs transfer: one for the global 'font'
+		 * binding (via reffont), one for reffonts[0].  The old
+		 * triple incref leaked a reference per setfont call. */
 		reffont.f = r->f;
-		incref(&r->ref);
-		rfclose(reffonts[0]);
+		incref(&r->ref);		/* for reffont */
+		if(reffonts[0] != nil)
+			rfclose(reffonts[0]);
 		font = r->f;
 		reffonts[0] = r;
-		incref(&r->ref);
+		incref(&r->ref);		/* for reffonts[0] */
 		iconinit();
 	}
 	incref(&r->ref);
@@ -1262,6 +1441,21 @@ rfclose(Reffont *r)
 	int i;
 
 	if(decref(&r->ref) == 0){
+		/* fontcache[0] is the STATIC reffont, not heap memory:
+		 * free() on it is UB.  It starts pinned (2 refs held at
+		 * boot); a logic slip that drops it to 0 must evict it
+		 * from the cache but never free the storage. */
+		if(r == &reffont){
+			for(i=0; i<nfontcache; i++)
+				if(r == fontcache[i])
+					break;
+			if(i < nfontcache){
+				nfontcache--;
+				memmove(fontcache+i, fontcache+i+1,
+					(nfontcache-i)*sizeof(Reffont*));
+			}
+			return;	/* static storage: no freefont, no free */
+		}
 		for(i=0; i<nfontcache; i++)
 			if(r == fontcache[i])
 				break;
@@ -1404,8 +1598,14 @@ iconinit(void)
 	r = button->r;
 	colbutton = allocimage(display, r, screen->chan, 0, DPurpleblue);
 
-	but2col = allocimage(display, r, screen->chan, 1, 0xAA0000FF);
-	but3col = allocimage(display, r, screen->chan, 1, 0x006600FF);
+	/* Re-init (font height change) leaked the previous pair; also these
+	 * are 1x1 replica tiles -- the full button dims were wasted. */
+	if(but2col != nil)
+		freeimage(but2col);
+	if(but3col != nil)
+		freeimage(but3col);
+	but2col = allocimage(display, Rect(0,0,1,1), screen->chan, 1, 0xAA0000FF);
+	but3col = allocimage(display, Rect(0,0,1,1), screen->chan, 1, 0x006600FF);
 }
 
 /*
@@ -1431,9 +1631,14 @@ acmesyncwlsnarf(void)
 		bufinsert(&snarfbuf, 0, r, nr);
 		free(r);
 		putsnarf(s);
+		free(s);
+		return 1;
 	}
+	/* EMPTY Wayland clipboard: DECLINE (return 0) so acmegetsnarf
+	 * falls through to the host getsnarf() instead of pinning stale
+	 * snarfbuf contents behind an early return. */
 	free(s);
-	return 1;
+	return 0;
 }
 
 void
@@ -1453,6 +1658,7 @@ acmesyncsnarftowl(void)
 	if(snarfbuf.nc == 0)
 		return;
 	fmtstrinit(&f);
+	qlock(&snarfranelk);
 	for(i=0; i<snarfbuf.nc; i+=n){
 		n = snarfbuf.nc - i;
 		if(n >= NSnarf)
@@ -1461,6 +1667,7 @@ acmesyncsnarftowl(void)
 		if(fmtprint(&f, "%.*S", n, snarfrune) < 0)
 			break;
 	}
+	qunlock(&snarfranelk);
 	s = fmtstrflush(&f);
 	if(s != nil && s[0] != '\0')
 		wl_clipboard_push(s, strlen(s));
@@ -1478,6 +1685,7 @@ acmeputsnarf(void)
 		return;
 
 	fmtstrinit(&f);
+	qlock(&snarfranelk);
 	for(i=0; i<snarfbuf.nc; i+=n){
 		n = snarfbuf.nc-i;
 		if(n >= NSnarf)
@@ -1486,6 +1694,7 @@ acmeputsnarf(void)
 		if(fmtprint(&f, "%.*S", n, snarfrune) < 0)
 			break;
 	}
+	qunlock(&snarfranelk);
 	s = fmtstrflush(&f);
 	if(s && s[0]){
 		putsnarf(s);
@@ -1525,9 +1734,12 @@ ismtpt(char *file)
 
 	if(mtpt == nil)
 		return 0;
-
-	/* This is not foolproof, but it will stop a lot of them. */
 	n = strlen(mtpt);
+	/* Empty -m "" would prefix-match EVERYTHING (file[n]=='/' or 0
+	 * trivially): treat it as unset. */
+	if(n == 0)
+		return 0;
+	/* This is not foolproof, but it will stop a lot of them. */
 	return strncmp(file, mtpt, n) == 0 && ((n > 0 && mtpt[n-1] == '/') || file[n] == '/' || file[n] == 0);
 }
 

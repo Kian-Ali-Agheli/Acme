@@ -803,6 +803,12 @@ foreignpastetext(Window *w, char *text, long len)
 void
 foreignshutdown(void)
 {
+	static int done;	/* idempotent: threadmain exit, note-handler
+				 * shutdown() AND killprocs() each call it */
+
+	if(done)
+		return;
+	done = 1;
 	if(foreigndebug())
 		fprint(2, "[sd] begin be=%p\n", (void*)active_be);
 	x11_shutdown();
