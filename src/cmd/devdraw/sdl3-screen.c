@@ -910,13 +910,30 @@ sdlloop(void)
 			break;
 
 		case SDL_EVENT_MOUSE_WHEEL:
-			/* Scroll wheel: button 4 (up) or 5 (down) */
+			/*
+			 * Scroll wheel: button 4 (up) or 5 (down).
+			 * Route by the event's own cursor position, not the
+			 * cached mousex/mousey: during a move-and-scroll
+			 * gesture the last processed motion can still lie in
+			 * the window the pointer has just left, and routing
+			 * by that stale position scrolled the abandoned
+			 * window instead of the one under the cursor.
+			 */
 			if(ev.wheel.y != 0) {
 				int b = ev.wheel.y > 0 ? 8 : 16;
 				int base = buttons ? (buttons|kbuttons) : 0;
 				shift = 0;
 				if(kstate & KShift)
 					shift = 5;
+				sdlmousexlate(w, ev.wheel.mouse_x, ev.wheel.mouse_y,
+					&mousex, &mousey);
+				mousems = (uint)(ev.wheel.timestamp / 1000000);
+				if(debugmouse)
+					fprint(2, "acme: wheel y=%.0f at %.0f,%.0f -> (%d,%d)"
+						" b=%d base=%d\n",
+						ev.wheel.y, ev.wheel.mouse_x,
+						ev.wheel.mouse_y, mousex, mousey,
+						b, base);
 				gfx_mousetrack(w->client, mousex, mousey, (base|b)<<shift, mousems);
 				gfx_mousetrack(w->client, mousex, mousey, base<<shift, mousems);
 			}
