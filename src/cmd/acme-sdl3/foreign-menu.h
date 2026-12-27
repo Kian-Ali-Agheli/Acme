@@ -36,4 +36,20 @@ int		foreign_menu_get_tag(ForeignMenu *m, unsigned int *last_ver,
  */
 int		foreign_menu_exec(ForeignMenu *m, const char *cmd);
 
+#ifdef _WIN32
+/*
+ * Native Win32 menubar support (used by foreign-win32.c): build the
+ * HMENU tree incrementally and hand it to foreign_menu_set_native().
+ * The builder is consumed (freed) by set_native.
+ */
+typedef struct FMBuilder FMBuilder;
+FMBuilder	*foreign_fmbuilder_new(void);
+void		foreign_fmbuilder_leaf(FMBuilder *b, const char *utf8_label,
+			int id, int enabled, int checked);
+void		foreign_fmbuilder_separator(FMBuilder *b);
+void		foreign_fmbuilder_begin(FMBuilder *b, const char *utf8_label);
+void		foreign_fmbuilder_end(FMBuilder *b);
+void		foreign_menu_set_native(ForeignMenu *m, FMBuilder *b, void *hwnd);
+#endif
+
 #endif

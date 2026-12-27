@@ -1,4 +1,5 @@
 #include "foreign-backend.h"
+#include "foreign-menu.h"
 #include <stdio.h>
 #ifdef _WIN32
 /* Pure Win32 TU: nothing from plan9's headers beyond foreign-backend.h
@@ -181,6 +182,7 @@ struct Win32Slot
 	int		snap_cap;
 	char		*cmdname;
 	char		*title;
+	void		*menu;		/* ForeignMenu* fed from GetMenu(child) */
 
 	int		reacquiring;
 	int		scan_over;
@@ -1816,6 +1818,9 @@ win32_init(unsigned long long nativewin, void *wldpy, void *wlsurf,
 	w32_debug = getenv("ACME_EMBED_DEBUG") != NULL
 		|| getenv("ACME_DEBUG_FOREIGN") != NULL;
 
+	/* Native menubar -> tag engine (foreign-menu.c _WIN32 branch) */
+	foreign_menu_init(NULL);
+
 	if(!w32_cs_init){
 		InitializeCriticalSection(&w32_cs);
 		InitializeCriticalSection(&w32_sel_cs);
@@ -2054,6 +2059,10 @@ win32_destroy(void *handle, int killproc)
 	}
 	s->destroy_req = 1;
 	s->kill_req = killproc;
+	if(s->menu != NULL){
+		foreign_menu_destroy((ForeignMenu*)s->menu);
+		s->menu = NULL;
+	}
 	LeaveCriticalSection(&w32_cs);
 	w32_wake();
 }
@@ -2263,6 +2272,126 @@ win32_shutdown(void)
 	w32_started = 0;
 }
 
+
+/* ---------------- Native menubar -> tag dropdowns ---------------- */
+
+/*
+ * Classic Win32 applications (notepad, WordPad, regedit, ...) carry
+ * their menu as an HMENU on the frame window.  Walk it and feed the
+ * shared menu model; Acme's tag bar then offers every submenu, and
+ * activations are posted back as WM_COMMAND (identical to what the
+ * menu bar itself delivers).
+ */
+static void
+win32_strip_amp(WCHAR *w)
+{
+	WCHAR *r = w, *wr = w;
+
+	while(*r){
+		if(*r == L'&'){
+			if(r[1] == L'&'){
+				*wr++ = L'&';
+				r += 2;
+				continue;
+			}
+			r++;
+			continue;
+		}
+		*wr++ = *r++;
+	}
+	*wr = 0;
+}
+
+static char*
+win32_utf8(const WCHAR *w)
+{
+	int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+	char *s;
+
+	if(n <= 1)
+		return strdup("");
+	s = (char*)malloc((size_t)n);
+	if(s == NULL)
+		return NULL;
+	WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL);
+	return s;
+}
+
+static void
+win32_menu_scan(HMENU hm, FMBuilder *b, int depth)
+{
+	int cnt, i;
+
+	if(hm == NULL || b == NULL || depth >= 6)
+		return;
+	cnt = GetMenuItemCount(hm);
+	for(i = 0; i < cnt; i++){
+		WCHAR txt[192];
+		UINT st, id;
+		HMENU sub;
+		char *u;
+
+		st = GetMenuState(hm, (UINT)i, MF_BYPOSITION);
+		if(st == (UINT)-1)
+			continue;
+		if(st & MF_SEPARATOR){
+			foreign_fmbuilder_separator(b);
+			continue;
+		}
+		txt[0] = 0;
+		GetMenuStringW(hm, (UINT)i, txt,
+			(int)(sizeof txt / sizeof txt[0]) - 1, MF_BYPOSITION);
+		sub = (st & MF_POPUP) ? GetSubMenu(hm, (UINT)i) : NULL;
+		if(sub != NULL){
+			win32_strip_amp(txt);
+			u = win32_utf8(txt);
+			if(u != NULL){
+				foreign_fmbuilder_begin(b, u);
+				free(u);
+			}
+			win32_menu_scan(sub, b, depth + 1);
+			foreign_fmbuilder_end(b);
+			continue;
+		}
+		id = GetMenuItemID(hm, (UINT)i);
+		if(id == (UINT)-1 || txt[0] == 0)
+			continue;
+		win32_strip_amp(txt);
+		u = win32_utf8(txt);
+		if(u != NULL){
+			foreign_fmbuilder_leaf(b, u, (int)(id & 0xFFFF),
+				!(st & (MF_DISABLED | MF_GRAYED)),
+				(st & MF_CHECKED) != 0);
+			free(u);
+		}
+	}
+}
+
+static void*
+win32_getmenu(void *handle)
+{
+	Win32Slot *s = (Win32Slot*)handle;
+	HMENU hm;
+	FMBuilder *b;
+
+	if(s == NULL || !w32_started)
+		return NULL;
+	if(s->menu == NULL){
+		s->menu = foreign_menu_create();
+		if(s->menu == NULL)
+			return NULL;
+	}
+	hm = (s->child != NULL && IsWindow(s->child)) ? GetMenu(s->child) : NULL;
+	b = foreign_fmbuilder_new();
+	if(b != NULL){
+		if(hm != NULL)
+			win32_menu_scan(hm, b, 0);
+		foreign_menu_set_native((ForeignMenu*)s->menu, b,
+			hm != NULL ? (void*)s->child : NULL);
+	}
+	return s->menu;
+}
+
 ForeignBackend foreign_win32_backend = {
 	"windows",
 	win32_init,
@@ -2277,7 +2406,7 @@ ForeignBackend foreign_win32_backend = {
 	NULL, NULL,
 	win32_notifyfd,
 	win32_pollstatus,
-	NULL,
+	win32_getmenu,
 	win32_paste,
 	win32_get_selection,
 	win32_paste_text,

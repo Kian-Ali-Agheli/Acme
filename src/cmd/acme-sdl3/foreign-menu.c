@@ -6,28 +6,27 @@
 #include <stdint.h>
 #include <ctype.h>
 
-#ifdef HAVE_DBUS
-
-#include <dbus/dbus.h>
-#include <pthread.h>
-#include <poll.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <signal.h>
-#include <time.h>
-#include <errno.h>
+/*
+ * =============== Shared menu-model core ===============
+ *
+ * Everything in this section is intentionally free of platform or D-Bus
+ * headers: it defines the MenuItem tree, the inline tag renderer and the
+ * open-submenu stack machinery used BOTH by the D-Bus/gtk worker (below)
+ * and by the native Win32 HMENU engine at the bottom of this file.
+ */
 
 #define MAX_MENU_DEPTH 8
-
-typedef struct MenuItem MenuItem;
-typedef struct MenuCmd MenuCmd;
-typedef struct RegEntry RegEntry;
 
 enum {
 	MPROTO_NONE = 0,
 	MPROTO_DBUSMENU,
-	MPROTO_GTK
+	MPROTO_GTK,
+	MPROTO_NATIVE		/* OS-native menubar imported into the model (Win32) */
 };
+
+
+
+typedef struct MenuItem MenuItem;
 
 typedef struct GtkVal GtkVal;
 struct GtkVal
@@ -130,83 +129,32 @@ struct ForeignMenu
 	ForeignMenu	*next;
 };
 
-enum {
-	MCMD_SET_DBUSMENU = 1,
-	MCMD_SET_GTK,
-	MCMD_SET_X11_WINDOW,
-	MCMD_CLEAR,
-	MCMD_OPEN_SUBMENU,
-	MCMD_POP,
-	MCMD_RESET_ROOT,
-	MCMD_ACTIVATE,
-	MCMD_EXEC_PATH,
-	MCMD_DESTROY
-};
+static int		fm_debug;		/* shared verbosity knob (engines set it) */
+static void		(*fm_notify)(void);	/* shared "tag changed" wakeup hook */
 
-struct MenuCmd
+/* Releases a protocol-specific MenuItem target payload; set by engines
+ * that hang auxiliary data off GtkVal (the D-Bus engine assigns
+ * gtk_val_clear; native engines leave NULL). */
+static void		(*mi_target_free)(GtkVal *);
+
+static char*
+strdup_nonempty(const char *s)
 {
-	int		type;
-	ForeignMenu	*menu;
-	int		id;
-	char		*s1;
-	char		*s2;
-	char		*s3;
-	char		*s4;
-	char		*s5;
-	uint32_t	u1;
-	uint32_t	u2;
-	MenuCmd		*next;
-};
-
-struct RegEntry
-{
-	uint32_t	xid;
-	char		*service;
-	char		*path;
-	RegEntry	*next;
-};
-
-static int		fm_started;
-static int		fm_debug;
-static void		(*fm_notify)(void);
-static int		fm_pipe[2] = { -1, -1 };
-static pthread_mutex_t	fm_mu = PTHREAD_MUTEX_INITIALIZER;
-static MenuCmd		*fm_cmd_head, *fm_cmd_tail;
-static ForeignMenu	*fm_menus;
-static DBusConnection	*fm_conn;
-static RegEntry		*fm_reg;
-static int		fm_owns_registrar;
-
-static void
-set_nonblock_cloexec(int fd)
-{
-	int fl = fcntl(fd, F_GETFL, 0);
-	if(fl >= 0)
-		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-	fcntl(fd, F_SETFD, FD_CLOEXEC);
+	return (s != NULL && s[0] != '\0') ? strdup(s) : NULL;
 }
 
-static int
-spawn_masked_thread(void *(*fn)(void*), void *arg)
+static MenuItem*
+menu_item_new(const char *label)
 {
-	sigset_t all, old;
-	pthread_t tid;
-	int rc;
+	MenuItem *n = (MenuItem*)calloc(1, sizeof *n);
 
-	sigfillset(&all);
-	sigdelset(&all, SIGSEGV);
-	sigdelset(&all, SIGBUS);
-	sigdelset(&all, SIGILL);
-	sigdelset(&all, SIGFPE);
-	pthread_sigmask(SIG_SETMASK, &all, &old);
-	rc = pthread_create(&tid, NULL, fn, arg);
-	pthread_sigmask(SIG_SETMASK, &old, NULL);
-	if(rc == 0)
-		pthread_detach(tid);
-	return rc;
+	if(n == NULL)
+		return NULL;
+	n->visible = 1;
+	n->enabled = 1;
+	n->label = strdup_nonempty(label);
+	return n;
 }
-
-static void gtk_val_clear(GtkVal *v);
 
 static void
 menu_item_free(MenuItem *it)
@@ -221,237 +169,9 @@ menu_item_free(MenuItem *it)
 	free(it->label);
 	free(it->token);
 	free(it->action);
-	gtk_val_clear(&it->target);
+	if(mi_target_free != NULL)
+		mi_target_free(&it->target);
 	free(it);
-}
-
-static char*
-strdup_nonempty(const char *s)
-{
-	return (s != NULL && s[0] != '\0') ? strdup(s) : NULL;
-}
-
-static int
-valid_dbus_path(const char *p)
-{
-	return p != NULL && p[0] == '/';
-}
-
-static void
-gtk_val_clear(GtkVal *v)
-{
-	if(v == NULL)
-		return;
-	if(v->type == DBUS_TYPE_STRING)
-		free(v->u.s);
-	memset(v, 0, sizeof *v);
-	v->type = DBUS_TYPE_INVALID;
-}
-
-static void
-gtk_val_copy(GtkVal *dst, const GtkVal *src)
-{
-	*dst = *src;
-	if(src->type == DBUS_TYPE_STRING)
-		dst->u.s = src->u.s ? strdup(src->u.s) : NULL;
-}
-
-static int
-gtk_val_equal(const GtkVal *a, const GtkVal *b)
-{
-	if(a->type != b->type || a->type == DBUS_TYPE_INVALID)
-		return 0;
-	switch(a->type){
-	case DBUS_TYPE_BOOLEAN: return a->u.b == b->u.b;
-	case DBUS_TYPE_INT32:   return a->u.i32 == b->u.i32;
-	case DBUS_TYPE_UINT32:  return a->u.u32 == b->u.u32;
-	case DBUS_TYPE_INT64:   return a->u.i64 == b->u.i64;
-	case DBUS_TYPE_UINT64:  return a->u.u64 == b->u.u64;
-	case DBUS_TYPE_DOUBLE:  return a->u.d == b->u.d;
-	case DBUS_TYPE_STRING:
-		return a->u.s != NULL && b->u.s != NULL && strcmp(a->u.s, b->u.s) == 0;
-	default:
-		return 0;
-	}
-}
-
-static int
-gtk_val_read_variant(DBusMessageIter *var_iter, GtkVal *out)
-{
-	DBusMessageIter sub;
-	int t;
-
-	memset(out, 0, sizeof *out);
-	out->type = DBUS_TYPE_INVALID;
-	if(dbus_message_iter_get_arg_type(var_iter) != DBUS_TYPE_VARIANT)
-		return 0;
-	dbus_message_iter_recurse(var_iter, &sub);
-	t = dbus_message_iter_get_arg_type(&sub);
-	switch(t){
-	case DBUS_TYPE_BOOLEAN: {
-		dbus_bool_t b = FALSE;
-		dbus_message_iter_get_basic(&sub, &b);
-		out->type = t;
-		out->u.b = b ? 1 : 0;
-		return 1;
-	}
-	case DBUS_TYPE_STRING: {
-		const char *s = NULL;
-		dbus_message_iter_get_basic(&sub, &s);
-		out->type = t;
-		out->u.s = s ? strdup(s) : strdup("");
-		return 1;
-	}
-	case DBUS_TYPE_INT32: {
-		dbus_int32_t v = 0;
-		dbus_message_iter_get_basic(&sub, &v);
-		out->type = t;
-		out->u.i32 = (int32_t)v;
-		return 1;
-	}
-	case DBUS_TYPE_UINT32: {
-		dbus_uint32_t v = 0;
-		dbus_message_iter_get_basic(&sub, &v);
-		out->type = t;
-		out->u.u32 = (uint32_t)v;
-		return 1;
-	}
-	case DBUS_TYPE_INT64: {
-		dbus_int64_t v = 0;
-		dbus_message_iter_get_basic(&sub, &v);
-		out->type = t;
-		out->u.i64 = (int64_t)v;
-		return 1;
-	}
-	case DBUS_TYPE_UINT64: {
-		dbus_uint64_t v = 0;
-		dbus_message_iter_get_basic(&sub, &v);
-		out->type = t;
-		out->u.u64 = (uint64_t)v;
-		return 1;
-	}
-	case DBUS_TYPE_DOUBLE: {
-		double v = 0;
-		dbus_message_iter_get_basic(&sub, &v);
-		out->type = t;
-		out->u.d = v;
-		return 1;
-	}
-	default:
-		return 0;
-	}
-}
-
-static void
-gtk_val_append_variant(DBusMessageIter *parent, const GtkVal *v)
-{
-	DBusMessageIter var;
-	const char *sig;
-
-	switch(v->type){
-	case DBUS_TYPE_BOOLEAN: sig = "b"; break;
-	case DBUS_TYPE_STRING:  sig = "s"; break;
-	case DBUS_TYPE_INT32:   sig = "i"; break;
-	case DBUS_TYPE_UINT32:  sig = "u"; break;
-	case DBUS_TYPE_INT64:   sig = "x"; break;
-	case DBUS_TYPE_UINT64:  sig = "t"; break;
-	case DBUS_TYPE_DOUBLE:  sig = "d"; break;
-	default: return;
-	}
-
-	dbus_message_iter_open_container(parent, DBUS_TYPE_VARIANT, sig, &var);
-	switch(v->type){
-	case DBUS_TYPE_BOOLEAN: {
-		dbus_bool_t b = v->u.b ? TRUE : FALSE;
-		dbus_message_iter_append_basic(&var, DBUS_TYPE_BOOLEAN, &b);
-		break;
-	}
-	case DBUS_TYPE_STRING: {
-		const char *s = v->u.s ? v->u.s : "";
-		dbus_message_iter_append_basic(&var, DBUS_TYPE_STRING, &s);
-		break;
-	}
-	case DBUS_TYPE_INT32: {
-		dbus_int32_t x = v->u.i32;
-		dbus_message_iter_append_basic(&var, DBUS_TYPE_INT32, &x);
-		break;
-	}
-	case DBUS_TYPE_UINT32: {
-		dbus_uint32_t x = v->u.u32;
-		dbus_message_iter_append_basic(&var, DBUS_TYPE_UINT32, &x);
-		break;
-	}
-	case DBUS_TYPE_INT64: {
-		dbus_int64_t x = v->u.i64;
-		dbus_message_iter_append_basic(&var, DBUS_TYPE_INT64, &x);
-		break;
-	}
-	case DBUS_TYPE_UINT64: {
-		dbus_uint64_t x = v->u.u64;
-		dbus_message_iter_append_basic(&var, DBUS_TYPE_UINT64, &x);
-		break;
-	}
-	case DBUS_TYPE_DOUBLE: {
-		double x = v->u.d;
-		dbus_message_iter_append_basic(&var, DBUS_TYPE_DOUBLE, &x);
-		break;
-	}
-	}
-	dbus_message_iter_close_container(parent, &var);
-}
-
-static void
-gtk_raw_item_clear(GtkRawItem *ri)
-{
-	free(ri->label);
-	free(ri->action);
-	gtk_val_clear(&ri->target);
-	memset(ri, 0, sizeof *ri);
-}
-
-static void
-gtk_free_models_locked(ForeignMenu *m)
-{
-	GtkMenuModel *mm, *next;
-	int i;
-
-	for(mm = m->gtk_models; mm != NULL; mm = next){
-		next = mm->next;
-		for(i = 0; i < mm->nitems; i++)
-			gtk_raw_item_clear(&mm->items[i]);
-		free(mm->items);
-		free(mm);
-	}
-	m->gtk_models = NULL;
-	free(m->gtk_groups);
-	m->gtk_groups = NULL;
-	m->gtk_ngroups = 0;
-}
-
-static void
-gtk_free_actions_locked(ForeignMenu *m)
-{
-	GtkAction *a, *next;
-	for(a = m->gtk_actions; a != NULL; a = next){
-		next = a->next;
-		free(a->full_name);
-		gtk_val_clear(&a->state);
-		free(a);
-	}
-	m->gtk_actions = NULL;
-	m->gtk_has_win_actions = 0;
-	m->gtk_has_app_actions = 0;
-}
-
-static void
-gtk_clear_state_locked(ForeignMenu *m)
-{
-	gtk_free_models_locked(m);
-	gtk_free_actions_locked(m);
-	free(m->gtk_menubar_path); m->gtk_menubar_path = NULL;
-	free(m->gtk_appmenu_path); m->gtk_appmenu_path = NULL;
-	free(m->gtk_win_path);     m->gtk_win_path = NULL;
-	free(m->gtk_app_path);     m->gtk_app_path = NULL;
 }
 
 static void
@@ -463,94 +183,6 @@ menu_clear_stack_locked(ForeignMenu *m)
 		m->stack_labels[i] = NULL;
 	}
 	m->depth = 0;
-}
-
-static void
-menu_ref_locked(ForeignMenu *m)
-{
-	m->refs++;
-}
-
-static void
-menu_unref_locked(ForeignMenu *m)
-{
-	m->refs--;
-	if(m->refs > 0)
-		return;
-	menu_clear_stack_locked(m);
-	menu_item_free(m->root);
-	gtk_clear_state_locked(m);
-	free(m->service);
-	free(m->path);
-	free(m->owner);
-	free(m->tag_str);
-	free(m);
-}
-
-static void
-menu_add_xid_locked(ForeignMenu *m, uint32_t id)
-{
-	int i;
-	if(id == 0)
-		return;
-	for(i = 0; i < m->nxids; i++)
-		if(m->xids[i] == id)
-			return;
-	if(m->nxids < 8)
-		m->xids[m->nxids++] = id;
-}
-
-static int
-menu_has_xid_locked(const ForeignMenu *m, uint32_t id)
-{
-	int i;
-	if(id == 0)
-		return 0;
-	for(i = 0; i < m->nxids; i++)
-		if(m->xids[i] == id)
-			return 1;
-	return 0;
-}
-
-/* Queue a menu command; fm_mu must already be held by the caller. */
-static void
-post_mcmd_locked(int type, ForeignMenu *m, int id, const char *s1, const char *s2)
-{
-	MenuCmd *c;
-	char b = 'm';
-
-	if(!fm_started || m == NULL)
-		return;
-	c = (MenuCmd*)calloc(1, sizeof *c);
-	if(c == NULL)
-		return;
-	c->type = type;
-	c->menu = m;
-	c->id = id;
-	c->s1 = s1 ? strdup(s1) : NULL;
-	c->s2 = s2 ? strdup(s2) : NULL;
-
-	menu_ref_locked(m);
-	if(fm_cmd_tail != NULL)
-		fm_cmd_tail->next = c;
-	else
-		fm_cmd_head = c;
-	fm_cmd_tail = c;
-
-	if(fm_pipe[1] >= 0){
-		ssize_t r = write(fm_pipe[1], &b, 1);
-		(void)r;
-	}
-}
-
-static void
-post_mcmd(int type, ForeignMenu *m, int id, const char *s1, const char *s2)
-{
-	if(!fm_started || m == NULL)
-		return;
-	pthread_mutex_lock(&fm_mu);
-	post_mcmd_locked(type, m, id, s1, s2);
-	pthread_mutex_unlock(&fm_mu);
 }
 
 /* ---------- Label sanitization & inline tag formatting ---------- */
@@ -797,6 +429,440 @@ rebuild_tag_locked(ForeignMenu *m)
 		if(fm_notify != NULL)
 			fm_notify();
 	}
+}
+
+static int
+count_active_children(MenuItem *node)
+{
+	int i, n = 0;
+	if(node == NULL)
+		return 0;
+	for(i = 0; i < node->nchildren; i++){
+		MenuItem *ch = node->children[i];
+		if(ch->visible && ch->enabled && !ch->is_sep)
+			n++;
+	}
+	return n;
+}
+
+static int
+token_matches_segment(const char *tok, const char *seg)
+{
+	size_t tl, sl;
+
+	if(tok == NULL || seg == NULL)
+		return 0;
+	if((tok[0] == '+' || tok[0] == '*') && tok[0] != seg[0])
+		tok++;
+	tl = strlen(tok);
+	sl = strlen(seg);
+	if(tl > 0 && tok[tl - 1] == '/')
+		tl--;
+	if(sl > 0 && seg[sl - 1] == '/')
+		sl--;
+	return tl == sl && strncasecmp(tok, seg, tl) == 0;
+}
+
+/* ==== End of shared menu-model core ==== */
+
+#ifdef HAVE_DBUS
+
+typedef struct MenuCmd MenuCmd;
+typedef struct RegEntry RegEntry;
+
+#include <dbus/dbus.h>
+#include <pthread.h>
+#include <poll.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <time.h>
+#include <errno.h>
+
+
+enum {
+	MCMD_SET_DBUSMENU = 1,
+	MCMD_SET_GTK,
+	MCMD_SET_X11_WINDOW,
+	MCMD_CLEAR,
+	MCMD_OPEN_SUBMENU,
+	MCMD_POP,
+	MCMD_RESET_ROOT,
+	MCMD_ACTIVATE,
+	MCMD_EXEC_PATH,
+	MCMD_DESTROY
+};
+
+struct MenuCmd
+{
+	int		type;
+	ForeignMenu	*menu;
+	int		id;
+	char		*s1;
+	char		*s2;
+	char		*s3;
+	char		*s4;
+	char		*s5;
+	uint32_t	u1;
+	uint32_t	u2;
+	MenuCmd		*next;
+};
+
+struct RegEntry
+{
+	uint32_t	xid;
+	char		*service;
+	char		*path;
+	RegEntry	*next;
+};
+
+static int		fm_started;
+static int		fm_pipe[2] = { -1, -1 };
+static pthread_mutex_t	fm_mu = PTHREAD_MUTEX_INITIALIZER;
+static MenuCmd		*fm_cmd_head, *fm_cmd_tail;
+static ForeignMenu	*fm_menus;
+static DBusConnection	*fm_conn;
+static RegEntry		*fm_reg;
+static int		fm_owns_registrar;
+
+static void
+set_nonblock_cloexec(int fd)
+{
+	int fl = fcntl(fd, F_GETFL, 0);
+	if(fl >= 0)
+		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+	fcntl(fd, F_SETFD, FD_CLOEXEC);
+}
+
+static int
+spawn_masked_thread(void *(*fn)(void*), void *arg)
+{
+	sigset_t all, old;
+	pthread_t tid;
+	int rc;
+
+	sigfillset(&all);
+	sigdelset(&all, SIGSEGV);
+	sigdelset(&all, SIGBUS);
+	sigdelset(&all, SIGILL);
+	sigdelset(&all, SIGFPE);
+	pthread_sigmask(SIG_SETMASK, &all, &old);
+	rc = pthread_create(&tid, NULL, fn, arg);
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+	if(rc == 0)
+		pthread_detach(tid);
+	return rc;
+}
+
+static int
+valid_dbus_path(const char *p)
+{
+	return p != NULL && p[0] == '/';
+}
+
+static void
+gtk_val_clear(GtkVal *v)
+{
+	if(v == NULL)
+		return;
+	if(v->type == DBUS_TYPE_STRING)
+		free(v->u.s);
+	memset(v, 0, sizeof *v);
+	v->type = DBUS_TYPE_INVALID;
+}
+
+static void
+gtk_val_copy(GtkVal *dst, const GtkVal *src)
+{
+	*dst = *src;
+	if(src->type == DBUS_TYPE_STRING)
+		dst->u.s = src->u.s ? strdup(src->u.s) : NULL;
+}
+
+static int
+gtk_val_equal(const GtkVal *a, const GtkVal *b)
+{
+	if(a->type != b->type || a->type == DBUS_TYPE_INVALID)
+		return 0;
+	switch(a->type){
+	case DBUS_TYPE_BOOLEAN: return a->u.b == b->u.b;
+	case DBUS_TYPE_INT32:   return a->u.i32 == b->u.i32;
+	case DBUS_TYPE_UINT32:  return a->u.u32 == b->u.u32;
+	case DBUS_TYPE_INT64:   return a->u.i64 == b->u.i64;
+	case DBUS_TYPE_UINT64:  return a->u.u64 == b->u.u64;
+	case DBUS_TYPE_DOUBLE:  return a->u.d == b->u.d;
+	case DBUS_TYPE_STRING:
+		return a->u.s != NULL && b->u.s != NULL && strcmp(a->u.s, b->u.s) == 0;
+	default:
+		return 0;
+	}
+}
+
+static int
+gtk_val_read_variant(DBusMessageIter *var_iter, GtkVal *out)
+{
+	DBusMessageIter sub;
+	int t;
+
+	memset(out, 0, sizeof *out);
+	out->type = DBUS_TYPE_INVALID;
+	if(dbus_message_iter_get_arg_type(var_iter) != DBUS_TYPE_VARIANT)
+		return 0;
+	dbus_message_iter_recurse(var_iter, &sub);
+	t = dbus_message_iter_get_arg_type(&sub);
+	switch(t){
+	case DBUS_TYPE_BOOLEAN: {
+		dbus_bool_t b = FALSE;
+		dbus_message_iter_get_basic(&sub, &b);
+		out->type = t;
+		out->u.b = b ? 1 : 0;
+		return 1;
+	}
+	case DBUS_TYPE_STRING: {
+		const char *s = NULL;
+		dbus_message_iter_get_basic(&sub, &s);
+		out->type = t;
+		out->u.s = s ? strdup(s) : strdup("");
+		return 1;
+	}
+	case DBUS_TYPE_INT32: {
+		dbus_int32_t v = 0;
+		dbus_message_iter_get_basic(&sub, &v);
+		out->type = t;
+		out->u.i32 = (int32_t)v;
+		return 1;
+	}
+	case DBUS_TYPE_UINT32: {
+		dbus_uint32_t v = 0;
+		dbus_message_iter_get_basic(&sub, &v);
+		out->type = t;
+		out->u.u32 = (uint32_t)v;
+		return 1;
+	}
+	case DBUS_TYPE_INT64: {
+		dbus_int64_t v = 0;
+		dbus_message_iter_get_basic(&sub, &v);
+		out->type = t;
+		out->u.i64 = (int64_t)v;
+		return 1;
+	}
+	case DBUS_TYPE_UINT64: {
+		dbus_uint64_t v = 0;
+		dbus_message_iter_get_basic(&sub, &v);
+		out->type = t;
+		out->u.u64 = (uint64_t)v;
+		return 1;
+	}
+	case DBUS_TYPE_DOUBLE: {
+		double v = 0;
+		dbus_message_iter_get_basic(&sub, &v);
+		out->type = t;
+		out->u.d = v;
+		return 1;
+	}
+	default:
+		return 0;
+	}
+}
+
+static void
+gtk_val_append_variant(DBusMessageIter *parent, const GtkVal *v)
+{
+	DBusMessageIter var;
+	const char *sig;
+
+	switch(v->type){
+	case DBUS_TYPE_BOOLEAN: sig = "b"; break;
+	case DBUS_TYPE_STRING:  sig = "s"; break;
+	case DBUS_TYPE_INT32:   sig = "i"; break;
+	case DBUS_TYPE_UINT32:  sig = "u"; break;
+	case DBUS_TYPE_INT64:   sig = "x"; break;
+	case DBUS_TYPE_UINT64:  sig = "t"; break;
+	case DBUS_TYPE_DOUBLE:  sig = "d"; break;
+	default: return;
+	}
+
+	dbus_message_iter_open_container(parent, DBUS_TYPE_VARIANT, sig, &var);
+	switch(v->type){
+	case DBUS_TYPE_BOOLEAN: {
+		dbus_bool_t b = v->u.b ? TRUE : FALSE;
+		dbus_message_iter_append_basic(&var, DBUS_TYPE_BOOLEAN, &b);
+		break;
+	}
+	case DBUS_TYPE_STRING: {
+		const char *s = v->u.s ? v->u.s : "";
+		dbus_message_iter_append_basic(&var, DBUS_TYPE_STRING, &s);
+		break;
+	}
+	case DBUS_TYPE_INT32: {
+		dbus_int32_t x = v->u.i32;
+		dbus_message_iter_append_basic(&var, DBUS_TYPE_INT32, &x);
+		break;
+	}
+	case DBUS_TYPE_UINT32: {
+		dbus_uint32_t x = v->u.u32;
+		dbus_message_iter_append_basic(&var, DBUS_TYPE_UINT32, &x);
+		break;
+	}
+	case DBUS_TYPE_INT64: {
+		dbus_int64_t x = v->u.i64;
+		dbus_message_iter_append_basic(&var, DBUS_TYPE_INT64, &x);
+		break;
+	}
+	case DBUS_TYPE_UINT64: {
+		dbus_uint64_t x = v->u.u64;
+		dbus_message_iter_append_basic(&var, DBUS_TYPE_UINT64, &x);
+		break;
+	}
+	case DBUS_TYPE_DOUBLE: {
+		double x = v->u.d;
+		dbus_message_iter_append_basic(&var, DBUS_TYPE_DOUBLE, &x);
+		break;
+	}
+	}
+	dbus_message_iter_close_container(parent, &var);
+}
+
+static void
+gtk_raw_item_clear(GtkRawItem *ri)
+{
+	free(ri->label);
+	free(ri->action);
+	gtk_val_clear(&ri->target);
+	memset(ri, 0, sizeof *ri);
+}
+
+static void
+gtk_free_models_locked(ForeignMenu *m)
+{
+	GtkMenuModel *mm, *next;
+	int i;
+
+	for(mm = m->gtk_models; mm != NULL; mm = next){
+		next = mm->next;
+		for(i = 0; i < mm->nitems; i++)
+			gtk_raw_item_clear(&mm->items[i]);
+		free(mm->items);
+		free(mm);
+	}
+	m->gtk_models = NULL;
+	free(m->gtk_groups);
+	m->gtk_groups = NULL;
+	m->gtk_ngroups = 0;
+}
+
+static void
+gtk_free_actions_locked(ForeignMenu *m)
+{
+	GtkAction *a, *next;
+	for(a = m->gtk_actions; a != NULL; a = next){
+		next = a->next;
+		free(a->full_name);
+		gtk_val_clear(&a->state);
+		free(a);
+	}
+	m->gtk_actions = NULL;
+	m->gtk_has_win_actions = 0;
+	m->gtk_has_app_actions = 0;
+}
+
+static void
+gtk_clear_state_locked(ForeignMenu *m)
+{
+	gtk_free_models_locked(m);
+	gtk_free_actions_locked(m);
+	free(m->gtk_menubar_path); m->gtk_menubar_path = NULL;
+	free(m->gtk_appmenu_path); m->gtk_appmenu_path = NULL;
+	free(m->gtk_win_path);     m->gtk_win_path = NULL;
+	free(m->gtk_app_path);     m->gtk_app_path = NULL;
+}
+
+static void
+menu_ref_locked(ForeignMenu *m)
+{
+	m->refs++;
+}
+
+static void
+menu_unref_locked(ForeignMenu *m)
+{
+	m->refs--;
+	if(m->refs > 0)
+		return;
+	menu_clear_stack_locked(m);
+	menu_item_free(m->root);
+	gtk_clear_state_locked(m);
+	free(m->service);
+	free(m->path);
+	free(m->owner);
+	free(m->tag_str);
+	free(m);
+}
+
+static void
+menu_add_xid_locked(ForeignMenu *m, uint32_t id)
+{
+	int i;
+	if(id == 0)
+		return;
+	for(i = 0; i < m->nxids; i++)
+		if(m->xids[i] == id)
+			return;
+	if(m->nxids < 8)
+		m->xids[m->nxids++] = id;
+}
+
+static int
+menu_has_xid_locked(const ForeignMenu *m, uint32_t id)
+{
+	int i;
+	if(id == 0)
+		return 0;
+	for(i = 0; i < m->nxids; i++)
+		if(m->xids[i] == id)
+			return 1;
+	return 0;
+}
+
+/* Queue a menu command; fm_mu must already be held by the caller. */
+static void
+post_mcmd_locked(int type, ForeignMenu *m, int id, const char *s1, const char *s2)
+{
+	MenuCmd *c;
+	char b = 'm';
+
+	if(!fm_started || m == NULL)
+		return;
+	c = (MenuCmd*)calloc(1, sizeof *c);
+	if(c == NULL)
+		return;
+	c->type = type;
+	c->menu = m;
+	c->id = id;
+	c->s1 = s1 ? strdup(s1) : NULL;
+	c->s2 = s2 ? strdup(s2) : NULL;
+
+	menu_ref_locked(m);
+	if(fm_cmd_tail != NULL)
+		fm_cmd_tail->next = c;
+	else
+		fm_cmd_head = c;
+	fm_cmd_tail = c;
+
+	if(fm_pipe[1] >= 0){
+		ssize_t r = write(fm_pipe[1], &b, 1);
+		(void)r;
+	}
+}
+
+static void
+post_mcmd(int type, ForeignMenu *m, int id, const char *s1, const char *s2)
+{
+	if(!fm_started || m == NULL)
+		return;
+	pthread_mutex_lock(&fm_mu);
+	post_mcmd_locked(type, m, id, s1, s2);
+	pthread_mutex_unlock(&fm_mu);
 }
 
 /* ---------- com.canonical.dbusmenu client ---------- */
@@ -1057,19 +1123,6 @@ send_closed_ids(const char *svc, const char *pth, const int *ids, int n)
 		dbusmenu_send_event(svc, pth, ids[i], "closed");
 }
 
-static int
-count_active_children(MenuItem *node)
-{
-	int i, n = 0;
-	if(node == NULL)
-		return 0;
-	for(i = 0; i < node->nchildren; i++){
-		MenuItem *ch = node->children[i];
-		if(ch->visible && ch->enabled && !ch->is_sep)
-			n++;
-	}
-	return n;
-}
 
 static void
 replace_node_children(MenuItem *dst, MenuItem *src)
@@ -1176,23 +1229,6 @@ refresh_menu_passive(ForeignMenu *m, int parent_id)
 	pthread_mutex_unlock(&fm_mu);
 }
 
-static int
-token_matches_segment(const char *tok, const char *seg)
-{
-	size_t tl, sl;
-
-	if(tok == NULL || seg == NULL)
-		return 0;
-	if((tok[0] == '+' || tok[0] == '*') && tok[0] != seg[0])
-		tok++;
-	tl = strlen(tok);
-	sl = strlen(seg);
-	if(tl > 0 && tok[tl - 1] == '/')
-		tl--;
-	if(sl > 0 && seg[sl - 1] == '/')
-		sl--;
-	return tl == sl && strncasecmp(tok, seg, tl) == 0;
-}
 
 static void gtk_activate_action(ForeignMenu *m, const char *action,
 	int has_target, const GtkVal *target);
@@ -3113,6 +3149,7 @@ foreign_menu_init(void (*notify_cb)(void))
 		return 0;
 	fm_debug = getenv("ACME_DEBUG_FOREIGN") != NULL;
 	fm_notify = notify_cb;
+	mi_target_free = gtk_val_clear;
 	dbus_threads_init_default();
 
 	if(pipe(fm_pipe) < 0)
@@ -3340,7 +3377,451 @@ foreign_menu_exec(ForeignMenu *m, const char *cmd)
 	return matched;
 }
 
-#else /* !HAVE_DBUS */
+#elif defined(_WIN32)
+
+/*
+ * ============ Native Win32 menu engine ============
+ *
+ * Imports a top-level window's HMENU (notepad, WordPad, regedit, ...)
+ * into the shared menu model: foreign-win32.c walks the HMENU and feeds
+ * an FMBuilder; this module stores the tree, renders the inline tag
+ * string, manages the open-submenu stack and executes commands by
+ * posting WM_COMMAND back to the child window.  No worker thread, no
+ * D-Bus: every call runs on Acme's own threads under one critical
+ * section.
+ */
+
+#include <windows.h>
+
+static CRITICAL_SECTION	fmw_cs;
+static int		fmw_started;
+static INIT_ONCE	fmw_once = INIT_ONCE_STATIC_INIT;
+static ForeignMenu	*fmw_menus;
+
+static BOOL CALLBACK
+fmw_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+	(void)once;
+	(void)param;
+	(void)ctx;
+	InitializeCriticalSection(&fmw_cs);
+	return TRUE;
+}
+
+static void
+fmw_lock(void)
+{
+	InitOnceExecuteOnce(&fmw_once, fmw_once_cb, NULL, NULL);
+	EnterCriticalSection(&fmw_cs);
+}
+
+static void
+fmw_unlock(void)
+{
+	LeaveCriticalSection(&fmw_cs);
+}
+
+int
+foreign_menu_init(void (*notify_cb)(void))
+{
+	fmw_lock();
+	fm_notify = notify_cb;
+	fm_debug = getenv("ACME_DEBUG_FOREIGN") != NULL;
+	fmw_started = 1;
+	fmw_unlock();
+	return 0;
+}
+
+/* --------------- FMBuilder: incremental HMENU -> MenuItem importer --------- */
+
+struct FMBuilder
+{
+	MenuItem	*stack[MAX_MENU_DEPTH + 1];
+	int		depth;
+	MenuItem	*root;
+	int		nnodes;
+};
+
+static void
+fmb_attach(FMBuilder *b, MenuItem *n)
+{
+	MenuItem *top;
+
+	if(b == NULL || n == NULL)
+		return;
+	if(b->nnodes >= 512){	/* sanity cap: a menubar this large is pathological */
+		menu_item_free(n);
+		return;
+	}
+	if(b->depth == 0 || b->depth > MAX_MENU_DEPTH){
+		if(b->root == NULL)
+			b->root = n;
+		else
+			menu_item_free(n);
+		return;
+	}
+	top = b->stack[b->depth - 1];
+	top->children = (MenuItem**)realloc(top->children,
+		(top->nchildren + 1) * sizeof(MenuItem*));
+	if(top->children == NULL){
+		top->nchildren = 0;
+		menu_item_free(n);
+		return;
+	}
+	top->children[top->nchildren++] = n;
+	b->nnodes++;
+}
+
+FMBuilder*
+foreign_fmbuilder_new(void)
+{
+	return (FMBuilder*)calloc(1, sizeof(FMBuilder));
+}
+
+void
+foreign_fmbuilder_leaf(FMBuilder *b, const char *utf8_label, int id,
+	int enabled, int checked)
+{
+	MenuItem *n = menu_item_new(utf8_label);
+
+	if(n == NULL)
+		return;
+	n->id = id;
+	n->enabled = enabled != 0;
+	n->checked = checked != 0;
+	n->is_toggle = n->checked;
+	fmb_attach(b, n);
+}
+
+void
+foreign_fmbuilder_separator(FMBuilder *b)
+{
+	MenuItem *n = menu_item_new(NULL);
+
+	if(n == NULL)
+		return;
+	n->is_sep = 1;
+	n->enabled = 0;
+	fmb_attach(b, n);
+}
+
+void
+foreign_fmbuilder_begin(FMBuilder *b, const char *utf8_label)
+{
+	MenuItem *n = menu_item_new(utf8_label);
+
+	if(n == NULL)
+		return;
+	n->is_submenu = 1;
+	fmb_attach(b, n);
+	if(b->depth < MAX_MENU_DEPTH)
+		b->stack[b->depth++] = n;
+}
+
+void
+foreign_fmbuilder_end(FMBuilder *b)
+{
+	if(b != NULL && b->depth > 0)
+		b->depth--;
+}
+
+static void
+menu_free_model(ForeignMenu *m)
+{
+	menu_clear_stack_locked(m);
+	menu_item_free(m->root);
+	m->root = NULL;
+}
+
+void
+foreign_menu_set_native(ForeignMenu *m, FMBuilder *b, void *hwnd)
+{
+	MenuItem *newroot;
+
+	if(m == NULL || b == NULL)
+		return;
+	newroot = b->root;
+	b->root = NULL;
+	if(b->nnodes == 0)
+		newroot = NULL;	/* window has no menubar (yet / anymore) */
+	free(b);
+
+	fmw_lock();
+	menu_free_model(m);
+	m->root = newroot;
+	m->proto = MPROTO_NATIVE;
+	m->xids[0] = (uint32_t)(uintptr_t)hwnd;
+	m->nxids = hwnd != NULL ? 1 : 0;
+	/* keep an open submenu level across rescans when it still exists */
+	menu_rewalk_stack_locked(m);
+	rebuild_tag_locked(m);
+	fmw_unlock();
+}
+
+ForeignMenu*
+foreign_menu_create(void)
+{
+	ForeignMenu *m;
+
+	if(!fmw_started)
+		return NULL;
+	m = (ForeignMenu*)calloc(1, sizeof *m);
+	if(m == NULL)
+		return NULL;
+	m->refs = 1;
+	fmw_lock();
+	m->next = fmw_menus;
+	fmw_menus = m;
+	fmw_unlock();
+	return m;
+}
+
+void
+foreign_menu_set_dbusmenu(ForeignMenu *m, const char *s, const char *pa)
+{
+	(void)m; (void)s; (void)pa;
+}
+
+void
+foreign_menu_set_gtk(ForeignMenu *m, const char *s, const char *mb,
+	const char *am, const char *w, const char *a)
+{
+	(void)m; (void)s; (void)mb; (void)am; (void)w; (void)a;
+}
+
+void
+foreign_menu_set_x11_window(ForeignMenu *m, unsigned int x, unsigned int l)
+{
+	(void)m; (void)x; (void)l;
+}
+
+void
+foreign_menu_clear(ForeignMenu *m)
+{
+	if(m == NULL)
+		return;
+	fmw_lock();
+	menu_free_model(m);
+	rebuild_tag_locked(m);
+	fmw_unlock();
+}
+
+void
+foreign_menu_destroy(ForeignMenu *m)
+{
+	ForeignMenu **pp, *prev = NULL;
+
+	if(m == NULL)
+		return;
+	fmw_lock();
+	m->destroyed = 1;
+	for(pp = &fmw_menus; *pp != NULL; prev = *pp, pp = &(*pp)->next){
+		if(*pp == m){
+			*pp = m->next;
+			break;
+		}
+	}
+	(void)prev;
+	menu_free_model(m);
+	free(m->service);
+	free(m->owner);
+	free(m->path);
+	free(m->tag_str);
+	free(m);
+	fmw_unlock();
+}
+
+int
+foreign_menu_get_tag(ForeignMenu *m, unsigned int *last_ver, char *out,
+	size_t outsz)
+{
+	int changed = 0;
+
+	if(m == NULL || last_ver == NULL || out == NULL || outsz == 0)
+		return 0;
+	fmw_lock();
+	if(!m->destroyed && m->version != *last_ver){
+		snprintf(out, outsz, "%s", m->tag_str ? m->tag_str : "");
+		*last_ver = m->version;
+		changed = 1;
+	}
+	fmw_unlock();
+	return changed;
+}
+
+/* Post a WM_COMMAND to the child window, as the menu bar itself would */
+static int
+native_activate_id(ForeignMenu *m, int id)
+{
+	HWND h;
+
+	if(id < 0 || id > 0xFFFF)
+		return 0;
+	h = (HWND)(uintptr_t)m->xids[0];
+	if(h == NULL || !IsWindow(h))
+		return 0;
+	PostMessageW(h, WM_COMMAND, MAKEWPARAM((WORD)id, 0), 0);
+	return 1;
+}
+
+/* Walk a slash-separated token path ("File/New") on the current model */
+static int
+native_exec_path(ForeignMenu *m, const char *path_arg)
+{
+	char *copy, *seg, *save = NULL;
+	int cur_id = 0;
+	int matched_id = -1, matched_sub = 0, ok = 0;
+	int walked[MAX_MENU_DEPTH];
+	int nwalked = 0;
+	MenuItem *hit = NULL, *node;
+	int i;
+
+	if(path_arg == NULL)
+		return 0;
+	copy = strdup(path_arg);
+	if(copy == NULL)
+		return 0;
+	fmw_lock();
+	if(m->destroyed || m->root == NULL){
+		fmw_unlock();
+		free(copy);
+		return 0;
+	}
+	for(seg = strtok(copy, "/"); seg != NULL; seg = strtok(NULL, "/")){
+		node = find_item_by_id(m->root, cur_id);
+		if(node == NULL)
+			break;
+		assign_child_tokens(node, '_');
+		hit = NULL;
+		for(i = 0; i < node->nchildren; i++){
+			if(token_matches_segment(node->children[i]->token, seg)){
+				hit = node->children[i];
+				break;
+			}
+		}
+		if(hit == NULL)
+			break;
+		matched_id = hit->id;
+		matched_sub = hit->is_submenu;
+		if(nwalked < MAX_MENU_DEPTH)
+			walked[nwalked++] = matched_id;
+		cur_id = matched_id;
+	}
+	free(copy);
+
+	if(matched_id >= 0){
+		/* Reset to root, then descend the walked chain (breadcrumbs). */
+		menu_clear_stack_locked(m);
+		if(matched_sub){
+			for(i = 0; i < nwalked; i++){
+				MenuItem *n = find_item_by_id(m->root, walked[i]);
+
+				if(n == NULL || !n->is_submenu || m->depth >= MAX_MENU_DEPTH)
+					break;
+				m->stack_ids[m->depth] = walked[i];
+				m->stack_labels[m->depth] = sanitize_base_name(n->label, '_');
+				m->depth++;
+			}
+			ok = 1;
+		}else{
+			ok = native_activate_id(m, matched_id);
+		}
+		rebuild_tag_locked(m);
+	}
+	fmw_unlock();
+	if(fm_debug && !ok)
+		fprintf(stderr, "foreign-menu: native path miss '%s'\n", path_arg);
+	return ok || matched_id >= 0;
+}
+
+int
+foreign_menu_exec(ForeignMenu *m, const char *cmd)
+{
+	MenuItem *cur;
+	int i, matched = 0;
+	size_t clen;
+
+	if(m == NULL || cmd == NULL)
+		return 0;
+	while(*cmd == ' ' || *cmd == '\t')
+		cmd++;
+	clen = strlen(cmd);
+	while(clen > 0 && (cmd[clen-1] == ' ' || cmd[clen-1] == '\t'
+	|| cmd[clen-1] == '\n' || cmd[clen-1] == '\r'))
+		clen--;
+	if(clen == 0)
+		return 0;
+
+	/* Explicit "Menu <path>" command mirrors the D-Bus behavior */
+	if(clen >= 4 && strncmp(cmd, "Menu", 4) == 0
+	&& (clen == 4 || cmd[4] == ' ' || cmd[4] == '\t')){
+		char *arg = (char*)cmd + 4;
+
+		while(*arg == ' ' || *arg == '\t')
+			arg++;
+		return native_exec_path(m, arg);
+	}
+
+	fmw_lock();
+	if(m->destroyed || m->root == NULL){
+		fmw_unlock();
+		return 0;
+	}
+
+	if(m->depth > 0 && clen == 2 && strncmp(cmd, "..", 2) == 0){
+		matched = 1;
+		free(m->stack_labels[m->depth - 1]);
+		m->stack_labels[m->depth - 1] = NULL;
+		m->depth--;
+	}else if(m->depth > 0 && cmd[clen - 1] == ':'){
+		char bc[256];
+		size_t bp = 0;
+
+		for(i = 0; i < m->depth && bp < sizeof bc - 4; i++)
+			bp += (size_t)snprintf(bc + bp, sizeof bc - bp, "%s%s",
+				i > 0 ? "/" : "",
+				m->stack_labels[i] ? m->stack_labels[i] : "Menu");
+		if(bp + 1 == clen && strncmp(cmd, bc, bp) == 0){
+			matched = 1;
+			menu_clear_stack_locked(m);
+		}
+	}
+
+	if(!matched){
+		cur = current_menu_node_locked(m);
+		if(cur != NULL){
+			for(i = 0; i < cur->nchildren; i++){
+				MenuItem *ch = cur->children[i];
+
+				if(ch->token != NULL && strlen(ch->token) == clen
+				&& strncmp(ch->token, cmd, clen) == 0){
+					matched = 1;
+					if(ch->is_submenu){
+						if(m->depth < MAX_MENU_DEPTH){
+							m->stack_ids[m->depth] = ch->id;
+							m->stack_labels[m->depth] =
+								sanitize_base_name(ch->label, '_');
+							m->depth++;
+						}
+					}else{
+						native_activate_id(m, ch->id);
+					}
+					break;
+				}
+			}
+		}
+	}
+	if(matched)
+		rebuild_tag_locked(m);
+	fmw_unlock();
+
+	if(fm_debug)
+		fprintf(stderr, "foreign-menu: exec '%.*s' -> %d\n",
+			(int)clen, cmd, matched);
+	return matched;
+}
+
+#else /* neither D-Bus nor Win32 (stub for other targets) */
 
 int foreign_menu_init(void (*notify_cb)(void)) { (void)notify_cb; return 0; }
 ForeignMenu *foreign_menu_create(void) { return NULL; }
