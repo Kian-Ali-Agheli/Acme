@@ -3105,6 +3105,11 @@ x11_unfocus(void)
 			fprintf(stderr, "foreign-x11: unfocus -> host=0x%lx\n", (unsigned long)x11_host);
 		XSetInputFocus(x11_dpy, x11_host, RevertToParent, CurrentTime);
 		XFlush(x11_dpy);
+		/* Track honestly: after returning focus to the host, no child
+		 * owns X focus.  Without this, a later focus_slot_locked on the
+		 * same child would be skipped (x11_focus_child equality) and
+		 * drags/retags between embeds would leave focus stranded. */
+		x11_focus_child = None;
 	}else if(x11_debug && (x11_paste_req || x11_paste_pending || x11_focus_hold
 	|| x11_prim_copy_state)){
 		fprintf(stderr, "foreign-x11: unfocus suppressed (req=%d pend=%d hold=%d copy=%d)\n",

@@ -716,8 +716,17 @@ foreignhover(Text *t, Mouse m)
 	if(active_be == nil)
 		return;
 
-	if(active_be->pointer == nil)
+	/*
+	 * X11-class backends (pointer == nil): pulling X focus back to the
+	 * host whenever the pointer rests on an Acme-owned tag makes typing
+	 * go to that tag even while an embedded app holds X focus.
+	 */
+	if(active_be->pointer == nil){
+		if(t != nil && t->what == Tag && t->w != nil
+		&& t->w->kind == WBForeign)
+			foreignunfocus();
 		return;
+	}
 	w = (t != nil && t->w != nil && t->w->kind == WBForeign && t->what == Body)
 		? t->w : nil;
 	if(w == nil){
