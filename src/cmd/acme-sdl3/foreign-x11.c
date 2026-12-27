@@ -141,6 +141,11 @@ struct X11Launch
 static X11Launch	*x11_launches;
 
 /* Pre-existing desktop windows and undocked windows that must never be auto-adopted */
+/* Watcher-thread lifecycle (x11_shutdown joins it before tearing down
+ * Xlib state so no event handling races the shutdown sequence). */
+static volatile int	x11_watch_stop;
+static pthread_t	x11_watch_tid;
+
 static Window		*x11_ignored;
 static int		x11_nignored;
 static int		x11_ignored_cap;
@@ -162,6 +167,11 @@ static pthread_mutex_t	x11_prim_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t	x11_prim_cond = PTHREAD_COND_INITIALIZER;
 static int		x11_prim_req_id;
 static int		x11_prim_done_id;
+/* Which requester the IN-FLIGHT fetch belongs to.  Completion credits
+ * THIS id, not whatever req_id happens to be current: a second
+ * back-to-back request must never be satisfied by the first request's
+ * result.  Watcher-thread-confined. */
+static int		x11_prim_fetch_req;
 static char		*x11_prim_buf;
 static size_t		x11_prim_len;
 static int		x11_prim_fetching;
@@ -512,7 +522,10 @@ wait_for_withdraw_locked(Window child)
 	XWithdrawWindow(x11_dpy, child, DefaultScreen(x11_dpy));
 	XSync(x11_dpy, False);
 
-	for(i = 0; i < 30; i++){
+	/* NOTE: runs with x11_mu held during x11_spawn -- every tick the
+	 * parent sleeps here, acme's main thread waits on the same mutex.
+	 * Keep the wait short and densely sampled. */
+	for(i = 0; i < 24; i++){
 		Window rroot, rparent, *children = NULL;
 		unsigned int nchildren = 0;
 		XWindowAttributes wa;
@@ -526,7 +539,7 @@ wait_for_withdraw_locked(Window child)
 		st = get_wm_state_locked(child);
 		if(rparent == root && wa.map_state == IsUnmapped && st != NormalState)
 			break;
-		usleep(10000);
+		usleep(5000);
 	}
 }
 
@@ -1377,7 +1390,7 @@ out:
 }
 
 static void
-x11_complete_primary(const char *data, size_t len)
+x11_complete_primary_id(const char *data, size_t len, int done_id)
 {
 	char *copy = NULL;
 
@@ -1397,9 +1410,32 @@ x11_complete_primary(const char *data, size_t len)
 	free(x11_prim_buf);
 	x11_prim_buf = copy;
 	x11_prim_len = len;
-	x11_prim_done_id = x11_prim_req_id;
+	x11_prim_done_id = done_id;
 	pthread_cond_broadcast(&x11_prim_cond);
 	pthread_mutex_unlock(&x11_prim_mu);
+}
+
+/*
+ * Aborts (no owner, no child, copy timeout) satisfy whoever is waiting
+ * RIGHT NOW with an empty result.  Real fetch outcomes credit the
+ * request that STARTED the fetch via x11_complete_primary_id(...,
+ * x11_prim_fetch_req).
+ */
+static int
+x11_prim_current_req(void)
+{
+	int r;
+
+	pthread_mutex_lock(&x11_prim_mu);
+	r = x11_prim_req_id;
+	pthread_mutex_unlock(&x11_prim_mu);
+	return r;
+}
+
+static void
+x11_complete_primary(const char *data, size_t len)
+{
+	x11_complete_primary_id(data, len, x11_prim_current_req());
 }
 
 static void
@@ -1462,8 +1498,18 @@ static void
 x11_clip_restore_now_locked(void)
 {
 	x11_clip_restore_pending = 0;
-	if(!x11_clip_saved_valid)
+	if(!x11_clip_saved_valid){
+		/* Nothing to reinstate (clipboard was empty / non-text).
+		 * Release ownership instead of leaving x11_sel_win holding
+		 * CLIPBOARD with a NULL buffer -- requestors would be
+		 * refused forever, wedging later pastes. */
+		if(x11_clip_owns){
+			XSetSelectionOwner(x11_dpy, atom_clipboard, None, CurrentTime);
+			x11_clip_owns = (XGetSelectionOwner(x11_dpy, atom_clipboard) == x11_sel_win);
+			XFlush(x11_dpy);
+		}
 		return;
+	}
 	free(x11_clip_buf);
 	x11_clip_buf = x11_clip_saved_buf;
 	x11_clip_len = x11_clip_saved_len;
@@ -1533,7 +1579,10 @@ x11_prim_finish_fetch_locked(const char *data, size_t len)
 	}
 	if(x11_debug)
 		fprintf(stderr, "foreign-x11: get_selection done len=%zu\n", len);
-	x11_complete_primary(data, len);
+	/* Credit the request that started THIS fetch.  A slow client's
+	 * late SelectionNotify therefore cannot satisfy a request issued
+	 * afterwards, and the 350ms-timeout empty result equally cannot. */
+	x11_complete_primary_id(data, len, x11_prim_fetch_req);
 }
 
 static void
@@ -1544,6 +1593,11 @@ x11_prim_handle_notify_locked(XSelectionEvent *sev)
 	unsigned long nitems = 0, bytes_after = 0;
 	unsigned char *data = NULL;
 
+	/* Fetch already concluded (timeout / superseded): swallow the
+	 * straggler instead of letting it overwrite x11_prim_buf and
+	 * complete a request nobody is waiting on with stale data. */
+	if(!x11_prim_fetching)
+		return;
 	if(sev->property == None){
 		if(!x11_prim_tried_string){
 			x11_prim_tried_string = 1;
@@ -1593,9 +1647,26 @@ x11_prim_handle_incr_locked(void)
 	}else if(actual_format == 8 && data != NULL){
 		x11_append_incr(&x11_prim_incr_buf, &x11_prim_incr_len, &x11_prim_incr_cap,
 			data, (size_t)nitems);
+		/* Chunk progress refreshes the budget: a multi-second INCR
+		 * stream of a huge selection must not die at the flat
+		 * 350ms wall. */
+		clock_gettime(CLOCK_MONOTONIC, &x11_prim_deadline);
+		timespec_add_ms(&x11_prim_deadline, 350);
 	}
 	if(data != NULL)
 		XFree(data);
+}
+
+/* The synthetic-key sequence inserts bounded pauses so the target app
+ * observes modifier transitions.  Sleeping WHILE HOLDING x11_mu stalls
+ * acme's main thread (resize/focus/unfocus all take it); release the
+ * lock around the waits.  Callers run on the watcher thread. */
+static void
+sleep_unlocked(int us)
+{
+	pthread_mutex_unlock(&x11_mu);
+	usleep(us);
+	pthread_mutex_lock(&x11_mu);
 }
 
 static void
@@ -1660,7 +1731,7 @@ x11_send_key_locked(KeySym ks, int with_ctrl)
 		}
 		if(cleared_any){
 			XSync(x11_dpy, False);
-			usleep(10000);
+			sleep_unlocked(10000);
 		}
 	}
 
@@ -1673,20 +1744,20 @@ x11_send_key_locked(KeySym ks, int with_ctrl)
 			if(kc_ctrl != 0){
 				XTestFakeKeyEvent(x11_dpy, kc_ctrl, True, CurrentTime);
 				XSync(x11_dpy, False);
-				usleep(15000);
+				sleep_unlocked(15000);
 				XTestFakeKeyEvent(x11_dpy, kc_key, True, CurrentTime);
 				XSync(x11_dpy, False);
-				usleep(20000);
+				sleep_unlocked(20000);
 				XTestFakeKeyEvent(x11_dpy, kc_key, False, CurrentTime);
 				XSync(x11_dpy, False);
-				usleep(15000);
+				sleep_unlocked(15000);
 				XTestFakeKeyEvent(x11_dpy, kc_ctrl, False, CurrentTime);
 				XSync(x11_dpy, False);
 			}
 		}else{
 			XTestFakeKeyEvent(x11_dpy, kc_key, True, CurrentTime);
 			XSync(x11_dpy, False);
-			usleep(20000);
+			sleep_unlocked(20000);
 			XTestFakeKeyEvent(x11_dpy, kc_key, False, CurrentTime);
 			XSync(x11_dpy, False);
 		}
@@ -1804,9 +1875,26 @@ x11_clip_handle_request_locked(XSelectionRequestEvent *req)
 			long maxreq = XExtendedMaxRequestSize(x11_dpy);
 			size_t maxb = (maxreq > 0 ? (size_t)maxreq : (size_t)XMaxRequestSize(x11_dpy)) * 4;
 			size_t n = x11_clip_len;
+			Atom enc = req->target;
+
 			if(maxb > 4096 && n > maxb - 4096)
 				n = maxb - 4096;
-			XChangeProperty(x11_dpy, req->requestor, prop, req->target, 8,
+			/* ICCCM: TEXT is a POLYMORPHIC target -- the reply
+			 * must name a concrete encoding.  UTF-8 bytes ride
+			 * as UTF8_STRING when they contain non-ASCII, and
+			 * plain XA_STRING (Latin-1) when they don't. */
+			if(enc == atom_text){
+				size_t k;
+
+				enc = XA_STRING;
+				for(k = 0; k < n; k++){
+					if((unsigned char)x11_clip_buf[k] > 0x7F){
+						enc = atom_utf8;
+						break;
+					}
+				}
+			}
+			XChangeProperty(x11_dpy, req->requestor, prop, enc, 8,
 				PropModeReplace, (unsigned char*)x11_clip_buf, (int)n);
 			reply.xselection.property = prop;
 		}
@@ -1855,6 +1943,7 @@ x11_clip_handle_notify_locked(XSelectionEvent *sev)
 		True, AnyPropertyType, &actual_type, &actual_format,
 		&nitems, &bytes_after, &data) != Success){
 		x11_clip_fetching = 0;
+		x11_clip_tried_string = 0;
 		if(x11_paste_pending == 1){
 			clock_gettime(CLOCK_MONOTONIC, &now);
 			x11_commit_staged_paste_locked(&now);
@@ -1904,6 +1993,7 @@ x11_clip_handle_incr_locked(void)
 		struct timespec now;
 		x11_clip_incr_active = 0;
 		x11_clip_fetching = 0;
+		x11_clip_tried_string = 0;	/* INCR done: allow STRING retry next time */
 		x11_clip_save_backup_locked(x11_clip_incr_buf, x11_clip_incr_len);
 		if(x11_paste_pending == 1){
 			clock_gettime(CLOCK_MONOTONIC, &now);
@@ -1915,6 +2005,10 @@ x11_clip_handle_incr_locked(void)
 	}else if(actual_format == 8 && data != NULL){
 		x11_append_incr(&x11_clip_incr_buf, &x11_clip_incr_len, &x11_clip_incr_cap,
 			data, (size_t)nitems);
+		/* Chunk progress refreshes the shared fetch deadline (this
+		 * window backs BOTH paste_text and copy-to-self fetches). */
+		clock_gettime(CLOCK_MONOTONIC, &x11_clip_fetch_deadline);
+		timespec_add_ms(&x11_clip_fetch_deadline, 350);
 	}
 	if(data != NULL)
 		XFree(data);
@@ -1930,6 +2024,8 @@ adopt_discovered_window_locked(Window w, pid_t owned_pid)
 
 	pick_x11_window_name_locked(w, x11_window_pid_locked(w), name, sizeof name);
 	s = create_slot_locked(0, 0, 640, 480);
+	if(s == NULL)
+		return;
 	/* Keep hidden until Acme places and resizes the new pane via x11_resize() */
 	s->visible = 0;
 	s->auto_adopted = 1;
@@ -2022,16 +2118,29 @@ static void*
 x11_watcher_thread(void *arg)
 {
 	(void)arg;
-	for(;;){
+	/* Throttle state MUST live across loop iterations: declaring it
+	 * inside for(;;) zeroed it every pass, so timespec_reached always
+	 * fired and scan_auto_adopt_locked (full XQueryTree + property
+	 * sweeps under x11_mu) ran per event / per 50ms tick. */
+	struct timespec last_adopt_scan = { 0, 0 };
+
+	while(!x11_watch_stop){
 		struct pollfd pfds[2];
 		int nfds = 1, timeout;
 		struct timespec now;
-		struct timespec last_adopt_scan = { 0, 0 };
 		int want_adopt_scan = 0;
 
 		pthread_mutex_lock(&x11_mu);
 		timeout = (x11_paste_pending || x11_clip_restore_pending || x11_prim_fetching
 			|| x11_prim_copy_state) ? 10 : 50;
+		/* Synchronous pointer grabs (attach_child_locked) freeze the
+		 * pointer until ButtonRelease is replayed.  Other threads'
+		 * Xlib round-trips can pull those button events into Xlib's
+		 * internal queue, leaving the socket quiet: poll() would then
+		 * sleep the full timeout with the pointer frozen.  Events
+		 * already dequeued mean poll must not wait at all. */
+		if(XPending(x11_dpy) > 0)
+			timeout = 0;
 		pthread_mutex_unlock(&x11_mu);
 
 		pfds[0].fd = ConnectionNumber(x11_dpy);
@@ -2043,7 +2152,12 @@ x11_watcher_thread(void *arg)
 			pfds[1].revents = 0;
 			nfds = 2;
 		}
-		poll(pfds, (nfds_t)nfds, timeout);
+		if(timeout == 0){
+			pfds[0].revents = POLLIN;	/* skip the syscall */
+			if(nfds == 2)
+				pfds[1].revents = 0;
+		}else
+			poll(pfds, (nfds_t)nfds, timeout);
 		if(nfds == 2 && (pfds[1].revents & POLLIN)){
 			char drain[64];
 			while(read(x11_wake_pipe[0], drain, sizeof drain) > 0)
@@ -2051,6 +2165,10 @@ x11_watcher_thread(void *arg)
 		}
 
 		pthread_mutex_lock(&x11_mu);
+		/* The Xlib error handler is PROCESS-global.  SDL (or any other
+		 * Xlib user in-process) can replace it; our replies rely on
+		 * ignoring raced BadWindow/BadMatch.  Re-arm every pass. */
+		XSetErrorHandler(x11_ignore_err);
 		while(XPending(x11_dpy) > 0){
 			XEvent ev;
 			X11Slot *s;
@@ -2243,6 +2361,12 @@ x11_watcher_thread(void *arg)
 
 						s->child = None;
 						s->unmap_pending = 0;
+						/* Dead XIDs recycle: don't let a
+						 * stale focus child suppress the
+						 * next focus switch. */
+						if(x11_focus_child != None
+						&& window_ids_equal(x11_focus_child, dead))
+							x11_focus_child = None;
 						snapshot_add_locked(s, dead);
 						XUnmapWindow(x11_dpy, s->container);
 						XFlush(x11_dpy);
@@ -2299,7 +2423,14 @@ x11_watcher_thread(void *arg)
 			want_prim = (x11_prim_req_id > x11_prim_done_id);
 			pthread_mutex_unlock(&x11_prim_mu);
 
-			if(want_prim && !x11_prim_fetching && x11_prim_copy_state == 0){
+			if(want_prim && !x11_prim_fetching && x11_prim_copy_state == 0
+			&& x11_paste_pending == 0){
+				/* Stamp WHICH requester this fetch/copy attempt
+				 * serves before any of it begins (see
+				 * x11_complete_primary_id). */
+				pthread_mutex_lock(&x11_prim_mu);
+				x11_prim_fetch_req = x11_prim_req_id;
+				pthread_mutex_unlock(&x11_prim_mu);
 #ifdef HAVE_XTST
 				if(xtst_have && x11_prim_slot != NULL && x11_prim_slot->child != None
 				&& !slot_is_terminal_locked(x11_prim_slot)){
@@ -2348,6 +2479,12 @@ x11_watcher_thread(void *arg)
 		/* Service Paste / pastetext requests */
 		if(x11_paste_req == 1){
 			x11_paste_req = 0;
+			/* Mid-restore-window x11_clip_buf still holds the
+			 * STAGED paste_text payload; a plain Paste made now
+			 * must convey the real clipboard.  Reinstate the
+			 * backup (canceling the timer) before handing over. */
+			if(x11_clip_restore_pending)
+				x11_clip_restore_now_locked();
 			if(x11_paste_slot != NULL && x11_paste_slot->child != None){
 				focus_slot_locked(x11_paste_slot);
 				XSync(x11_dpy, False);
@@ -2355,7 +2492,13 @@ x11_watcher_thread(void *arg)
 				x11_paste_at = now;
 				timespec_add_ms(&x11_paste_at, 120);
 			}
-		}else if(x11_paste_req == 2){
+		}else if(x11_paste_req == 2 && x11_prim_copy_state == 0){
+			/* paste_text and get_selection share the CLIPBOARD
+			 * fetch state (x11_clip_fetching / incr buffers /
+			 * deadline): never start a paste fetch while a copy
+			 * fetch is mid-flight, or the SelectionNotify routes
+			 * into the paste branch and strands copy_state == 1
+			 * until timeout.  Retry next tick instead. */
 			x11_paste_req = 0;
 			if(x11_clip_saved_valid){
 				x11_commit_staged_paste_locked(&now);
@@ -2545,7 +2688,7 @@ x11_watcher_thread(void *arg)
 }
 
 static int
-spawn_masked_thread(void *(*fn)(void*), void *arg)
+spawn_masked_thread_tid(void *(*fn)(void*), void *arg, pthread_t *tid_out)
 {
 	sigset_t all, old;
 	pthread_t tid;
@@ -2559,10 +2702,16 @@ spawn_masked_thread(void *(*fn)(void*), void *arg)
 	pthread_sigmask(SIG_SETMASK, &all, &old);
 	rc = pthread_create(&tid, NULL, fn, arg);
 	pthread_sigmask(SIG_SETMASK, &old, NULL);
-	if(rc == 0)
-		pthread_detach(tid);
+	if(rc == 0){
+		if(tid_out != NULL)
+			*tid_out = tid;
+		else
+			pthread_detach(tid);
+	}
 	return rc;
 }
+
+#define spawn_masked_thread(fn, arg) spawn_masked_thread_tid(fn, arg, NULL)
 
 static void
 reset_child_signals(void)
@@ -2698,7 +2847,16 @@ x11_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 	x11_started = 1;
 	pthread_mutex_unlock(&x11_mu);
 
-	spawn_masked_thread(x11_watcher_thread, NULL);
+	if(spawn_masked_thread_tid(x11_watcher_thread, NULL, &x11_watch_tid) != 0){
+		/* No watcher means no adoption, no teardown, no events:
+		 * refuse the backend instead of limping with x11_started
+		 * set. */
+		pthread_mutex_lock(&x11_mu);
+		x11_started = 0;
+		pthread_mutex_unlock(&x11_mu);
+		snprintf(err, (size_t)errsz, "cannot start X11 watcher thread");
+		return -1;
+	}
 	return 0;
 }
 
@@ -2765,6 +2923,8 @@ create_slot_locked(int x, int y, int w, int h)
 	attr.event_mask = SubstructureNotifyMask | StructureNotifyMask;
 
 	s = (X11Slot*)calloc(1, sizeof *s);
+	if(s == NULL)
+		return NULL;
 	attr.backing_store = Always;
 	s->container = XCreateWindow(x11_dpy, x11_host, sx, sy,
 		(unsigned int)sw, (unsigned int)sh, 0,
@@ -2777,7 +2937,9 @@ create_slot_locked(int x, int y, int w, int h)
 	s->visible = 1;
 	s->next = x11_slots;
 	x11_slots = s;
-	add_event_mask_locked(s->container, EnterWindowMask);
+	/* No EnterWindowMask: the watcher has no EnterNotify case, and the
+	 * buttons-1..3 grabs deliver presses regardless of event masks --
+	 * subscribing only burned wakeup bandwidth on every crossing. */
 	x11_sync_shield_locked();
 	XSync(x11_dpy, False);
 	return s;
@@ -2855,11 +3017,104 @@ slot_cmdname(const char *cmd)
 static pid_t
 spawn_monitored_child(const char *cmd, const char *dir, unsigned long cid, int for_xdg_open)
 {
+	/*
+	 * Environment + argv are assembled HERE, before any fork:
+	 * setenv/unsetenv/snprintf in a forked child of a multithreaded
+	 * process can deadlock on glibc's heap/environ locks if another
+	 * thread held them at fork() time.  The grandchild only execve()s
+	 * with these pre-built allocations.
+	 */
+	static const char *drop_desktop[] = {
+		"DESKTOP_SESSION", "KDE_FULL_SESSION",
+		"GNOME_DESKTOP_SESSION_ID", "MATE_DESKTOP_SESSION_ID",
+		"GIO_LAUNCHED_DESKTOP_FILE", "DESKTOP_STARTUP_ID", NULL
+	};
+	static const char *drop_add[][2] = {
+		{ "ACME_EMBED_ID", NULL },
+		{ "ACME_EMBED_DEC", NULL },
+		{ "XDG_CURRENT_DESKTOP", NULL },
+		{ NULL, NULL }
+	};
+	extern char **environ;
+	char **envv;			/* NULL-terminated execve envp */
+	char *hexid = NULL, *decid = NULL, *xdgdesk = NULL;
+	char **shargs;			/* {"sh","-c",cmd,NULL} */
+	char *cmdcopy;
+	int envn, envi, cap, oversize;
 	pid_t mid;
 
-	mid = fork();
-	if(mid < 0)
+	envn = 0;
+	oversize = 0;
+	while(environ != NULL && environ[envn] != NULL)
+		envn++;
+	cap = envn + 4;
+	envv = (char**)calloc((size_t)cap + 1, sizeof *envv);
+	shargs = (char**)calloc(4, sizeof *shargs);
+	cmdcopy = strdup(cmd);
+	if(envv == NULL || shargs == NULL || cmdcopy == NULL){
+		free(envv);
+		free(shargs);
+		free(cmdcopy);
 		return -1;
+	}
+	if(cid != 0){
+		if(asprintf(&hexid, "ACME_EMBED_ID=0x%lx", cid) < 0
+		|| asprintf(&decid, "ACME_EMBED_DEC=%lu", cid) < 0)
+			oversize = 1;
+	}
+	if(for_xdg_open && asprintf(&xdgdesk, "XDG_CURRENT_DESKTOP=X-Generic") < 0)
+		oversize = 1;
+	if(oversize){
+		free(hexid); free(decid); free(xdgdesk);
+		free(envv); free(shargs); free(cmdcopy);
+		return -1;
+	}
+
+	envi = 0;
+	for(int e = 0; environ != NULL && environ[e] != NULL && envi < cap; e++){
+		const char *eq;
+		size_t klen;
+		int drop = 0;
+
+		if(for_xdg_open){
+			for(int d = 0; drop_desktop[d] != NULL; d++){
+				size_t dl = strlen(drop_desktop[d]);
+				if(strncmp(environ[e], drop_desktop[d], dl) == 0
+				&& environ[e][dl] == '='){
+					drop = 1;
+					break;
+				}
+			}
+		}
+		/* additions below REPLACE any inherited variable of that name */
+		eq = strchr(environ[e], '=');
+		klen = eq ? (size_t)(eq - environ[e]) : strlen(environ[e]);
+		for(int a = 0; drop_add[a][0] != NULL; a++)
+			if(klen == strlen(drop_add[a][0])
+			&& strncmp(environ[e], drop_add[a][0], klen) == 0)
+				drop = 1;
+		if(drop)
+			continue;
+		envv[envi++] = environ[e];
+	}
+	if(hexid != NULL && envi < cap)
+		envv[envi++] = hexid;
+	if(decid != NULL && envi < cap)
+		envv[envi++] = decid;
+	if(xdgdesk != NULL && envi < cap)
+		envv[envi++] = xdgdesk;
+	envv[envi] = NULL;
+
+	shargs[0] = (char*)"sh";
+	shargs[1] = (char*)"-c";
+	shargs[2] = cmdcopy;
+
+	mid = fork();
+	if(mid < 0){
+		free(hexid); free(decid); free(xdgdesk);
+		free(envv); free(shargs); free(cmdcopy);
+		return -1;
+	}
 	if(mid == 0){
 		pid_t grand;
 		int first_status = 0, got_first = 0;
@@ -2893,29 +3148,30 @@ spawn_monitored_child(const char *cmd, const char *dir, unsigned long cid, int f
 			if(dir != NULL && dir[0] != '\0')
 				if(chdir(dir) != 0)
 					(void)0;
-			if(cid != 0){
-				char hexid[32], decid[32];
-				snprintf(hexid, sizeof hexid, "0x%lx", cid);
-				snprintf(decid, sizeof decid, "%lu", cid);
-				setenv("ACME_EMBED_ID", hexid, 1);
-				setenv("ACME_EMBED_DEC", decid, 1);
-			}
-			if(for_xdg_open){
-				setenv("XDG_CURRENT_DESKTOP", "X-Generic", 1);
-				unsetenv("DESKTOP_SESSION");
-				unsetenv("KDE_FULL_SESSION");
-				unsetenv("GNOME_DESKTOP_SESSION_ID");
-				unsetenv("MATE_DESKTOP_SESSION_ID");
-				unsetenv("GIO_LAUNCHED_DESKTOP_FILE");
-				unsetenv("DESKTOP_STARTUP_ID");
-			}
-			execl("/bin/sh", "sh", "-c", cmd, (char*)NULL);
+			/* Async-signal-safe by construction: all strings and
+			 * the env vector predate fork(). */
+			execve("/bin/sh", shargs, envv);
 			_exit(127);
 		}
 
 		for(;;){
 			int st = 0;
-			pid_t r = waitpid(-1, &st, 0);
+			pid_t r;
+
+			/* A TERM landing between sigaction() and this
+			 * waitpid sets x11_mon_got_term with no EINTR
+			 * forthcoming (the handler may fire before the
+			 * blocking syscall is entered): re-check BEFORE
+			 * blocking so the ladder below still runs. */
+			if(x11_mon_got_term){
+			got_term:
+				signal(SIGTERM, SIG_IGN);
+				kill(-getpid(), SIGTERM);
+				usleep(200000);
+				kill(-getpid(), SIGKILL);
+				_exit(143);
+			}
+			r = waitpid(-1, &st, 0);
 			if(r > 0){
 				if(r == grand){
 					first_status = st;
@@ -2923,16 +3179,10 @@ spawn_monitored_child(const char *cmd, const char *dir, unsigned long cid, int f
 				}
 				continue;
 			}
-			if(r < 0 && errno == EINTR){
-				if(x11_mon_got_term){
-					signal(SIGTERM, SIG_IGN);
-					kill(-getpid(), SIGTERM);
-					usleep(200000);
-					kill(-getpid(), SIGKILL);
-					_exit(143);
-				}
+			if(r < 0 && errno == EINTR && x11_mon_got_term)
+				goto got_term;
+			if(r < 0 && errno == EINTR)
 				continue;
-			}
 			break;
 		}
 		if(got_first){
@@ -2943,6 +3193,9 @@ spawn_monitored_child(const char *cmd, const char *dir, unsigned long cid, int f
 		}
 		_exit(0);
 	}
+	/* Parent (acme) side: monitor keeps its own copies via fork. */
+	free(hexid); free(decid); free(xdgdesk);
+	free(envv); free(shargs); free(cmdcopy);
 	return mid;
 }
 
@@ -2965,6 +3218,11 @@ x11_spawn(const char *cmd, const char *dir, int x, int y, int w, int h,
 
 	pthread_mutex_lock(&x11_mu);
 	s = create_slot_locked(x, y, w, h);
+	if(s == NULL){
+		pthread_mutex_unlock(&x11_mu);
+		snprintf(err, (size_t)errsz, "out of memory");
+		return NULL;
+	}
 	s->menu = foreign_menu_create();
 	s->owns_menu = 1;
 	s->cmdname = slot_cmdname(cmd);
@@ -3022,6 +3280,16 @@ x11_adopt(unsigned long winid, int x, int y, int w, int h, char *err, int errsz)
 	snapshot_existing_into_ignored_locked((Window)winid);
 	unignore_window_locked((Window)winid);
 	s = create_slot_locked(x, y, w, h);
+	if(s == NULL){
+		pthread_mutex_unlock(&x11_mu);
+		snprintf(err, (size_t)errsz, "out of memory");
+		return NULL;
+	}
+	/* Manual adoptions get menus too: attach_child_locked's
+	 * x11_inspect_window_menu bails while slot->menu == NULL and
+	 * x11_getmenu() would hand acme NULL (empty tag bar). */
+	s->menu = foreign_menu_create();
+	s->owns_menu = 1;
 	s->adopted = 1;
 	attach_child_locked(s, (Window)winid, 1);
 	pthread_mutex_unlock(&x11_mu);
@@ -3046,6 +3314,10 @@ x11_resize(void *handle, int x, int y, int w, int h, int visible)
 	s->visible = visible;
 	if(!visible || w <= 0 || h <= 0){
 		XUnmapWindow(x11_dpy, s->container);
+		/* Re-evaluate the InputOnly shield here too: hiding the last
+		 * visible slot must unmap it, or an unmapped slot keeps a
+		 * ghost shield swallowing pointer events. */
+		x11_sync_shield_locked();
 		XFlush(x11_dpy);
 		pthread_mutex_unlock(&x11_mu);
 		return;
@@ -3130,41 +3402,66 @@ x11_unfocus(void)
 	pthread_mutex_unlock(&x11_mu);
 }
 
+static void undock_locked(X11Slot*);
+
 void
 x11_shutdown(void)
 {
 	X11Slot *s;
+	X11Launch *l;
 
 	if(!x11_started)
 		return;
 	if(x11_debug)
 		fprintf(stderr, "foreign-x11: shutdown begin\n");
-	/* Term the children we own -- mirroring wl_shutdown.  Without this,
-	 * an X11-embedded firefox survives acme's exit (orphan, still
-	 * painting) and contributes to the frozen-desktop look. */
+
+	/* 1. Stop + join the watcher FIRST: it consumes Xlib events and
+	 *    mutates slot/linkage state; teardown below must not race it
+	 *    (it polls in <=50ms slices, so the join is quick). */
+	x11_watch_stop = 1;
+	x11_wake();
+	if(x11_watch_tid != 0)
+		pthread_join(x11_watch_tid, NULL);
+
+	/* 2. Manually/auto ADOPTED windows return to the desktop instead
+	 *    of dying with our host window. */
 	pthread_mutex_lock(&x11_mu);
 	for(s = x11_slots; s != NULL; s = s->next){
-		if(s->pid > 0){
+		if(s->child != None && (s->adopted || s->auto_adopted))
+			undock_locked(s);
+	}
+	/* 3. Term only children WE SPAWNED (owns_pid, still running). */
+	for(s = x11_slots; s != NULL; s = s->next){
+		if(s->owns_pid && s->pid > 0 && !s->exited){
 			kill(-s->pid, SIGTERM);
 			kill(s->pid, SIGTERM);
 		}
 	}
+	for(l = x11_launches; l != NULL; l = l->next){
+		if(!l->exited)
+			kill(l->pid, SIGTERM);
+	}
 	pthread_mutex_unlock(&x11_mu);
-	/* Bounded grace, then hard kill stragglers (e.g. firefox's
-	 * process groups needing a shove). */
+	/* Bounded grace, then hard kill stragglers (e.g. firefox's process
+	 * groups needing a shove).  The watcher is joined, so slot state
+	 * is stable while we decide whom to shoot. */
 	usleep(250000);
 	pthread_mutex_lock(&x11_mu);
 	for(s = x11_slots; s != NULL; s = s->next){
-		if(s->pid > 0){
+		if(s->owns_pid && s->pid > 0 && !s->exited){
 			kill(-s->pid, SIGKILL);
 			kill(s->pid, SIGKILL);
 		}
 	}
 	pthread_mutex_unlock(&x11_mu);
+
+	/* 4. Shield down, and actually PUSH it: destroying without a
+	 *    flush left the unmap queued behind everything else. */
 	pthread_mutex_lock(&x11_mu);
 	if(x11_shield != None){
 		XDestroyWindow(x11_dpy, x11_shield);
 		x11_shield = None;
+		XFlush(x11_dpy);
 	}
 	pthread_mutex_unlock(&x11_mu);
 	if(x11_debug)
@@ -3183,6 +3480,11 @@ undock_locked(X11Slot *s)
 	root = DefaultRootWindow(x11_dpy);
 	scale_rect(s->x, s->y, s->w, s->h, &sx, &sy, &sw, &sh);
 	XTranslateCoordinates(x11_dpy, x11_host, root, sx, sy, &rx, &ry, &dummy);
+	/* Exclude the freed window from THIS slot's re-adoption scan:
+	 * find_spawn_window_locked only consults the snapshot (not
+	 * x11_ignored), so without this an undock inside the 10s spawn
+	 * deadline is instantly undone by the watcher's reacquire loop. */
+	snapshot_add_locked(s, s->child);
 	/* Mirror attach_child_locked: release only the buttons 1-3 grabs. */
 	for(i = Button1; i <= Button3; i++)
 		XUngrabButton(x11_dpy, i, AnyModifier, s->container);
@@ -3195,7 +3497,17 @@ undock_locked(X11Slot *s)
 	XReparentWindow(x11_dpy, s->child, root, rx, ry);
 	XMapWindow(x11_dpy, s->child);
 	XUngrabServer(x11_dpy);
+	if(x11_focus_child != None
+	&& window_ids_equal(x11_focus_child, s->child))
+		x11_focus_child = None;
 	s->child = None;
+	/* The pop-out takes its menu registration with it. */
+	s->menu_win = 0;
+	s->menu_leader = 0;
+	free(s->last_menu_sig);
+	s->last_menu_sig = NULL;
+	if(s->menu != NULL)
+		foreign_menu_clear(s->menu);
 	x11_sync_shield_locked();
 	XFlush(x11_dpy);
 }
@@ -3218,6 +3530,7 @@ x11_destroy(void *handle, int killproc)
 	X11Slot *s = (X11Slot*)handle;
 	X11Slot **pp;
 	pid_t pid;
+	int i;
 
 	if(s == NULL)
 		return;
@@ -3270,6 +3583,26 @@ x11_destroy(void *handle, int killproc)
 		else{
 			send_wm_delete(s->child);
 			XFlush(x11_dpy);
+			/* Grace so the client can READ the WM_DELETE_WINDOW
+			 * ClientMessage and withdraw: XDestroyWindow(container)
+			 * also destroys the reparented child on the server,
+			 * yanking the app's window out from under it.  Bail out
+			 * early the moment the child withdraws. */
+			for(i = 0; i < 12; i++){
+				XWindowAttributes cwa;
+				long st;
+
+				if(s->child == None)
+					break;
+				if(!XGetWindowAttributes(x11_dpy, s->child, &cwa))
+					break;
+				st = get_wm_state_locked(s->child);
+				if(cwa.map_state == IsUnmapped && st != NormalState)
+					break;
+				pthread_mutex_unlock(&x11_mu);
+				usleep(20000);
+				pthread_mutex_lock(&x11_mu);
+			}
 		}
 	}
 	if(s->container != None){
@@ -3283,9 +3616,11 @@ x11_destroy(void *handle, int killproc)
 		XSync(x11_dpy, False);
 		XDestroyWindow(x11_dpy, s->container);
 		XUngrabServer(x11_dpy);
+		/* Shield decision precedes the flush: syncing AFTER the flush
+		 * left the shield's unmap buffered in the outgoing queue. */
+		x11_sync_shield_locked();
 		XFlush(x11_dpy);
 	}
-	x11_sync_shield_locked();
 	pthread_mutex_unlock(&x11_mu);
 
 	if(pid > 0){
@@ -3312,34 +3647,58 @@ x11_getmenu(void *handle)
 	return (s != NULL) ? s->menu : NULL;
 }
 
+/*
+ * Attach an EXTERNAL (Wayland-backend-managed) menu to an X11/Xwayland
+ * slot.  Runs on Acme threads while x11_watcher_thread touches the very
+ * same fields (PropertyNotify/MapNotify/DestroyNotify), so everything
+ * happens under x11_mu.  An owned previous menu is released, not
+ * leaked; and rather than blind foreign_menu_set_x11_window() (which
+ * would miss KDE/GTK properties already living on a mapped window),
+ * the full inspector re-runs against the child.
+ */
 void
 foreign_x11_set_slot_menu(void *xwl_handle, void *menu)
 {
 	X11Slot *s = (X11Slot*)xwl_handle;
+	ForeignMenu *stale = NULL;
+	Window inspect_win;
+
 	if(s == NULL)
 		return;
+	pthread_mutex_lock(&x11_mu);
+	if(s->owns_menu && s->menu != NULL)
+		stale = s->menu;		/* free after unlock (walker below) */
 	s->menu = (ForeignMenu*)menu;
 	s->owns_menu = 0;
 	free(s->last_menu_sig);
 	s->last_menu_sig = NULL;
-	if(s->menu != NULL && (s->menu_win != 0 || s->menu_leader != 0))
-		foreign_menu_set_x11_window(s->menu,
-			(unsigned int)s->menu_win, (unsigned int)s->menu_leader);
+	inspect_win = (s->child != None) ? s->child
+		: (s->menu_win != 0 ? s->menu_win : None);
+	if(s->menu != NULL && inspect_win != None)
+		x11_inspect_window_menu(x11_dpy, s, &x11_matoms, inspect_win);
+	pthread_mutex_unlock(&x11_mu);
+	if(stale != NULL)
+		foreign_menu_destroy(stale);
 }
 
 static void
 x11_paste(void *handle)
 {
 	X11Slot *s = (X11Slot*)handle;
+	Window child, owner;
 
 	if(s == NULL || !x11_started)
 		return;
+	/* Xlib state (wire queue, error handling) is guarded by x11_mu:
+	 * XInitThreads() is never called, so EVERY Xlib call on x11_dpy
+	 * must serialize -- debug logging included. */
+	pthread_mutex_lock(&x11_mu);
+	child = s->child;
+	owner = XGetSelectionOwner(x11_dpy, atom_clipboard);
 	if(x11_debug)
 		fprintf(stderr, "foreign-x11: x11_paste child=0x%lx clip_owner=0x%lx\n",
-			(unsigned long)s->child,
-			(unsigned long)XGetSelectionOwner(x11_dpy, atom_clipboard));
-	pthread_mutex_lock(&x11_mu);
-	if(s->child != None){
+			(unsigned long)child, (unsigned long)owner);
+	if(child != None){
 		free(x11_paste_staged_buf);
 		x11_paste_staged_buf = NULL;
 		x11_paste_staged_len = 0;
@@ -3403,11 +3762,17 @@ x11_paste_text(void *handle, const char *text, size_t len)
 	X11Slot *s = (X11Slot*)handle;
 	char *copy = NULL;
 
+	Window dbgchild;
+
 	if(s == NULL || !x11_started)
 		return;
-	if(x11_debug)
+	if(x11_debug){
+		pthread_mutex_lock(&x11_mu);
+		dbgchild = s->child;
+		pthread_mutex_unlock(&x11_mu);
 		fprintf(stderr, "foreign-x11: x11_paste_text child=0x%lx len=%zu\n",
-			(unsigned long)s->child, len);
+			(unsigned long)dbgchild, len);
+	}
 	if(text != NULL && len > 0){
 		if(len > ACME_CLIP_MAX)
 			len = ACME_CLIP_MAX;
