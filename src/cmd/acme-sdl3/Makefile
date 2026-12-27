@@ -160,6 +160,7 @@ FOREIGN_OBJS += toplevel-icon-protocol.o
 FOREIGN_OBJS += appmenu-protocol.o
 FOREIGN_OBJS += gtk-shell-protocol.o
 FOREIGN_OBJS += primary-selection-unstable-v1-protocol.o
+FOREIGN_OBJS += cursor-shape-v1-protocol.o
 endif
 
 # D-Bus application menu integration
@@ -460,7 +461,16 @@ primary-selection-unstable-v1-protocol.c: $(PRIMARY_SEL_XML)
 primary-selection-unstable-v1-protocol.o: primary-selection-unstable-v1-protocol.c primary-selection-unstable-v1-protocol.h
 	$(CC) $(CFLAGS) primary-selection-unstable-v1-protocol.c
 
-foreign-wayland.o: foreign-wayland.c foreign-backend.h xdg-shell-protocol.h appmenu-protocol.h gtk-shell-protocol.h primary-selection-unstable-v1-protocol.h
+cursor-shape-v1-protocol.h: cursor-shape-v1.xml
+	wayland-scanner server-header $< $@
+
+cursor-shape-v1-protocol.c: cursor-shape-v1.xml
+	wayland-scanner private-code $< $@
+
+cursor-shape-v1-protocol.o: cursor-shape-v1-protocol.c cursor-shape-v1-protocol.h
+	$(CC) $(CFLAGS) cursor-shape-v1-protocol.c
+
+foreign-wayland.o: foreign-wayland.c foreign-backend.h xdg-shell-protocol.h appmenu-protocol.h gtk-shell-protocol.h primary-selection-unstable-v1-protocol.h cursor-shape-v1-protocol.h
 	$(CC) $(CFLAGS) foreign-wayland.c
 else
 foreign-wayland.o: foreign-wayland.c foreign-backend.h
@@ -494,6 +504,6 @@ clean:
 		appmenu-protocol.h appmenu-protocol.c \
 		gtk-shell-protocol.h gtk-shell-protocol.c \
 		toplevel-icon-protocol.h toplevel-icon-protocol.c \
-		primary-selection-unstable-v1-protocol.h primary-selection-unstable-v1-protocol.c
+		primary-selection-unstable-v1-protocol.h primary-selection-unstable-v1-protocol.c 		cursor-shape-v1-protocol.h cursor-shape-v1-protocol.c
 
 .PHONY: all clean

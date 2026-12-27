@@ -54,6 +54,7 @@
 #include <libsec.h>
 #include "dat.h"
 #include "fns.h"
+#include "winptystate.h"
 
 /*
  * Pending PTY output (same mechanism as the POSIX build).
@@ -128,6 +129,7 @@ winpty_remove(Window *w)
 	qunlock(&winptylk);
 }
 
+
 static void
 addptyout(int winid, Rune *r, int nr)
 {
@@ -165,15 +167,22 @@ flushptyout(void)
 		next = po->next;
 		w = lookid(po->winid, 0);
 		if(w != nil){
-			uint oldnc = w->body.file->b.nc;
-			int atend = (w->body.q0 == oldnc && w->body.q1 == oldnc);
-			textinsert(&w->body, oldnc, po->r, po->nr, TRUE);
+			WinState *st = winstate(po->winid, 1);
+			int atend;
+
+			winlock(w, 'F');
+			wincommit(w, &w->body);
+			atend = (w->body.q0 == w->body.file->b.nc
+			     && w->body.q1 == w->body.file->b.nc);
+			/* hostpt discipline: insert at #ptyboundary */
+			win_apply_pty_chunk(w, st, po->r, po->nr);
+			w->body.iq1 = w->body.file->b.nc;
 			if(w->ptyscroll)
 				textshow(&w->body, w->body.file->b.nc, w->body.file->b.nc, 1);
 			else if(atend)
 				textsetselect(&w->body, w->body.file->b.nc, w->body.file->b.nc);
 			textscrdraw(&w->body);
-			w->body.iq1 = w->body.file->b.nc;
+			winunlock(w);
 			winsettag(w);
 		}
 		free(po->r);
@@ -193,52 +202,28 @@ flushptyout(void)
  *    ("\r" alone -> \n at chunk end, then "\n" again).  A one-byte
  *    carry (pendcr) stitches the pair across calls.
  */
+/*
+ * Same contract as the POSIX cleaner: CRLF folds to one \n, lone CRs
+ * are KEPT for the window-level redraw processor (which spans chunks),
+ * escapes stripped inertly.  The former chunk-local rewind is retired:
+ * a chunk boundary mid-redraw is now seamless because the processor
+ * carries the pending replacement across calls.
+ */
 static int
 ptyclean(char *buf, int n)
 {
-	static int pendcr;	/* CR seen as last byte of previous chunk */
 	char *r, *w, *e;
 
 	r = w = buf;
 	e = buf + n;
-	/*
-	 * Strip ANSI/VT100 controls acme can't render.
-	 *
-	 * Two classic blank-line bugs live here:
-	 *  - Erase/motion sequences (H, J, K, G, ...) do NOT imply a
-	 *    newline: cmd.exe/ConPTY sprinkle ESC[K after lines that
-	 *    already end in \r\n; converting them to \n doubles every
-	 *    line.  All CSI/OSC are stripped without inventing breaks.
-	 *  - A CRLF split across ReadFile chunks used to become two
-	 *    newlines ("\r" handled alone, then "\n" again).  pendcr
-	 *    stitches the pair back together.
-	 */
-	if(pendcr && n > 0){
-		pendcr = 0;
-		if(*r == '\n')
-			*w++ = '\n', r++;	/* complete the split CRLF */
-		else{
-			/* lone CR completed: its rewind already happened */
-			while(w > buf && w[-1] != '\n')
-				w--;		/* (belt & braces) */
-		}
-	}
 	while(r < e){
 		if(*r == '\r'){
 			r++;
 			if(r < e && *r == '\n'){
-				/* Real CRLF: exactly one newline.  Never
-				 * collapses deliberate blank lines. */
 				r++;
 				*w++ = '\n';
-			}else{
-				/* Lone CR: rewind this chunk's tail to the
-				 * line start (progress bars, spinners). */
-				while(w > buf && w[-1] != '\n')
-					w--;
-				if(r >= e)
-					pendcr = 1;	/* maybe \n next chunk */
-			}
+			}else
+				*w++ = '\r';
 			continue;
 		}
 		/* drop BEL */
@@ -256,14 +241,12 @@ ptyclean(char *buf, int n)
 			if(r >= e)
 				continue;
 			if(*r == '['){
-				/* CSI: ESC [ params(intermediates) final -- strip */
 				r++;
 				while(r < e && !((*r >= '@' && *r <= '~')))
 					r++;
 				if(r < e)
-					r++;	/* final byte */
+					r++;
 			}else if(*r == ']'){
-				/* OSC: ESC ] ... BEL or ESC ] ... ESC \ */
 				r++;
 				while(r < e && *r != '\007' && *r != '\033')
 					r++;
@@ -272,13 +255,10 @@ ptyclean(char *buf, int n)
 				else if(r+1 < e && *r == '\033' && *(r+1) == '\\')
 					r += 2;
 			}else if(*r == '(' || *r == ')'){
-				/* charset designation: ESC ( X */
 				r++;
 				if(r < e) r++;
-			}else{
-				/* single-char escape */
+			}else
 				r++;
-			}
 			continue;
 		}
 		*w++ = *r++;
@@ -344,12 +324,63 @@ winptytype(Window *w, Text *t, Rune r)
 	if(p == nil)
 		return;
 
-	/* Translate Rune to bytes */
-	if(r == '\n' || r == '\r')
-		n = snprint(buf, sizeof buf, "\r");
-	else
-		n = runetochar(buf, &r);
+	/*
+	 * hostpt discipline on Enter: transmit the draft slice
+	 * [ptyboundary, last-\n-inclusive) (whole draft if unterminated --
+	 * prompts have no trailing newline).  Hold mode keeps composing.
+	 */
+	if(r == '\n'){
+		Text *t2 = &w->body;
+		uint q0, q1, k, lastnl;
+		Rune rr;
+		char *out;
+		uint nout;
 
+		if(win_holding(w))
+			return;		/* composed newline stays literal */
+		q0 = w->ptyboundary;
+		if(q0 > t2->file->b.nc)
+			q0 = t2->file->b.nc;
+		q1 = t2->file->b.nc;
+		lastnl = q1;
+		for(k = q0; k < q1; k++){
+			bufread(&t2->file->b, k, &rr, 1);
+			if(rr == '\n')
+				lastnl = k;
+		}
+		if(lastnl < q1)
+			q1 = lastnl + 1;
+		if(q1 > q0){
+			uint q;
+
+			out = nil;
+			nout = 0;
+			for(q = q0; q < q1; q += k){
+				Rune tmp[256];
+				int tn = q1 - q < 256 ? (int)(q1 - q) : 256;
+
+				bufread(&t2->file->b, q, tmp, tn);
+				for(k = 0; k < (uint)tn; k++){
+					char cb[8];
+					int cn = (tmp[k] == '\n')
+						? snprint(cb, sizeof cb, "\r")
+						: runetochar(cb, &tmp[k]);
+					out = realloc(out, nout + cn + 1);
+					memmove(out + nout, cb, cn);
+					nout += cn;
+				}
+			}
+			if(out != nil){
+				WriteFile(p->hInputWrite, out, nout, &written, nil);
+				free(out);
+			}
+		}
+		w->ptyboundary = q1;
+		return;
+	}
+
+	/* Translate Rune to bytes */
+	n = runetochar(buf, &r);
 	WriteFile(p->hInputWrite, buf, n, &written, nil);
 }
 
@@ -514,6 +545,7 @@ winexec(Text *et, Text *_0, Text *_1, int _2, int _3, Rune *arg, int narg)
 	w->body.iq1 = 0;
 
 	winsettag(w);
+	winseedtagcontrols(w);
 	xfidlog(w, "new");
 
 	incref(&w->ref);
@@ -592,6 +624,7 @@ extern pid_t tcgetpgrp(int);
 #include <libsec.h>
 #include "dat.h"
 #include "fns.h"
+#include "winptystate.h"
 
 /*
  * Pending PTY output: a linked list of buffers, flushed into
@@ -690,7 +723,6 @@ flushptyout(void)
 	Window *w;
 	Text *t;
 	int owner, atend;
-	uint oldnc;
 
 	qlock(&ptyoutlk);
 	list = ptyouts;
@@ -702,22 +734,29 @@ flushptyout(void)
 		next = p->next;
 		w = lookid(p->winid, 0);
 		if(w != nil){
+			WinState *st = winstate(p->winid, 1);
+
 			winlock(w, 'F');
 			t = &w->body;
 			owner = w->owner;
 			if(owner == 0)
 				w->owner = 'W';
 			wincommit(w, t);
-			oldnc = t->file->b.nc;
-			atend = (t->q0 == oldnc && t->q1 == oldnc);
-			textinsert(t, oldnc, p->r, p->nr, TRUE);
-			w->ptyboundary = t->file->b.nc;
-			if(w->ptyscroll)
-				textshow(t, t->file->b.nc, t->file->b.nc, 1);
-			else if(atend)
-				textsetselect(t, t->file->b.nc, t->file->b.nc);
-			textscrdraw(t);
-			w->dirty = FALSE;
+			{
+				uint nc0 = t->file->b.nc;
+
+				atend = (t->q0 == nc0 && t->q1 == nc0);
+				/* hostpt discipline: insert at #ptyboundary,
+				 * \r redraws confined to [line_start, ptyb) */
+				win_apply_pty_chunk(w, st, p->r, p->nr);
+				w->body.iq1 = t->file->b.nc;
+				if(w->ptyscroll)
+					textshow(t, t->file->b.nc, t->file->b.nc, 1);
+				else if(atend)
+					textsetselect(t, t->file->b.nc, t->file->b.nc);
+				textscrdraw(t);
+				w->dirty = FALSE;
+			}
 #ifdef __linux__
 			winsynccwd(w);
 #endif
@@ -736,6 +775,12 @@ flushptyout(void)
  * Strip \r and ANSI/OSC escape sequences from PTY output.
  * Returns new length.
  */
+/*
+ * Fold CRLF -> LF and KEEP lone carriage returns as runes: the
+ * per-window processor in flushptyout() turns a lone CR into a
+ * transcript-line redraw ([line_start, hostpt) overwrite), exactly the
+ * semantic chat/status TUIs expect.  Escapes are stripped inertly.
+ */
 static int
 ptyclean(char *buf, int n)
 {
@@ -743,31 +788,36 @@ ptyclean(char *buf, int n)
 
 	j = 0;
 	for(i = 0; i < n; i++){
-		if(buf[i] == '\r')
+		if(buf[i] == '\r'){
+			if(i+1 < n && buf[i+1] == '\n'){
+				i++;			/* fold CRLF */
+				buf[j++] = '\n';
+			}else
+				buf[j++] = '\r';	/* lone CR: kept */
 			continue;
+		}
 		/* ESC [ ... final_byte  (CSI sequences) */
 		if(buf[i] == '\033' && i+1 < n && buf[i+1] == '['){
 			i += 2;
 			while(i < n && (buf[i] < 0x40 || buf[i] > 0x7E))
 				i++;
-			/* i now points at final byte; loop increment skips it */
 			continue;
 		}
 		/* ESC ] ... BEL  or  ESC ] ... ESC \  (OSC sequences) */
 		if(buf[i] == '\033' && i+1 < n && buf[i+1] == ']'){
 			i += 2;
 			while(i < n){
-				if(buf[i] == '\007')	/* BEL terminates OSC */
+				if(buf[i] == '\007')
 					break;
 				if(buf[i] == '\033' && i+1 < n && buf[i+1] == '\\'){
-					i++;	/* skip the backslash too */
+					i++;
 					break;
 				}
 				i++;
 			}
 			continue;
 		}
-		/* Bare ESC followed by single character (e.g. ESC =, ESC >) */
+		/* Bare ESC + single char (e.g. ESC =, ESC >) */
 		if(buf[i] == '\033' && i+1 < n && buf[i+1] != '[' && buf[i+1] != ']'){
 			i++;
 			continue;
@@ -828,10 +878,34 @@ winptytype(Window *w, Text *t, Rune r)
 			textscrdraw(t->file->text[i]);
 	winsettag(w);
 
-	/* On newline, send pending input to PTY */
-	if(r == '\n' && w->ptyfd >= 0){
+	/*
+	 * On newline, send the DRAFT to the PTY -- but strictly bounded by
+	 * hostpt discipline:
+	 *   [ptyboundary, nc) is the unsent draft; we transmit up to and
+	 *   including its last \n (multi-paste friendly: queued complete
+	 *   lines go out, a trailing partial line stays draft).  A draft
+	 *   with NO newline sends whole: prompts ("$ ") are unterminated,
+	 *   and Enter must still submit them.
+	 * Hold mode: Enter just inserts the literal newline (already done
+	 * by texttype); nothing is sent until Hold is released or Send is
+	 * clicked.
+	 */
+	if(r == '\n' && w->ptyfd >= 0 && !win_holding(w)){
+		uint k, lastnl;
+		Rune rr;
+
 		q0 = w->ptyboundary;
+		if(q0 > t->file->b.nc)
+			q0 = t->file->b.nc;
 		q1 = t->file->b.nc;
+		lastnl = q1;
+		for(k = q0; k < q1; k++){
+			bufread(&t->file->b, k, &rr, 1);
+			if(rr == '\n')
+				lastnl = k;		/* position OF the \n */
+		}
+		if(lastnl < q1)
+			q1 = lastnl + 1;		/* inclusive of the \n */
 		if(q1 > q0){
 			n = q1 - q0;
 			rp = runemalloc(n);
@@ -841,7 +915,7 @@ winptytype(Window *w, Text *t, Rune r)
 			free(s);
 			free(rp);
 		}
-		w->ptyboundary = t->file->b.nc;
+		w->ptyboundary = q1;
 	}
 }
 
@@ -999,6 +1073,7 @@ winexec(Text *et, Text *_0, Text *_1, int _2, int _3, Rune *arg, int narg)
 	w->body.iq1 = 0;
 
 	winsettag(w);
+	winseedtagcontrols(w);
 	xfidlog(w, "new");
 
 	/* Start reader thread */
@@ -1008,6 +1083,307 @@ winexec(Text *et, Text *_0, Text *_1, int _2, int _3, Rune *arg, int narg)
 
 #endif /* !_WIN32 */
 
+void sendx(Text*, Text*, Text*, int, int, Rune*, int);
+
+/*
+ * ==================== Hold mode & Send ====================
+ */
+
+/* Rewrite one tag word ("Hold"<->"Unhold") in the USER region of the
+ * tag (right of the first '|'), preserving everything else. */
+static void
+win_tag_swap_word(Window *w, char *from, char *to)
+{
+	Text *t = &w->tag;
+	uint i, nc, namelen;
+	int inright;
+	Rune *rfrom;
+	int nfl, match;
+
+	wincommit(w, t);
+	nc = t->file->b.nc;
+	rfrom = bytetorune(from, &nfl);
+	inright = 0;
+	namelen = w->body.file->nname;
+	for(i = 0; i + nfl <= nc; i++){
+		Rune r;
+
+		if(i < nc){
+			bufread(&t->file->b, i, &r, 1);
+			if(r == '|')
+				inright = 1;
+		}
+		if(!inright || i < namelen)
+			continue;
+		if(i + nfl > nc)
+			break;
+		match = 1;
+		{
+			int k;
+
+			for(k = 0; k < nfl; k++){
+				Rune r2;
+
+				bufread(&t->file->b, i + k, &r2, 1);
+				if(r2 != rfrom[k]){
+					match = 0;
+					break;
+				}
+			}
+		}
+		if(match){
+			Rune *rto;
+			int nto;
+
+			rto = bytetorune(to, &nto);
+			textdelete(t, i, i + nfl, TRUE);
+			textinsert(t, i, rto, nto, TRUE);
+			free(rto);
+			free(rfrom);
+			textscrdraw(t);
+			winsettag(w);
+			return;
+		}
+	}
+	free(rfrom);
+}
+
+static void
+win_flush_draft(Window *w, int force_newline)
+{
+	Text *t = &w->body;
+	uint q0, q1, k, lastnl;
+	Rune rr;
+	Rune *rp;
+	char *out;
+	uint nout, q;
+	int ends_nl;
+
+	if(w->ptyfd < 0)
+		return;
+	wincommit(w, t);
+	q0 = w->ptyboundary;
+	if(q0 > t->file->b.nc)
+		q0 = t->file->b.nc;	/* external edits shifted things */
+	q1 = t->file->b.nc;
+	if(q1 <= q0)
+		return;
+
+	ends_nl = 0;
+	lastnl = 0;
+	for(k = q0; k < q1; k++){
+		bufread(&t->file->b, k, &rr, 1);
+		if(rr == '\n'){
+			lastnl = k;
+			ends_nl = 0;
+		}
+	}
+	ends_nl = (lastnl > 0 && lastnl + 1 == q1);
+
+	out = nil;
+	nout = 0;
+	for(q = q0; q < q1; q += 256){
+		Rune tmp[256];
+		int tn = q1 - q < 256 ? (int)(q1 - q) : 256;
+
+		bufread(&t->file->b, q, tmp, tn);
+		for(k = 0; k < (uint)tn; k++){
+			char cb[8];
+			int cn = (tmp[k] == '\n')
+#ifdef _WIN32
+				? snprint(cb, sizeof cb, "\r")
+#else
+				? snprint(cb, sizeof cb, "\n")
+#endif
+				: runetochar(cb, &tmp[k]);
+			out = realloc(out, nout + cn + 1);
+			memmove(out + nout, cb, cn);
+			nout += cn;
+		}
+	}
+	if(out != nil && nout > 0){
+#ifdef _WIN32
+		WinPty *p = winpty_get(w);
+		DWORD wr;
+
+		if(p != nil)
+			WriteFile(p->hInputWrite, out, nout, &wr, nil);
+#else
+		write(w->ptyfd, out, nout);
+#endif
+	}
+	free(out);
+
+	if(force_newline && !ends_nl){
+		/* terminate the draft for the shell AND mirror the newline
+		 * in the window so the next pty output starts on a fresh
+		 * line below our sent message */
+		Rune nl = '\n';
+#ifdef _WIN32
+		WinPty *p2 = winpty_get(w);
+		char cbuf[2];
+		DWORD wr;
+
+		if(p2 != nil){
+			snprint(cbuf, sizeof cbuf, "\r");
+			WriteFile(p2->hInputWrite, cbuf, 1, &wr, nil);
+		}
+#else
+		write(w->ptyfd, "\n", 1);
+#endif
+		wincommit(w, t);
+		textinsert(t, t->file->b.nc, &nl, 1, TRUE);
+		w->ptyboundary = t->file->b.nc;
+	}else
+		w->ptyboundary = t->file->b.nc;
+
+	rp = nil; USED(rp);
+	textscrdraw(t);
+}
+
+/* Tag command: Hold / Unhold (single toggle). */
+void
+winholdtoggle(Text *et, Text *_0, Text *_1, int _2, int _3, Rune *arg, int narg)
+{
+	Window *w;
+	WinState *st;
+
+	USED(_0); USED(_1); USED(_2); USED(_3);
+	USED(arg); USED(narg);
+	if(et == nil || et->w == nil)
+		return;
+	w = et->w;
+	if(w->ptyfd < 0)
+		return;
+	st = winstate(w->id, 1);
+	if(st == nil)
+		return;
+	winlock(w, 'H');
+	st->holding = !st->holding;
+	if(st->holding)
+		win_tag_swap_word(w, "Hold", "Unhold");
+	else{
+		win_tag_swap_word(w, "Unhold", "Hold");
+		/* Release flushes the composed draft with a newline. */
+		win_flush_draft(w, 1);
+	}
+	winunlock(w);
+}
+
+/*
+ * Tag command: Send.  Semantics by mode:
+ *   holding && no selection : flush the whole draft (newline forced),
+ *                             STAY holding -- compose-then-Send chat flow.
+ *   selection present       : transmit the selected text verbatim.
+ *   !holding                : same as Enter -- send up to the last \n
+ *                             of the draft (full draft if unterminated).
+ */
+void
+winsend(Text *et, Text *_0, Text *_1, int _2, int _3, Rune *arg, int narg)
+{
+	Window *w;
+	Text *t;
+	uint q0, q1;
+
+	USED(_1); USED(_2); USED(_3); USED(arg); USED(narg);
+	if(et == nil || et->w == nil)
+		return;
+	w = et->w;
+	if(w->ptyfd < 0){
+		/* Not a Win window: behave exactly like the classic Send. */
+		sendx(et, _0, _1, _2, _3, arg, narg);
+		return;
+	}
+	t = &w->body;
+	if(!_0)
+		_0 = t;
+	if(_0 == t){
+		q0 = t->q0;
+		q1 = t->q1;
+	}else{
+		q0 = 0;
+		q1 = 0;
+	}
+	winlock(w, 'S');
+	if(win_holding(w)){
+		if(q1 > q0){
+			/* selection verbatim */
+			Rune *rp;
+			char *out;
+			uint nout = 0, q;
+			int nr;
+
+			wincommit(w, t);
+			rp = runemalloc(q1 - q0);
+			bufread(&t->file->b, q0, rp, q1 - q0);
+			out = nil;
+			for(q = 0; q < q1 - q0; ){
+				char cb[8];
+				int cn = runetochar(cb, &rp[q]);
+
+				out = realloc(out, nout + cn + 1);
+				memmove(out + nout, cb, cn);
+				nout += cn;
+				q++;
+			}
+			nr = nout;
+			USED(nr);
+#ifdef _WIN32
+			{
+				WinPty *p = winpty_get(w);
+				DWORD wr;
+
+				if(p != nil && out != nil)
+					WriteFile(p->hInputWrite, out, nout, &wr, nil);
+			}
+#else
+			if(out != nil)
+				write(w->ptyfd, out, nout);
+#endif
+			free(out);
+			free(rp);
+		}else
+			win_flush_draft(w, 1);	/* no selection: whole draft, stay holding */
+	}else
+		win_flush_draft(w, 0);		/* plain send through last \n */
+	textscrdraw(t);
+	winunlock(w);
+}
+
+
+/* Seed the Win tag with Hold/Send controls (user region, right of '|',
+ * so winsettag's left-half management never eats them). */
+void
+winseedtagcontrols(Window *w)
+{
+	Text *t = &w->tag;
+	Rune *ins;
+	int ni;
+	uint nc, bar = (uint)-1, i;
+
+	wincommit(w, t);
+	nc = t->file->b.nc;
+	for(i = 0; i < nc; i++){
+		Rune r;
+
+		bufread(&t->file->b, i, &r, 1);
+		if(r == '|'){
+			bar = i;
+			break;
+		}
+	}
+	if(bar == (uint)-1){
+		Rune rbar[3] = { ' ', '|', ' ' };
+
+		textinsert(t, nc, rbar, 3, TRUE);
+		bar = nc + 1;
+		nc += 3;
+	}
+	ins = bytetorune(" Hold Send", &ni);
+	textinsert(t, nc, ins, ni, TRUE);
+	free(ins);
+	textscrdraw(t);
+}
 static int
 runeieq(Rune *a, int na, char *b)
 {

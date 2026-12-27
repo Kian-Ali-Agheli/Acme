@@ -1659,6 +1659,73 @@ rpc_bouncemouse(Client *client, Mouse m)
 }
 
 /*
+ * Host-side half of wp_cursor_shape_v1 (foreign-wayland.c forwards
+ * embedded clients' shape requests here): paint the matching SYSTEM
+ * cursor over the window.  Runs on the CALLER's thread, so route the
+ * actual SDL cursor swap through gfxcall like every other SDL touch.
+ *
+ * Buttons guard: while any mouse button is down, Acme owns a drag and
+ * the host cursor stays whatever setcursor chose -- an embed's late
+ * set_shape never wrestles the drag cursor mid-gesture.
+ */
+typedef struct HosCur HosCur;
+struct HosCur { int shape; };
+
+static void
+hostcursorcall(void *v)
+{
+	HosCur *hc = v;
+	static SDL_Cursor *shapes[64];
+	SDL_SystemCursor sys;
+	SDL_Cursor *sc;
+
+	/* shape ids from cursor-shape-v1.xml (default=1, text=9, ...) */
+	switch(hc->shape){
+	case 9:		sys = SDL_SYSTEM_CURSOR_TEXT; break;
+	case 10:	sys = SDL_SYSTEM_CURSOR_CROSSHAIR; break;
+	case 3:		sys = SDL_SYSTEM_CURSOR_WAIT; break;
+	case 13:	sys = SDL_SYSTEM_CURSOR_PROGRESS; break;
+	case 8:		sys = SDL_SYSTEM_CURSOR_POINTER; break;
+	case 24:	sys = SDL_SYSTEM_CURSOR_NWSE_RESIZE; break;
+	case 25:	sys = SDL_SYSTEM_CURSOR_NESW_RESIZE; break;
+	case 15:	sys = SDL_SYSTEM_CURSOR_NS_RESIZE; break;
+	case 16:	sys = SDL_SYSTEM_CURSOR_EW_RESIZE; break;
+	case 44:	sys = SDL_SYSTEM_CURSOR_MOVE; break;
+	case 21:	sys = SDL_SYSTEM_CURSOR_NOT_ALLOWED; break;
+	case 1:		/* default */
+	default:	sys = SDL_SYSTEM_CURSOR_DEFAULT; break;
+	}
+	if(hc->shape < 1 || hc->shape >= 64)
+		return;
+	sc = shapes[hc->shape];
+	if(sc == nil){
+		sc = SDL_CreateSystemCursor(sys);
+		if(sc == nil)
+			return;
+		shapes[hc->shape] = sc;
+	}
+	SDL_SetCursor(sc);
+}
+
+void
+sdl3_host_cursor_shape(int shape)
+{
+	HosCur hc;
+	float bx, by;
+	uint buttons;
+
+	/* Buttons guard lives on the CALLER thread: SDL's button state is
+	 * queryable anywhere, and the pointer-events thread observes the
+	 * press before the client's roundtrip can arrive. */
+	buttons = SDL_GetMouseState(&bx, &by);
+	if(buttons != 0)
+		return;		/* Acme drag active: keep the drag cursor */
+	hc.shape = shape;
+	gfxcall(hostcursorcall, &hc);
+}
+
+
+/*
  * Clipboard support.
  * SDL3 provides simple text clipboard which covers the CLIPBOARD selection.
  * PRIMARY selection (middle-click paste) is not supported by SDL3.

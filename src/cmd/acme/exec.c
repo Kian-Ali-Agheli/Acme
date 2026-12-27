@@ -136,6 +136,8 @@ static Rune LPutall[] = { 'P', 'u', 't', 'a', 'l', 'l', 0 };
 static Rune LRedo[] = { 'R', 'e', 'd', 'o', 0 };
 static Rune LRtl[] = { 'R', 't', 'l', 0 };
 static Rune LSend[] = { 'S', 'e', 'n', 'd', 0 };
+static Rune LHold[] = { 'H', 'o', 'l', 'd', 0 };
+static Rune LUnhold[] = { 'U', 'n', 'h', 'o', 'l', 'd', 0 };
 static Rune LSnarf[] = { 'S', 'n', 'a', 'r', 'f', 0 };
 static Rune LSort[] = { 'S', 'o', 'r', 't', 0 };
 static Rune LTab[] = { 'T', 'a', 'b', 0 };
@@ -209,7 +211,9 @@ Exectab exectab[] = {
 	{ LRedo,		undo,	FALSE,	FALSE,	XXX		},
 	{ LRtl,		rtl,	FALSE,	-1,	XXX		},
 	{ LScroll,	winscroll,	FALSE,	-1,	XXX	},
-	{ LSend,		sendx,	TRUE,	XXX,		XXX		},
+	{ LHold,		winholdtoggle,	FALSE,	XXX,		XXX		},
+	{ LUnhold,		winholdtoggle,	FALSE,	XXX,		XXX		},
+	{ LSend,		winsend,	TRUE,	XXX,		XXX		},
 	{ LSnarf,		cut,		FALSE,	TRUE,	FALSE	},
 	{ LSort,		sort,		FALSE,	XXX,		XXX		},
 	{ LTab,		tab,		FALSE,	XXX,		XXX		},

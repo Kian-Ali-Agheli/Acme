@@ -11,6 +11,7 @@
 #include "appmenu-protocol.h"
 #include "gtk-shell-protocol.h"
 #include "primary-selection-unstable-v1-protocol.h"
+#include "cursor-shape-v1-protocol.h"
 #include "foreign-menu.h"
 #include <xkbcommon/xkbcommon.h>
 #include <SDL3/SDL_scancode.h>
@@ -191,6 +192,8 @@ struct WlSlot
 	WlSurface		*surfaces[8];
 	int			nsurfaces;
 	WlSurface		*grab_surf;	/* popup holding the pointer grab, or NULL */
+	int			cursor_shape;	/* wp_cursor_shape_device_v1_shape */
+	int			cursor_is_shape;	/* 1 = shape overrides set_cursor */
 	ForeignMenu		*menu;
 	int			last_buttons;
 	int			last_x, last_y;
@@ -215,6 +218,9 @@ struct WlSeatRes
 	struct wl_client	*client;
 	struct wl_resource	*res;
 	struct wl_resource	*entered_surf;
+	uint32_t		enter_serial;	/* exact serial of the enter above
+						 * (set_shape validates THIS) */
+	struct wl_resource	*focus_res;	/* surface resource in focus */
 	WlSeatRes		*next;
 };
 
@@ -406,6 +412,9 @@ static void send_kbd_leave(WlSlot *slot);
 static void send_kbd_enter(WlSlot *slot);
 static void send_ptr_leave_surf(WlSlot *slot, WlSurface *surf);
 static void send_selection_to_client(struct wl_client *client);
+void sdl3_host_cursor_shape(int shape);	/* devdraw: apply on the host */
+struct WlSeatRes;
+static void shape_devs_pointer_gone(struct WlSeatRes *pr);
 static void slot_complete_primary(WlSlot *s, const char *data, size_t len);
 static void slot_finish(WlSlot *s, int state, const char *fallback_err);
 static int slot_grace_timer_cb(void *data);
@@ -2931,6 +2940,7 @@ seat_res_destroy(struct wl_resource *res)
 		if((*pp)->res == res){
 			WlSeatRes *rm = *pp;
 			*pp = rm->next;
+			shape_devs_pointer_gone(rm);	/* inert its devices */
 			free(rm);
 			break;
 		}
@@ -3035,6 +3045,157 @@ send_kbd_enter(WlSlot *slot)
 	send_modifiers_to_client(client);
 }
 
+/* ---------- wp_cursor_shape_v1 (nested-compositor side) ----------
+ *
+ * Embedded clients tell us WHICH CURSOR they want over their pane
+ * (text beams in form fields, resize arrows, pointers over buttons)
+ * without shipping pixel cursors.  We validate strictly per spec:
+ *   - shape within [1, 35] (version 1) or [1, 36] (version 2);
+ *   - the serial MUST equal the pointer's latest enter serial;
+ *   - the device goes INERT (no use-after-free) when its wl_pointer
+ *     dies.
+ * Accepted shapes update the slot state and are relayed to devdraw's
+ * host side, which paints the matching system cursor over the pane.
+ */
+typedef struct WlCursorShapeDev WlCursorShapeDev;
+struct WlCursorShapeDev
+{
+	struct wl_resource	*res;
+	WlSeatRes		*ptr;		/* NULL once pointer died: inert */
+	struct WlCursorShapeDev *res_next;	/* registry linkage */
+};
+
+static WlCursorShapeDev	*wl_shape_devs;
+
+static void
+shape_dev_destroy_cb(struct wl_resource *res)
+{
+	WlCursorShapeDev **pp, *d;
+
+	d = (WlCursorShapeDev*)wl_resource_get_user_data(res);
+	for(pp = &wl_shape_devs; *pp != NULL; pp = &(*pp)->res_next)
+		if(*pp == d){
+			*pp = d->res_next;
+			break;
+		}
+	free(d);
+}
+
+static void
+shape_dev_set_shape(struct wl_client *client, struct wl_resource *res,
+	uint32_t serial, uint32_t shape)
+{
+	WlCursorShapeDev *d = (WlCursorShapeDev*)wl_resource_get_user_data(res);
+	uint32_t ver = wl_resource_get_version(res);
+	uint32_t max_shape = (ver >= 2) ? 36 : 35;
+	WlSeatRes *pr;
+	WlSurface *focus;
+	WlSlot *slot;
+
+	(void)client;
+	if(shape < WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT
+	|| shape > max_shape){
+		wl_resource_post_error(res,
+			WP_CURSOR_SHAPE_DEVICE_V1_ERROR_INVALID_SHAPE,
+			"invalid cursor shape %u", shape);
+		return;
+	}
+	if(d == NULL || d->ptr == NULL)
+		return;		/* wl_pointer destroyed: inert device */
+	pr = d->ptr;
+
+	/* Spec: apply only while the client holds pointer focus AND the
+	 * serial matches the latest enter.  Comparing against anything
+	 * broader (button/keyboard serials) admits stale overrides. */
+	if(pr->focus_res == NULL || serial != pr->enter_serial)
+		return;
+	focus = (WlSurface*)wl_resource_get_user_data(pr->focus_res);
+	if(focus == NULL || focus->slot == NULL)
+		return;
+	slot = focus->slot;
+
+	slot->cursor_shape = (int)shape;
+	slot->cursor_is_shape = 1;
+	sdl3_host_cursor_shape((int)shape);
+}
+
+static void
+shape_dev_release(struct wl_client *client, struct wl_resource *res)
+{ (void)client; wl_resource_destroy(res); }
+
+static const struct wp_cursor_shape_device_v1_interface shape_dev_impl = {
+	shape_dev_release,	/* destroy */
+	shape_dev_set_shape
+};
+
+static void
+shape_mgr_destroy(struct wl_client *client, struct wl_resource *res)
+{ (void)client; wl_resource_destroy(res); }
+
+static void
+shape_mgr_get_pointer(struct wl_client *client, struct wl_resource *res,
+	uint32_t id, struct wl_resource *pointer_res)
+{
+	WlCursorShapeDev *d;
+	struct wl_resource *dres;
+
+	d = (WlCursorShapeDev*)calloc(1, sizeof *d);
+	if(d == NULL){
+		wl_client_post_no_memory(client);
+		return;
+	}
+	dres = wl_resource_create(client,
+		&wp_cursor_shape_device_v1_interface,
+		wl_resource_get_version(res), id);
+	if(dres == NULL){
+		free(d);
+		wl_client_post_no_memory(client);
+		return;
+	}
+	d->res = dres;
+	d->ptr = (WlSeatRes*)wl_resource_get_user_data(pointer_res);
+	/* device heads the flat list; pointer death sweeps it (inert) */
+	d->res_next = wl_shape_devs;
+	wl_shape_devs = d;
+	wl_resource_set_implementation(dres, &shape_dev_impl, d,
+		shape_dev_destroy_cb);
+}
+
+static const struct wp_cursor_shape_manager_v1_interface shape_mgr_impl = {
+	shape_mgr_destroy,
+	shape_mgr_get_pointer
+};
+
+static void
+cursor_shape_mgr_bind(struct wl_client *client, void *data,
+	uint32_t version, uint32_t id)
+{
+	struct wl_resource *res;
+
+	(void)data;
+	if(version > 2)
+		version = 2;
+	res = wl_resource_create(client,
+		&wp_cursor_shape_manager_v1_interface, version, id);
+	if(res == NULL){
+		wl_client_post_no_memory(client);
+		return;
+	}
+	wl_resource_set_implementation(res, &shape_mgr_impl, NULL, NULL);
+}
+
+/* wl_seat pointer-node destruction: every shape device bound to it
+ * becomes inert per spec (rather than dereferencing freed memory). */
+static void
+shape_devs_pointer_gone(WlSeatRes *pr)
+{
+	WlCursorShapeDev *d;
+
+	for(d = wl_shape_devs; d != NULL; d = d->res_next)
+		if(d->ptr == pr)
+			d->ptr = NULL;
+}
+
 static void
 send_ptr_leave_res(WlSeatRes *pr)
 {
@@ -3045,6 +3206,11 @@ send_ptr_leave_res(WlSeatRes *pr)
 			(void*)pr->client, (void*)pr->entered_surf);
 	wl_pointer_send_leave(pr->res, wl_display_next_serial(wl_dpy), pr->entered_surf);
 	pr->entered_surf = NULL;
+	pr->focus_res = NULL;
+	pr->enter_serial = 0;
+	/* Pointer left every surface of this client: back to the default
+	 * so Acme chrome/text never keeps an embed's caret shape. */
+	sdl3_host_cursor_shape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
 	if(wl_resource_get_version(pr->res) >= WL_POINTER_FRAME_SINCE_VERSION)
 		wl_pointer_send_frame(pr->res);
 }
@@ -3121,8 +3287,14 @@ ensure_ptr_enter_res(WlSeatRes *pr, struct wl_resource *surf_res, int x, int y)
 	if(wl_debug)
 		fprintf(stderr, "foreign-wl: ptr enter cl=%p surf=%p at=(%d,%d)\n",
 			(void*)pr->client, (void*)surf_res, x, y);
-	wl_pointer_send_enter(pr->res, wl_display_next_serial(wl_dpy), surf_res,
-		wl_fixed_from_int(x), wl_fixed_from_int(y));
+	{
+		uint32_t ser = wl_display_next_serial(wl_dpy);
+
+		wl_pointer_send_enter(pr->res, ser, surf_res,
+			wl_fixed_from_int(x), wl_fixed_from_int(y));
+		pr->enter_serial = ser;
+		pr->focus_res = surf_res;
+	}
 	pr->entered_surf = surf_res;
 	if(wl_resource_get_version(pr->res) >= WL_POINTER_FRAME_SINCE_VERSION)
 		wl_pointer_send_frame(pr->res);
@@ -6546,6 +6718,12 @@ static void
 ptr_set_cursor(struct wl_client *c, struct wl_resource *r,
 	uint32_t ser, struct wl_resource *s, int32_t hx, int32_t hy)
 {
+	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(s);
+
+	/* Clients MAY mix set_cursor and set_shape.  A set_cursor(NULL)
+	 * is a HIDE and must not be stomped by our shape override. */
+	if(surf != NULL && surf->slot != NULL)
+		surf->slot->cursor_is_shape = 0;
 	(void)c; (void)r; (void)ser;
 	/* Rate-limit: surface changes plus every 64th sample.  GTK emits
 	 * set_cursor as a REACTION to enter/motion -- it is the cheapest
@@ -6682,6 +6860,7 @@ static const struct wl_seat_interface seat_impl = {
 	seat_get_touch,
 	seat_release
 };
+
 
 static void
 bind_seat(struct wl_client *client, void *data, uint32_t version, uint32_t id)
@@ -7929,6 +8108,8 @@ wl_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 	wl_global_create(wl_dpy, &zwp_primary_selection_device_manager_v1_interface,
 		1, NULL, bind_primary_selection_mgr);
 	wl_global_create(wl_dpy, &wl_seat_interface, ACME_WL_SEAT_VER, NULL, bind_seat);
+	wl_global_create(wl_dpy, &wp_cursor_shape_manager_v1_interface, 2,
+		NULL, cursor_shape_mgr_bind);
 	foreign_menu_init(notify_acme);
 	wl_global_create(wl_dpy, &org_kde_kwin_appmenu_manager_interface, 2, NULL, bind_appmenu_mgr);
 	wl_global_create(wl_dpy, &gtk_shell1_interface, 4, NULL, bind_gtk_shell);
