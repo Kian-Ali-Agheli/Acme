@@ -717,15 +717,18 @@ foreignhover(Text *t, Mouse m)
 		return;
 
 	/*
-	 * X11-class backends (pointer == nil): pulling X focus back to the
-	 * host whenever the pointer rests on an Acme-owned tag makes typing
-	 * go to that tag even while an embedded app holds X focus.
+	 * ALL backends: hovering any Acme-owned tag (column/row/window tag)
+	 * hands keyboard focus back to Acme so typing always lands in the
+	 * tag under the pointer.  For X11-class backends this moves the X
+	 * focus; for Wayland it sends wl_keyboard.leave and disables the
+	 * key intercept.  The embedded app regains focus when the pointer
+	 * returns to its body.
 	 */
-	if(active_be->pointer == nil){
-		if(t != nil && t->what == Tag && t->w != nil
-		&& t->w->kind == WBForeign)
-			foreignunfocus();
-		return;
+	if(t != nil && t->what == Tag && t->w != nil
+	&& t->w->kind == WBForeign){
+		foreignunfocus();
+		if(active_be->pointer == nil)
+			return;
 	}
 	w = (t != nil && t->w != nil && t->w->kind == WBForeign && t->what == Body)
 		? t->w : nil;
