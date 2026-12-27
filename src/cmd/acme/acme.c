@@ -684,7 +684,7 @@ mousethread(void *v)
 	Plumbmsg *pm;
 	Mouse m;
 	char *act;
-	int acmedbg, mt_lb;
+	int acmedbg, mt_lb, mt_ub;
 	enum { MResize, MMouse, MPlumb, MWarnings, MPtyout, NMALT };
 	enum { Shift = 5 };
 	static Alt alts[NMALT+1];
@@ -855,8 +855,20 @@ mousethread(void *v)
 				goto Continue;
 			}
 			if(m.buttons){
-				if(w == nil || w->kind != WBForeign || t->what != Body)
-					foreignunfocus();
+				/* Unfocus once per button-down, not per motion
+				 * tick: XSetInputFocus every tick during a drag
+				 * (or right after launching an embed) floods the
+				 * server and races the child's own focus
+				 * assignment. */
+				if(mt_ub == 0){
+					if(w == nil || w->kind != WBForeign || t->what != Body)
+						foreignunfocus();
+					mt_ub = 1;
+				}
+			}else{
+				mt_ub = 0;
+			}
+			if(m.buttons){
 				if(w)
 					winlock(w, 'M');
 				if(w != nil && w->kind == WBGraphic && t->what == Body){

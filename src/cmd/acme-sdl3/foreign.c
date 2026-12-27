@@ -724,11 +724,21 @@ foreignhover(Text *t, Mouse m)
 	 * key intercept.  The embedded app regains focus when the pointer
 	 * returns to its body.
 	 */
+	static Text *last_tag_hover;
+
 	if(t != nil && t->what == Tag && t->w != nil
 	&& t->w->kind == WBForeign){
-		foreignunfocus();
+		/* Edge-trigger: unfocus once on entering the tag, not per
+		 * motion tick (a focus flood during child startup races the
+		 * embed adoption and can disturb WM focus assignment). */
+		if(last_tag_hover != t){
+			last_tag_hover = t;
+			foreignunfocus();
+		}
 		if(active_be->pointer == nil)
 			return;
+	}else{
+		last_tag_hover = nil;
 	}
 	w = (t != nil && t->w != nil && t->w->kind == WBForeign && t->what == Body)
 		? t->w : nil;

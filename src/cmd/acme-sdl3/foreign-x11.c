@@ -840,6 +840,12 @@ attach_child_locked(X11Slot *s, Window child, int do_reparent)
  */
 static Window	x11_focus_child;
 
+static int
+window_ids_equal(Window a, Window b)
+{
+	return a != None && b != None && a == b;
+}
+
 static void
 focus_slot_locked(X11Slot *s)
 {
@@ -3225,6 +3231,9 @@ x11_destroy(void *handle, int killproc)
 	}
 	if(x11_prim_slot == s)
 		x11_prim_slot = NULL;
+	if(x11_focus_child != None && s->child != None
+	&& window_ids_equal(x11_focus_child, s->child))
+		x11_focus_child = None;
 	/* Unlink from the adoption pending queue if still queued */
 	if(x11_pending_head == s){
 		x11_pending_head = s->pending_next;
