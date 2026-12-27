@@ -144,6 +144,7 @@ struct WlSurface
 	int			cached_dmg_full;
 	WlFrameCb		*cached_frame_cbs;
 	int			cached_input_set;
+	int			cached_input_dirty;	/* pending input-state differs from applied */
 	WlRegionOp		*cached_input_ops;
 	int			n_cached_input_ops;
 	WlSlot			*slot;
@@ -255,10 +256,26 @@ static struct wl_event_source	*wl_frame_timer;
 static int			wl_timer_armed;
 volatile const char	*wl_now_in;	/* diagnostic breadcrumb: set by WL_ENTER */
 static unsigned long long wl_now_in_ms;
-static volatile uint32_t wl_last_done_send_ms;	/* last frame-done outbound */
-static volatile uint32_t wl_last_input_ms;	/* last inbound ptr/key forward */
+/* Written on the loop thread, read on the watchdog: relaxed atomics
+ * so neither tearing nor optimizer staleness lurks here. */
+static uint32_t wl_last_done_send_ms;	/* last frame-done outbound */
+static uint32_t wl_last_input_ms;	/* last inbound ptr/key forward */
+
+static inline uint32_t
+atomic_get_u32(uint32_t *p)
+{
+	return __atomic_load_n(p, __ATOMIC_RELAXED);
+}
+
+static inline void
+atomic_set_u32(uint32_t *p, uint32_t v)
+{
+	__atomic_store_n(p, v, __ATOMIC_RELAXED);
+}
 #define WL_ENTER(name)	do{ wl_now_in = (name); }while(0)
 #define WL_LEAVE()	do{ wl_now_in = NULL; }while(0)
+
+static void wl_teardown_display(void);
 
 static unsigned long long	wl_stat_commits, wl_stat_composites, wl_stat_shmcopies,
 				wl_stat_axis, wl_stat_ptrs, wl_cached_cbs_retired,
@@ -267,7 +284,7 @@ static unsigned long long	wl_stat_commits, wl_stat_composites, wl_stat_shmcopies
 static char			wl_sock_name[64];
 static int			wl_started;
 static int			wl_debug;
-static int			wl_running = 1;
+static int			wl_running = 1;	/* __atomic_* cross-thread */
 static int			wl_shutting_down;
 
 static int			cmd_pipe[2] = { -1, -1 };
@@ -389,6 +406,7 @@ static void send_kbd_leave(WlSlot *slot);
 static void send_kbd_enter(WlSlot *slot);
 static void send_ptr_leave_surf(WlSlot *slot, WlSurface *surf);
 static void send_selection_to_client(struct wl_client *client);
+static void slot_complete_primary(WlSlot *s, const char *data, size_t len);
 static void slot_finish(WlSlot *s, int state, const char *fallback_err);
 static int slot_grace_timer_cb(void *data);
 static int pgrp_is_alive(pid_t pgid);
@@ -543,6 +561,11 @@ reset_child_signals(void)
 	signal(SIGHUP, SIG_DFL);
 }
 
+/* Grow the env vector; on realloc failure the OLD capacity stays
+ * authoritative (never double-advance), and dup() failures shrink the
+ * vector to what actually exists so envp is always a valid NULL-
+ * terminated array -- build_child_env()'s contract with every caller
+ * and with free_child_env(). */
 static char**
 build_child_env(const char *const *set_kv, const char *const *unset_k)
 {
@@ -575,25 +598,41 @@ build_child_env(const char *const *set_kv, const char *const *unset_k)
 			if(skip)
 				continue;
 			if(n + 2 >= cap){
-				cap *= 2;
-				char **ne = (char**)realloc(envp, cap * sizeof(char*));
+				size_t ncap = cap * 2;
+				char **ne = (char**)realloc(envp, ncap * sizeof(char*));
+
 				if(ne == NULL)
-					break;
+					break;	/* cap unchanged; keep old envp */
 				envp = ne;
+				cap = ncap;
 			}
-			envp[n++] = strdup(e);
+			{
+				char *dupe = strdup(e);
+
+				if(dupe == NULL)
+					break;
+				envp[n++] = dupe;
+			}
 		}
 	}
 
 	for(j = 0; set_kv != NULL && set_kv[j] != NULL; j++){
 		if(n + 2 >= cap){
-			cap *= 2;
-			char **ne = (char**)realloc(envp, cap * sizeof(char*));
+			size_t ncap = cap * 2;
+			char **ne = (char**)realloc(envp, ncap * sizeof(char*));
+
 			if(ne == NULL)
 				break;
 			envp = ne;
+			cap = ncap;
 		}
-		envp[n++] = strdup(set_kv[j]);
+		{
+			char *dupe = strdup(set_kv[j]);
+
+			if(dupe == NULL)
+				break;
+			envp[n++] = dupe;
+		}
 	}
 	envp[n] = NULL;
 	return envp;
@@ -792,10 +831,13 @@ spawn_monitored_sh(const char *cmd, const char *dir, char *const envp[],
 
 	set_nonblock_cloexec(st_pipe[0]);
 	set_nonblock_cloexec(err_pipe[0]);
-	*out_pid = gpid;
+	*out_pid = gpid;		/* the APP pid (status reporting) */
 	*out_status_fd = st_pipe[0];
 	*out_err_fd = err_pipe[0];
-	return 0;
+	/* RETURN THE MONITOR (mid): it is the process-group leader created
+	 * by setpgid(0,0), so callers derive pgid == return value.  Reading
+	 * getpgid(grand) from the parent races fast-exiting commands. */
+	return mid;
 }
 
 static void
@@ -831,6 +873,9 @@ slot_unref(WlSlot *s)
 	pthread_cond_destroy(&s->prim_cond);
 	free(s->prim_buf);
 	free(s->pixels);
+#ifdef HAVE_X11
+	free(s->last_menu_sig);		/* menu registry signature heap */
+#endif
 	free(s->cmd);
 	free(s->dir);
 	free(s->title);
@@ -1732,33 +1777,6 @@ xwl_clip_handle_incr(Display *dpy, XwlClip *xc)
 
 /* ---------- On-demand XA_PRIMARY read (middle-click style paste) ---------- */
 
-static void
-slot_complete_primary(WlSlot *s, const char *data, size_t len)
-{
-	char *copy = NULL;
-
-	if(data != NULL && len > 0){
-		if(len > ACME_CLIP_MAX)
-			len = ACME_CLIP_MAX;
-		copy = (char*)malloc(len + 1);
-		if(copy != NULL){
-			memcpy(copy, data, len);
-			copy[len] = '\0';
-		}else{
-			len = 0;
-		}
-	}else{
-		len = 0;
-	}
-
-	pthread_mutex_lock(&s->prim_mu);
-	free(s->prim_buf);
-	s->prim_buf = copy;
-	s->prim_len = len;
-	s->prim_done_id = s->prim_req_id;
-	pthread_cond_broadcast(&s->prim_cond);
-	pthread_mutex_unlock(&s->prim_mu);
-}
 
 static void
 xwl_prim_begin_fetch(Display *dpy, WlSlot *s, XwlClip *xc, Atom target)
@@ -1864,6 +1882,40 @@ xwl_prim_handle_incr(Display *dpy, WlSlot *s, XwlClip *xc)
 		XFree(data);
 }
 #endif
+/* ---------- On-demand XA_PRIMARY read (middle-click style paste) ----------
+ *
+ * Lives OUTSIDE #ifdef HAVE_X11: xwl_slot_thread's cleanup path,
+ * prim_read_cb and CMD_GET_PRIMARY call it in pure-Wayland builds too
+ * (there it just completes the waiter with an empty payload). */
+
+static void
+slot_complete_primary(WlSlot *s, const char *data, size_t len)
+{
+	char *copy = NULL;
+
+	if(data != NULL && len > 0){
+		if(len > ACME_CLIP_MAX)
+			len = ACME_CLIP_MAX;
+		copy = (char*)malloc(len + 1);
+		if(copy != NULL){
+			memcpy(copy, data, len);
+			copy[len] = '\0';
+		}else{
+			len = 0;
+		}
+	}else{
+		len = 0;
+	}
+
+	pthread_mutex_lock(&s->prim_mu);
+	free(s->prim_buf);
+	s->prim_buf = copy;
+	s->prim_len = len;
+	s->prim_done_id = s->prim_req_id;
+	pthread_cond_broadcast(&s->prim_cond);
+	pthread_mutex_unlock(&s->prim_mu);
+}
+
 
 static void
 reap_pid(pid_t pid, int send_sig, int pgrp)
@@ -1881,7 +1933,14 @@ reap_pid(pid_t pid, int send_sig, int pgrp)
 	}
 	if(send_sig){
 		kill(pgrp ? -pid : pid, SIGKILL);
-		waitpid(pid, NULL, WNOHANG);
+		/* SIGKILL delivery is asynchronous: a single WNOHANG shot
+		 * right after can still miss the kernel finishing the kill
+		 * and strand a zombie.  Sweep up to 200ms. */
+		for(i = 0; i < 10; i++){
+			if(waitpid(pid, NULL, WNOHANG) != 0)
+				return;
+			usleep(20000);
+		}
 	}
 }
 
@@ -1965,6 +2024,7 @@ xwl_slot_thread(void *arg)
 	volatile pid_t xwl_pid = -1, app_pid = -1;
 	volatile int app_st_fd = -1, app_err_fd = -1;
 	int init_w, init_h, stop_fd;
+	pid_t mon_pgid = -1;
 	char xwl_bin[256], geom[32], fdstr[16], dispbuf[64], dispname[32], wlenv[96];
 	char **xwl_envp = NULL, **app_envp = NULL;
 	size_t dpos = 0;
@@ -1976,8 +2036,8 @@ xwl_slot_thread(void *arg)
 	Window xroot = None;
 	Atom atom_wm_proto = None, atom_wm_del = None;
 	X11MenuAtoms matoms;
-	XwlClip xclip;
-	int xclip_inited = 0;
+	XwlClip xclip;			/* _ASM volatile: modified between sigsetjmp/siglongjmp */
+	int volatile xclip_inited = 0;
 	int root_w = 640, root_h = 480;
 	Window managed[32];
 	int nmanaged = 0, ever_mapped = 0;
@@ -2174,7 +2234,7 @@ xwl_slot_thread(void *arg)
 		char dpyenv[64];
 		const char *set_kv[8];
 		const char *unset_k[] = { "WAYLAND_DISPLAY", "WAYLAND_SOCKET", NULL };
-		pid_t pid_out = -1;
+		pid_t pid_out = -1, mon_pid = -1;
 		int st_fd = -1, er_fd = -1;
 
 		snprintf(dpyenv, sizeof dpyenv, "DISPLAY=%s", dispname);
@@ -2187,8 +2247,9 @@ xwl_slot_thread(void *arg)
 		set_kv[6] = "UBUNTU_MENUPROXY=1";
 		set_kv[7] = NULL;
 		app_envp = build_child_env(set_kv, unset_k);
-		if(app_envp != NULL && spawn_monitored_sh(s->cmd ? s->cmd : "", s->dir,
-			app_envp, &pid_out, &st_fd, &er_fd) == 0){
+		if(app_envp != NULL && (mon_pid = spawn_monitored_sh(s->cmd ? s->cmd : "", s->dir,
+			app_envp, &pid_out, &st_fd, &er_fd)) > 0){
+			mon_pgid = mon_pid;
 			app_pid = pid_out;
 			app_st_fd = st_fd;
 			app_err_fd = er_fd;
@@ -2202,7 +2263,10 @@ xwl_slot_thread(void *arg)
 
 	pthread_mutex_lock(&slot_mu);
 	s->pid = app_pid;
-	s->pgid = (app_pid > 0) ? getpgid(app_pid) : 0;
+	/* pgid == monitor's pid (group leader from setpgid(0,0)); NEVER
+	 * getpgid(app_pid), which races fast exits and is a grandchild
+	 * anyway -- kill(-pgid, ...) is meaningless against it. */
+	s->pgid = (mon_pgid > 0) ? mon_pgid : 0;
 	pthread_mutex_unlock(&slot_mu);
 
 #ifdef HAVE_X11
@@ -2511,7 +2575,12 @@ xwl_slot_thread(void *arg)
 		}
 
 		if(x_alive && xdpy != NULL){
-			if(!s->xwl_killproc && nmanaged > 0){
+			int kproc;
+
+			pthread_mutex_lock(&slot_mu);
+			kproc = s->xwl_killproc;
+			pthread_mutex_unlock(&slot_mu);
+			if(!kproc && nmanaged > 0){
 				int i;
 				for(i = 0; i < nmanaged; i++)
 					xwl_send_wm_delete(xdpy, atom_wm_proto, atom_wm_del, managed[i]);
@@ -2525,14 +2594,38 @@ xwl_slot_thread(void *arg)
 #endif
 
 xwl_cleanup:
+	/*
+	 * Arrival paths reach here BEFORE the app launched (sigsetjmp
+	 * XIOError, XOpenDisplay exhaustion, launch failure) or AFTER a
+	 * normal serving life.  Distinguish them: if the app never got a
+	 * status handshake (app_st_fd still open) and nothing was ever
+	 * mapped, this is a SETUP FAILURE -> exit_state -1, not a clean 1.
+	 */
+	{
+		int setup_failed;
+
+#ifdef HAVE_X11
+		setup_failed = (app_st_fd >= 0 && !ever_mapped && !app_exited_ok);
+#else
+		/* Without the X11 WM layer the app is spawned but no handler
+		 * runs: status fd still open == the handshake never came. */
+		setup_failed = (app_st_fd >= 0);
+#endif
+		if(setup_failed && !__atomic_load_n(&s->destroying, __ATOMIC_ACQUIRE))
+			slot_finish(s, -1, "Xwayland display setup failed");
+	}
+
 	/* 1. Wake any thread blocked in wl_get_selection() */
 	slot_complete_primary(s, NULL, 0);
 
 	/* 2. Terminate the embedded app (entire process group) with SIGKILL
-	 *    fallback while Xwayland and wl_loop still service events */
-	if(app_pid > 0){
-		reap_pg_bounded(app_pid, 300);
-		app_pid = -1;
+	 *    fallback while Xwayland and wl_loop still service events.
+	 *    Group-id is the MONITOR, not the app pid (a grandchild:
+	 *    kill(-app_pid,...) hit a nonexistent pgrp and waitpid returned
+	 *    ECHILD instantly). */
+	if(mon_pgid > 0){
+		reap_pg_bounded(mon_pgid, 300);
+		mon_pgid = -1;
 	}
 
 #ifdef HAVE_X11
@@ -2541,13 +2634,22 @@ xwl_cleanup:
 		xwl_clip_free(&xclip);
 
 	/* 3. Only XCloseDisplay if Xwayland is alive and wl_loop is running;
-	 *    otherwise it either blocks forever or triggers fatal XIOError */
+	 *    otherwise it either blocks forever or triggers fatal XIOError.
+	 *    NOTE the ORDER: xwl_io_armed must remain 1 THROUGH
+	 *    XCloseDisplay so a dying Xwayland mid-close longjmps back
+	 *    here (returning 1 from the IO error handler lets libXlib
+	 *    unwind instead of calling exit(1)); disarm only afterwards. */
 	if(xdpy != NULL){
 		int xwl_alive = (xwl_pid > 0 && waitpid(xwl_pid, NULL, WNOHANG) == 0);
-		if(xwl_alive && !__atomic_load_n(&wl_shutting_down, __ATOMIC_ACQUIRE))
-			XCloseDisplay(xdpy);
-		else
-			close(ConnectionNumber(xdpy));
+
+		if(sigsetjmp(xwl_io_jmp, 0) == 0){
+			xwl_io_armed = 1;
+			if(xwl_alive && !__atomic_load_n(&wl_shutting_down, __ATOMIC_ACQUIRE))
+				XCloseDisplay(xdpy);
+			else
+				close(ConnectionNumber(xdpy));
+		}
+		xwl_io_armed = 0;
 		xdpy = NULL;
 	}
 #endif
@@ -2564,9 +2666,14 @@ xwl_cleanup:
 		slot_drain_err_fd(s, app_err_fd);
 		close(app_err_fd);
 	}
+	pthread_mutex_lock(&slot_mu);
 	s->xwl_active = 0;
+	s->xwl_killproc = 0;
+	pthread_mutex_unlock(&slot_mu);
 	/* Guarantee the slot never orphans with exit_state == 0 on an
-	 * abnormal exit (XIOError, Xwayland crash, XOpenDisplay failure). */
+	 * abnormal exit (XIOError, Xwayland crash, XOpenDisplay failure);
+	 * slot_finish() itself only fills exit_state==0, so a setup
+	 * failure recorded above survives this call. */
 	if(!__atomic_load_n(&s->destroying, __ATOMIC_ACQUIRE))
 		slot_finish(s, 1, NULL);
 	slot_unref(s);
@@ -2576,7 +2683,12 @@ xwl_cleanup:
 static void
 start_xwayland_for_slot(WlSlot *s)
 {
-	if(s == NULL || __atomic_load_n(&s->destroying, __ATOMIC_ACQUIRE) || s->xwl_active)
+	int xactive;
+
+	pthread_mutex_lock(&slot_mu);
+	xactive = s->xwl_active;
+	pthread_mutex_unlock(&slot_mu);
+	if(s == NULL || __atomic_load_n(&s->destroying, __ATOMIC_ACQUIRE) || xactive)
 		return;
 	if(pipe(s->xwl_stop_pipe) < 0){
 		s->xwl_stop_pipe[0] = s->xwl_stop_pipe[1] = -1;
@@ -2585,7 +2697,9 @@ start_xwayland_for_slot(WlSlot *s)
 	set_nonblock_cloexec(s->xwl_stop_pipe[0]);
 	set_nonblock_cloexec(s->xwl_stop_pipe[1]);
 
+	pthread_mutex_lock(&slot_mu);
 	s->xwl_active = 1;
+	pthread_mutex_unlock(&slot_mu);
 	s->xwl_tried = 1;
 	slot_ref(s);
 	if(spawn_masked_thread(xwl_slot_thread, s) != 0){
@@ -2699,9 +2813,6 @@ slot_status_cb(int fd, uint32_t mask, void *data)
 		pthread_mutex_unlock(&slot_mu);
 		return 0;
 	}
-
-	if(slot_top_surface(s) != NULL)
-		return 0;
 
 	if(s->ever_mapped){
 		/* Process exited or was killed after mapping a window:
@@ -2990,7 +3101,14 @@ send_ptr_leave_surf(WlSlot *slot, WlSurface *surf)
 static void
 send_ptr_leave(WlSlot *slot)
 {
-	send_ptr_leave_surf(slot, slot_top_surface(slot));
+	int i;
+
+	/* Pointer state is PER-SURFACE: a popup stacked at surfaces[1]
+	 * doesn't stop the base (surfaces[0]) having received enter().
+	 * Leaving only the top strand the base in 'entered' state and the
+	 * client believes the pointer still hovers it (ghost hover). */
+	for(i = slot->nsurfaces - 1; i >= 0; i--)
+		send_ptr_leave_surf(slot, slot->surfaces[i]);
 }
 
 static void
@@ -3051,7 +3169,7 @@ frame_timer_cb(void *data)
 
 	(void)data;
 	wl_timer_armed = 0;
-	wl_last_done_send_ms = t;
+	atomic_set_u32(&wl_last_done_send_ms, t);
 	for(s = wl_surfaces; s != NULL; s = s->next){
 		WlFrameCb *cb = s->frame_cbs;
 		s->frame_cbs = NULL;
@@ -3077,7 +3195,9 @@ frame_timer_cb(void *data)
 		acc = 0;
 		last_log = t;
 	}
-	return 1;	/* re-arm */
+	return 0;	/* one-shot; wl_event_loop_add_timer does NOT
+			 * re-arm on nonzero return -- arm_frame_timer()
+			 * re-updates the timerfd when new frame_cbs land */
 }
 
 static void
@@ -3140,7 +3260,8 @@ paint_timer_cb(void *data)
 			n++;
 		}
 	}
-	return n > 0;	/* keep ticking while backlog remains */
+	return 0;	/* one-shot: nonzero return does NOT re-arm;
+			 * next slot_request_paint() re-updates the timer */
 }
 
 /* ---------- wl_region ---------- */
@@ -3387,6 +3508,13 @@ subsurface_destroy_cb(struct wl_resource *res)
 		return;
 	root = surface_root(surf);
 	surf->subsurface_res = NULL;
+	/* Break back-links from OTHER surfaces into us: popup_parent (used
+	 * by surface_commit's push-on-map and xdgp_grab) and the various
+	 * pending siblings otherwise dangle once our WlSurface is freed. */
+	for(WlSurface *it = wl_surfaces; it != NULL; it = it->next){
+		if(it->popup_parent == surf)
+			it->popup_parent = NULL;
+	}
 	sub_detach_from_parent(surf);
 	if(surf->cached_buf != NULL){
 		struct wl_resource *old = surf->cached_buf;
@@ -3400,6 +3528,7 @@ subsurface_destroy_cb(struct wl_resource *res)
 	surf->cached_input_ops = NULL;
 	surf->n_cached_input_ops = 0;
 	surf->cached_input_set = 0;
+	surf->cached_input_dirty = 0;
 	if(root != NULL && root != surf && root->slot != NULL
 	&& root == slot_top_surface(root->slot))
 		composite_slot(root->slot, root);
@@ -3603,11 +3732,14 @@ static void
 publish_surface_to_slot(WlSlot *slot, WlSurface *surf,
 	int x0, int y0, int x1, int y1, int full)
 {
-	int w = surf->pix_w, h = surf->pix_h, need, resized, y;
+	int w = surf->pix_w, h = surf->pix_h, resized, y;
+	size_t need;
 
 	if(slot == NULL || surf->pixels == NULL || w <= 0 || h <= 0)
 		return;
-	need = w * h * 4;
+	if((int64_t)w * h > (int64_t)(ACME_CLIP_MAX / 4 + 1024 * 1024))
+		return;		/* absurd dimensions: client misbehaving */
+	need = (size_t)w * h * 4;
 	pthread_mutex_lock(&slot->pix_mu);
 	resized = (slot->pixels == NULL || slot->pix_w != w || slot->pix_h != h);
 	if(need > slot->pix_cap){
@@ -3724,6 +3856,20 @@ composite_surface_rec(uint32_t *dst, int cw, int ch, WlSurface *surf, int ox, in
 		composite_surface_rec(dst, cw, ch, c, ox + c->sub_x * sc, oy + c->sub_y * sc);
 }
 
+/* Scale a client-supplied geometry dimension, saturating instead of
+ * overflowing int (malicious client: INT32_MAX dims x scale 4). */
+static int
+geom_dim_clamp(int dim, int sc)
+{
+	int64_t v = (int64_t)dim * (sc > 0 ? sc : 1);
+
+	if(v < 0)
+		return 0;
+	if(v > ACME_CLIP_MAX / 4 + 1024 * 1024)
+		return ACME_CLIP_MAX / 4 + 1024 * 1024;
+	return (int)v;
+}
+
 static int
 surface_needs_composite(WlSurface *root)
 {
@@ -3731,13 +3877,17 @@ surface_needs_composite(WlSurface *root)
 
 	if(root == NULL)
 		return 0;
+	/* A POPUP stacked above means the slot image is root + overlay:
+	 * publishing only the root buffer would blank the popup. */
+	if(root->slot != NULL && root->slot->nsurfaces > 1)
+		return 1;
 	if(root->sub_below != NULL || root->sub_above != NULL || root->pix_has_alpha)
 		return 1;
 	if(root->geom_set){
 		sc = root->scale > 0 ? root->scale : 1;
 		if(root->geom_x != 0 || root->geom_y != 0
-		|| root->geom_w * sc != root->pix_w
-		|| root->geom_h * sc != root->pix_h)
+		|| geom_dim_clamp(root->geom_w, sc) != root->pix_w
+		|| geom_dim_clamp(root->geom_h, sc) != root->pix_h)
 			return 1;
 	}
 	return 0;
@@ -3888,8 +4038,8 @@ composite_slot(WlSlot *slot, WlSurface *root)
 		? slot->surfaces[0] : root;
 	sc = base->scale > 0 ? base->scale : 1;
 	if(base->geom_set && base->geom_w > 0 && base->geom_h > 0){
-		cw = base->geom_w * sc;
-		ch = base->geom_h * sc;
+		cw = geom_dim_clamp(base->geom_w, sc);
+		ch = geom_dim_clamp(base->geom_h, sc);
 	}else{
 		cw = base->pix_w;
 		ch = base->pix_h;
@@ -3903,7 +4053,9 @@ composite_slot(WlSlot *slot, WlSurface *root)
 	}
 	if(cw <= 0 || ch <= 0)
 		return;
-	need = cw * ch * 4;
+	if((int64_t)cw * ch > (int64_t)(ACME_CLIP_MAX / 4 + 1024 * 1024))
+		return;		/* absurd dimensions: client misbehaving */
+	need = (size_t)cw * ch * 4;
 	pthread_mutex_lock(&slot->pix_mu);
 	if(need > slot->pix_cap){
 		unsigned char *nb = (unsigned char*)realloc(slot->pixels, (size_t)need);
@@ -3976,7 +4128,8 @@ copy_shm_to_surface(WlSurface *surf, struct wl_shm_buffer *shm,
 	int dx0, int dy0, int dx1, int dy1, int full,
 	int *out_resized, int *out_x0, int *out_y0, int *out_x1, int *out_y1)
 {
-	int w, h, stride, y, need, resized;
+	int w, h, stride, y, resized;
+	size_t need;
 	int rx0, ry0, rx1, ry1;
 	int minx, miny, maxx, maxy;
 	uint32_t fmt;
@@ -3989,22 +4142,31 @@ copy_shm_to_surface(WlSurface *surf, struct wl_shm_buffer *shm,
 	h = wl_shm_buffer_get_height(shm);
 	stride = wl_shm_buffer_get_stride(shm);
 	fmt = wl_shm_buffer_get_format(shm);
-	if(w <= 0 || h <= 0 || stride < w * 4)
+	if(w <= 0 || h <= 0 || stride < w * 4){
+		WL_LEAVE();
 		return 0;
-	if(fmt != WL_SHM_FORMAT_XRGB8888 && fmt != WL_SHM_FORMAT_ARGB8888)
+	}
+	if(fmt != WL_SHM_FORMAT_XRGB8888 && fmt != WL_SHM_FORMAT_ARGB8888){
+		WL_LEAVE();
 		return 0;
+	}
 	has_alpha = (fmt == WL_SHM_FORMAT_ARGB8888);
+	if((int64_t)w * h > (int64_t)(ACME_CLIP_MAX / 4 + 1024 * 1024)){
+		WL_LEAVE();
+		return 0;	/* malicious/oversized: refuse rather than overflow */
+	}
 
-	need = w * h * 4;
+	need = (size_t)w * h * 4;
 	wl_shm_buffer_begin_access(shm);
 	src = (const unsigned char*)wl_shm_buffer_get_data(shm);
 
 	resized = (surf->pixels == NULL || surf->pix_w != w || surf->pix_h != h
 		|| surf->pix_has_alpha != has_alpha);
 	if(need > surf->pix_cap){
-		unsigned char *nb = (unsigned char*)realloc(surf->pixels, (size_t)need);
+		unsigned char *nb = (unsigned char*)realloc(surf->pixels, need);
 		if(nb == NULL){
 			wl_shm_buffer_end_access(shm);
+			WL_LEAVE();
 			return 0;
 		}
 		surf->pixels = nb;
@@ -4020,6 +4182,7 @@ copy_shm_to_surface(WlSurface *surf, struct wl_shm_buffer *shm,
 		ry1 = dy1 > h ? h : dy1;
 		if(rx0 >= rx1 || ry0 >= ry1){
 			wl_shm_buffer_end_access(shm);
+			WL_LEAVE();
 			return 0;
 		}
 	}
@@ -4059,6 +4222,7 @@ copy_shm_to_surface(WlSurface *surf, struct wl_shm_buffer *shm,
 		surf->pix_has_alpha = has_alpha;
 	}
 	wl_shm_buffer_end_access(shm);
+	WL_LEAVE();
 
 	if(out_resized) *out_resized = resized;
 	if(out_x0) *out_x0 = minx;
@@ -4224,6 +4388,8 @@ surface_destroy_cb(struct wl_resource *res)
 	for(WlSurface *s = wl_surfaces; s != NULL; s = s->next){
 		if(s->tl_parent == surf)
 			s->tl_parent = NULL;
+		if(s->popup_parent == surf)
+			s->popup_parent = NULL;
 		if(s->pending_sub_sibling == surf){
 			s->pending_sub_sibling = NULL;
 			s->pending_sub_place = 0;
@@ -4557,8 +4723,12 @@ subsurface_apply_cached(WlSurface *surf, int *armed_frames)
 	if(surf->has_cached_state){
 		surf->has_cached_state = 0;
 		wl_cached_cbs_peak_decay += surf->n_cached_cbs;
-		surf->has_cached_state = 0;
-		if(surf->cached_input_set){
+		if(surf->cached_input_dirty){
+			/* Flag (not cached_input_set == 1) drives this: a synced
+			 * subsurface resetting its region to INFINITE via
+			 * set_input_region(NULL) clears cached_input_set, and
+			 * testing THAT skipped the apply forever. */
+			surf->cached_input_dirty = 0;
 			apply_input_region_state(surf, surf->cached_input_set,
 				&surf->cached_input_ops, &surf->n_cached_input_ops);
 			surf->cached_input_set = 0;
@@ -4574,9 +4744,10 @@ subsurface_apply_cached(WlSurface *surf, int *armed_frames)
 						surf->cached_dmg_x0, surf->cached_dmg_y0,
 						surf->cached_dmg_x1, surf->cached_dmg_y1,
 						surf->cached_dmg_full,
-						NULL, NULL, NULL, NULL, NULL))
+						NULL, NULL, NULL, NULL, NULL)){
 						changed = 1;
-					surf->mapped = 1;
+						surf->mapped = 1;
+					}
 				}
 				wl_buffer_send_release(buf);
 			}else{
@@ -4657,6 +4828,13 @@ subsurface_apply_parent_commit(WlSurface *parent, int *armed_frames)
 		}
 		if(subsurface_apply_cached(c, armed_frames))
 			changed = 1;
+		/* Recurse: a SYNCED intermediate parent makes ITS children
+		 * sync too (effectively-sync chain), so grandchildren cache
+		 * their own commits and must flush when the ancestor's
+		 * parent commits -- depth-1-only left them painted-once-then-
+		 * frozen. */
+		if(subsurface_apply_parent_commit(c, armed_frames))
+			changed = 1;
 	}
 	return changed;
 }
@@ -4723,6 +4901,7 @@ surface_commit(struct wl_client *c, struct wl_resource *r)
 			free(surf->cached_input_ops);
 			surf->cached_input_ops = surf->pending_input_ops;
 			surf->n_cached_input_ops = surf->pending_ninput_ops;
+			surf->cached_input_dirty = 1;
 			surf->cached_input_set = surf->pending_input_set;
 			surf->pending_input_ops = NULL;
 			surf->pending_ninput_ops = 0;
@@ -4801,7 +4980,11 @@ surface_commit(struct wl_client *c, struct wl_resource *r)
 				pix_changed = copy_shm_to_surface(surf, shm,
 					dx0, dy0, dx1, dy1, full,
 					&resized, &cx0, &cy0, &cx1, &cy1);
-				surf->mapped = 1;
+				/* mapped ONLY when the pixels really landed:
+				 * format/refusal paths previously lit 'mapped'
+				 * with an unpainted surface behind it. */
+				if(pix_changed)
+					surf->mapped = 1;
 			}
 			wl_buffer_send_release(buf);
 		}else{
@@ -4854,7 +5037,14 @@ surface_commit(struct wl_client *c, struct wl_resource *r)
 			}
 		}
 		WlSurface *root = surface_root(surf);
-		if(root != NULL && root->slot != NULL && root == slot_top_surface(root->slot)){
+		/* Painting must not hinge on being TOP: while a popup sits at
+		 * surfaces[1], root (surfaces[0]) commits used to be dropped
+		 * and the base window froze underneath the menu.  Instead:
+		 * single-surface roots keep the cheap publish path; stacked
+		 * roots repaint (fast path publishes only the base layer and
+		 * is CROPPED to the pane, so compositing is required to blend
+		 * the popup over it). */
+		if(root != NULL && root->slot != NULL){
 			if(surface_needs_composite(root) || child_changed || geom_changed || surf != root){
 				if(pix_changed || child_changed || geom_changed || null_attach)
 					slot_request_paint(root->slot);
@@ -4998,11 +5188,23 @@ typedef struct WlPosIntent {
 	int32_t		off_x, off_y;
 } WlPosIntent;
 
+/* Runs however the positioner ends: explicit destroy OR client going
+ * away without destroying it (the leak path: pi was only reachable via
+ * the request handler before). */
+static void
+pos_intent_destroy_cb(struct wl_resource *res)
+{
+	free(wl_resource_get_user_data(res));
+}
+
 static void
 pos_destroy(struct wl_client *c, struct wl_resource *r)
 {
 	WlPosIntent *pi = (WlPosIntent*)wl_resource_get_user_data(r);
+
+	(void)c;
 	free(pi);
+	wl_resource_set_user_data(r, NULL);	/* cb frees, not twice */
 	wl_resource_destroy(r);
 }
 
@@ -5222,13 +5424,6 @@ xdgp_grab(struct wl_client *client, struct wl_resource *res,
 			fprintf(stderr, "foreign-wl: popup grab rejected: no surf\n");
 		return;
 	}
-	if(surf->slot != NULL){
-		if(wl_debug)
-			fprintf(stderr,
-				"foreign-wl: popup grab ignored: surf=%p already stacked\n",
-				(void*)surf);
-		return;
-	}
 	slot = (surf->popup_parent != NULL && surf->popup_parent->slot != NULL)
 		? surf->popup_parent->slot : match_slot_for_client(client);
 	if(slot == NULL || slot->nsurfaces >= 8){
@@ -5236,6 +5431,28 @@ xdgp_grab(struct wl_client *client, struct wl_resource *res,
 			fprintf(stderr,
 				"foreign-wl: popup grab rejected: slot=%p n=%d\n",
 				(void*)slot, slot != NULL ? slot->nsurfaces : -1);
+		return;
+	}
+	/* Two legitimate arrivals:
+	 *  - unstacked popup: grab pushes it onto the slot stack AND
+	 *    transfers pointer/keyboard focus into it;
+	 *  - push-on-map beat us here (client committed a buffer before
+	 *    calling grab): the popup is already visible via surfaces[];
+	 *    this call now only INSTALLS THE GRAB (grab_surf + focus
+	 *    transfer).  Early-returning meant no grab Surf at all --
+	 *    click-outside dismissal and item hover never routed. */
+	if(surf->slot == slot){
+		if(wl_debug)
+			fprintf(stderr,
+				"foreign-wl: popup grab (already stacked) surf=%p\n",
+				(void*)surf);
+		slot->grab_surf = surf;
+		if(focused_slot == slot && surf != slot_top_surface(slot)){
+			send_kbd_leave(slot);
+			send_kbd_enter(slot);	/* enter goes to new top (the popup) */
+		}
+		if(hovered_slot == slot)
+			hovered_slot = NULL;	/* re-hit-test next motion */
 		return;
 	}
 	if(wl_debug)
@@ -5290,13 +5507,15 @@ xdgs_get_popup(struct wl_client *client, struct wl_resource *res,
 		wl_client_post_no_memory(client);
 		return;
 	}
+	WlPosIntent *pi = (pos_res != NULL)
+		? (WlPosIntent*)wl_resource_get_user_data(pos_res) : NULL;
+
 	if(surf != NULL){
 		WlSlot *slot = (psurf != NULL && psurf->slot != NULL)
 			? psurf->slot : match_slot_for_client(client);
 		surf->xdg_popup = pres;
 		surf->popup_parent = psurf;
-		if(pos_res != NULL){
-			WlPosIntent *pi = (WlPosIntent*)wl_resource_get_user_data(pos_res);
+		if(pi != NULL){
 			if(pi != NULL){
 				surf->pop_w = pi->w;
 				surf->pop_h = pi->h;
@@ -5319,7 +5538,8 @@ xdgs_get_popup(struct wl_client *client, struct wl_resource *res,
 				surf->pop_w, surf->pop_h,
 				surf->pop_anchor_x, surf->pop_anchor_y,
 				surf->pop_anchor_w, surf->pop_anchor_h,
-				surf->pop_anchor, surf->pop_gravity, 0,
+				surf->pop_anchor, surf->pop_gravity,
+				pi != NULL ? pi->constraint : 0,
 				surf->pop_off_x, surf->pop_off_y);
 		if(slot != NULL){
 			/* Advertise the CLIENT'S OWN requested size (clamped to
@@ -5387,7 +5607,7 @@ wm_base_create_positioner(struct wl_client *client, struct wl_resource *res, uin
 		wl_client_post_no_memory(client);
 		return;
 	}
-	wl_resource_set_implementation(pres, &positioner_impl, pi, NULL);
+	wl_resource_set_implementation(pres, &positioner_impl, pi, pos_intent_destroy_cb);
 }
 
 static void
@@ -5788,12 +6008,17 @@ send_clip_to_fd(int fd)
 
 /* ---------- wl_data_offer ---------- */
 
+/* The offer's user data IS its owning device, but a device can create
+ * several offers over its lifetime: each new offer DETACHES the old one
+ * first (set user data NULL), so a still-alive older offer can never
+ * dereference a freed WlDataDev after data_device_destroy_cb. */
 static void
 data_offer_destroy_cb(struct wl_resource *res)
 {
 	WlDataDev *d = (WlDataDev*)wl_resource_get_user_data(res);
 	if(d != NULL && d->cur_offer == res)
 		d->cur_offer = NULL;
+	wl_resource_set_user_data(res, NULL);
 }
 
 static void
@@ -5866,6 +6091,11 @@ send_selection_to_client(struct wl_client *client)
 			wl_resource_get_version(d->res), 0);
 		if(offer == NULL)
 			continue;
+		/* Detach any previous offer pointing back at us before it is
+		 * replaced: otherwise its destroy callback would poke a
+		 * device that may already be freed. */
+		if(d->cur_offer != NULL)
+			wl_resource_set_user_data(d->cur_offer, NULL);
 		wl_resource_set_implementation(offer, &data_offer_impl, d, data_offer_destroy_cb);
 		d->cur_offer = offer;
 		wl_data_device_send_data_offer(d->res, offer);
@@ -6365,6 +6595,11 @@ seat_get_pointer(struct wl_client *client, struct wl_resource *res, uint32_t id)
 	 * set_cursor acks).  So: never destroy on rebind; append and let
 	 * event delivery fan out to every proxy of this client. */
 	node = (WlSeatRes*)calloc(1, sizeof *node);
+	if(node == NULL){
+		wl_resource_destroy(pres);
+		wl_client_post_no_memory(client);
+		return;
+	}
 	node->client = client;
 	node->res = pres;
 	node->next = wl_pointers;
@@ -6405,6 +6640,11 @@ seat_get_keyboard(struct wl_client *client, struct wl_resource *res, uint32_t id
 		return;
 	}
 	node = (WlSeatRes*)calloc(1, sizeof *node);
+	if(node == NULL){
+		wl_resource_destroy(kres);
+		wl_client_post_no_memory(client);
+		return;
+	}
 	node->client = client;
 	node->res = kres;
 	node->next = wl_keyboards;
@@ -6465,7 +6705,7 @@ static void
 handle_key_srv(int scancode, int pressed)
 {
 	WL_ENTER("handle_key");
-	wl_last_input_ms = now_ms();
+	atomic_set_u32(&wl_last_input_ms, now_ms());
 	uint32_t evdev, t, serial;
 	struct wl_client *client;
 	WlSeatRes *kr;
@@ -6490,12 +6730,15 @@ handle_key_srv(int scancode, int pressed)
 		n_held_keys = 0;
 		if(client != NULL)
 			send_modifiers_to_client(client);
+		WL_LEAVE();
 		return;
 	}
 
 	evdev = sdl_scancode_to_evdev(scancode);
-	if(evdev == 0)
+	if(evdev == 0){
+		WL_LEAVE();
 		return;
+	}
 
 	if(pressed){
 		int found = 0;
@@ -6515,8 +6758,10 @@ handle_key_srv(int scancode, int pressed)
 	if(xkb_st != NULL)
 		xkb_state_update_key(xkb_st, evdev + 8, pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
 
-	if(focused_slot == NULL || slot_top_surface(focused_slot) == NULL)
+	if(focused_slot == NULL || slot_top_surface(focused_slot) == NULL){
+		WL_LEAVE();
 		return;
+	}
 	client = wl_resource_get_client(slot_top_surface(focused_slot)->res);
 	if(wl_debug)
 		fprintf(stderr, "foreign-wl: key surf=%p n=%d code=%u %s\n",
@@ -6530,11 +6775,13 @@ handle_key_srv(int scancode, int pressed)
 				pressed ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
 	}
 	send_modifiers_to_client(client);
+	WL_LEAVE();
 }
 
 static void
 handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 {
+	WL_ENTER("handle_pointer");
 	struct wl_client *client;
 	WlSurface *top, *target;
 	int lx = x, ly = y;
@@ -6550,11 +6797,14 @@ handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 			send_ptr_leave(hovered_slot);
 			hovered_slot = NULL;
 		}
+		WL_LEAVE();
 		return;
 	}
 	top = slot_top_surface(slot);
-	if(!slot->visible || top == NULL)
+	if(!slot->visible || top == NULL){
+		WL_LEAVE();
 		return;
+	}
 	{
 		/* Layered hit-test, top-down through the slot stack: popups
 		 * accept pointers only inside their placed rect (their local
@@ -6653,14 +6903,15 @@ handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 		}
 		if(target == NULL){
 			/* Nobody claimed: the BASE layer receives the point --
-			 * compute origin from the BASE (surfaces[0]), not from
-			 * top, which may itself be a popup sitting at a
-			 * completely different origin. */
+			 * origin AND target both come from the BASE
+			 * (surfaces[0]); delivering base-relative coords to
+			 * `top' (possibly an open popup at a different origin)
+			 * scrambled pointer routing. */
 			WlSurface *b0 = (slot->nsurfaces > 0
 				&& slot->surfaces[0] != NULL) ? slot->surfaces[0] : top;
 
 			slot_layer_origin(slot, b0, &mox, &moy);
-			target = top;
+			target = b0;
 			lx = x - mox / sc0;
 			ly = y - moy / sc0;
 		}
@@ -6676,7 +6927,7 @@ handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 	moved = (!slot->has_last_xy || slot->last_x != x || slot->last_y != y);
 	changed = slot->last_buttons ^ (buttons & 7);
 	wl_stat_ptrs++;
-	wl_last_input_ms = now_ms();
+	atomic_set_u32(&wl_last_input_ms, now_ms());
 	if(wheel != 0)
 		wl_stat_axis++;
 	client = wl_resource_get_client(target->res);
@@ -6708,8 +6959,11 @@ handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 
 		if(changed != 0){
 			for(b = 0; b < 3; b++){
-				if(changed & p9_bits[b]){
-				uint32_t state = (buttons & p9_bits[b])
+				uint32_t state;
+
+				if(!(changed & p9_bits[b]))
+					continue;
+				state = (buttons & p9_bits[b])
 					? WL_POINTER_BUTTON_STATE_PRESSED
 					: WL_POINTER_BUTTON_STATE_RELEASED;
 				if(wl_debug)
@@ -6721,9 +6975,8 @@ handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 						p9_to_btn[b],
 						state == WL_POINTER_BUTTON_STATE_PRESSED
 							? "press" : "release");
-					wl_pointer_send_button(pr->res, wl_display_next_serial(wl_dpy),
-						t, p9_to_btn[b], state);
-				}
+				wl_pointer_send_button(pr->res, wl_display_next_serial(wl_dpy),
+					t, p9_to_btn[b], state);
 			}
 			if(ver >= WL_POINTER_FRAME_SINCE_VERSION)
 				wl_pointer_send_frame(pr->res);
@@ -6790,7 +7043,9 @@ destroy_slot_srv(WlSlot *slot, int killproc)
 	if(!is_xwl){
 		pid = slot->pid;
 		pgid = slot->pgid;
-	}
+	}else
+		pgid = slot->xwl_pid;	/* Xwayland itself leads ITS group */
+	(void)pgid;
 	/* Capture this slot's client BEFORE surfaces are detached, so we
 	 * can tell whether sibling slots of the same app survive us. */
 	sclient = (slot->nsurfaces > 0 && slot->surfaces[0] != NULL)
@@ -7121,8 +7376,14 @@ cmd_pipe_cb(int fd, uint32_t mask, void *data)
 				wl_event_source_remove(clip_restore_timer);
 				clip_restore_timer = NULL;
 			}
-			if(wl_debug)
-				fprintf(stderr, "foreign-wl: clipboard <- acme (%zu bytes)\n", clip_len);
+			if(wl_debug){
+				size_t dbglen;
+
+				pthread_mutex_lock(&clip_mu);
+				dbglen = clip_len;
+				pthread_mutex_unlock(&clip_mu);
+				fprintf(stderr, "foreign-wl: clipboard <- acme (%zu bytes)\n", dbglen);
+			}
 			if(wl_sel_source != NULL){
 				wl_data_source_send_cancelled(wl_sel_source->res);
 				wl_sel_source = NULL;
@@ -7132,7 +7393,8 @@ cmd_pipe_cb(int fd, uint32_t mask, void *data)
 			break;
 		}
 		case CMD_SHUTDOWN:
-			wl_running = 0;
+			__atomic_store_n(&wl_running, 0, __ATOMIC_RELEASE);
+			wl_teardown_display();
 			break;
 		case CMD_PASTE:
 			if(cmd->slot != NULL && !dead)
@@ -7195,8 +7457,21 @@ cmd_pipe_cb(int fd, uint32_t mask, void *data)
 				char *nt = cmd->text;
 				size_t nl = cmd->len;
 				int saved = 0;
+				WlSlot *prev_focused = focused_slot;
 
 				cmd->text = NULL;
+				/* Order matters here:
+				 *  1. Retire any PRIOR restore timer first (its
+				 *     payload is about to be superseded).
+				 *  2. Save current clipboard, swap in the staged
+				 *     text.
+				 *  3. Notify the CURRENT focus's client (before
+				 *     arm_paste_timer moves focus to s).
+				 *  4. Arm the paste keystroke.
+				 *  5. LAST, arm the restore timer that puts the
+				 *     saved payload back -- cancelling it AFTER
+				 *     this point would wipe our own save. */
+				cancel_clip_restore();
 				pthread_mutex_lock(&clip_mu);
 				if(!clip_saved_valid && clip_buf != NULL && clip_len > 0){
 					clip_saved_buf = (char*)malloc(clip_len);
@@ -7214,12 +7489,15 @@ cmd_pipe_cb(int fd, uint32_t mask, void *data)
 				clip_gen++;
 				pthread_mutex_unlock(&clip_mu);
 				wake_xwl_slots_for_clip();
-				cancel_clip_restore();
-				if(focused_slot != NULL && slot_top_surface(focused_slot) != NULL)
-					send_selection_to_client(wl_resource_get_client(slot_top_surface(focused_slot)->res));
+				if(prev_focused != NULL && slot_top_surface(prev_focused) != NULL)
+					send_selection_to_client(wl_resource_get_client(slot_top_surface(prev_focused)->res));
 				if(!dead){
 					arm_paste_timer(s, 0);
 					if(saved){
+						if(clip_restore_timer != NULL){
+							wl_event_source_remove(clip_restore_timer);
+							clip_restore_timer = NULL;
+						}
 						clip_restore_timer = wl_event_loop_add_timer(wl_loop,
 							clip_restore_cb, NULL);
 						if(clip_restore_timer != NULL)
@@ -7297,6 +7575,7 @@ wl_get_selection(void *handle, char **out, size_t *outlen)
 	WlSlot *s = (WlSlot*)handle;
 	struct timespec ts;
 	int req;
+	int ok_pipe = 0, wrote = 0;
 
 	*out = NULL;
 	*outlen = 0;
@@ -7308,11 +7587,21 @@ wl_get_selection(void *handle, char **out, size_t *outlen)
 	pthread_mutex_unlock(&s->prim_mu);
 
 #ifdef HAVE_X11
-	if(s->xwl_active && s->xwl_stop_pipe[1] >= 0){
+	/* xwl_stop_pipe[1] is CLOSED under slot_mu (wl_destroy/wl_shutdown);
+	 * touch the pair only while holding it, or we can write 'p' into a
+	 * closed-or-recycled descriptor. */
+	pthread_mutex_lock(&slot_mu);
+	ok_pipe = (s->xwl_active && s->xwl_stop_pipe[1] >= 0);
+	if(ok_pipe){
 		char c = 'p';
+
 		if(write(s->xwl_stop_pipe[1], &c, 1) != 1)
-			return -1;
-	}else
+			wrote = -1;
+	}
+	pthread_mutex_unlock(&slot_mu);
+	if(ok_pipe && wrote < 0)
+		return -1;
+	if(!ok_pipe)
 #endif
 	{
 		post_cmd(CMD_GET_PRIMARY, s, 0, 0, 0, 0);
@@ -7373,10 +7662,13 @@ wl_shutdown(void)
 	pthread_mutex_lock(&slot_mu);
 	for(s = wl_slots; s != NULL; s = s->next){
 		__atomic_store_n(&s->destroying, 1, __ATOMIC_RELEASE);
-		if(s->pid > 0){
-			kill(-s->pid, SIGTERM);
+		/* pgid NEVER equals pid (monitor vs app); a pid==0 from
+		 * slot_status_cb means "launcher exited, app lives on in the
+		 * GROUP" -- so key everything off pgid. */
+		if(s->pgid > 0)
+			kill(-s->pgid, SIGTERM);
+		if(s->pid > 0)
 			kill(s->pid, SIGTERM);
-		}
 		if(s->xwl_pid > 0){
 			kill(-s->xwl_pid, SIGTERM);
 			kill(s->xwl_pid, SIGTERM);
@@ -7397,10 +7689,10 @@ wl_shutdown(void)
 	/* 3. Hard-kill any stubborn process groups (e.g. Firefox content/GPU children) */
 	pthread_mutex_lock(&slot_mu);
 	for(s = wl_slots; s != NULL; s = s->next){
-		if(s->pid > 0){
-			kill(-s->pid, SIGKILL);
+		if(s->pgid > 0)
+			kill(-s->pgid, SIGKILL);
+		if(s->pid > 0)
 			kill(s->pid, SIGKILL);
-		}
 		if(s->xwl_pid > 0){
 			kill(-s->xwl_pid, SIGKILL);
 			kill(s->xwl_pid, SIGKILL);
@@ -7410,9 +7702,25 @@ wl_shutdown(void)
 
 	/* 4. Wake wl_loop to break out of wl_event_loop_dispatch(-1) */
 	post_cmd(CMD_SHUTDOWN, NULL, 0, 0, 0, 0);
+	/* 5. After the loop drains, tear the display down completely:
+	 *    removes the unix socket and its .lock in XDG_RUNTIME_DIR
+	 *    (a leaked socket denies the NEXT acme a predictable name). */
+	wl_teardown_display();
 }
 
 static unsigned long long	wl_stat_flushslow, wl_stat_flushworst_us;
+
+/* Runs on the SERVER thread after CMD_SHUTDOWN drains: the loop must
+ * be idle when the display is destroyed (drops socket + .lock). */
+static void
+wl_teardown_display(void)
+{
+	if(wl_dpy == NULL)
+		return;
+	wl_display_destroy(wl_dpy);
+	wl_dpy = NULL;
+	wl_loop = NULL;
+}
 
 static long
 us_since(struct timespec *t0)
@@ -7434,6 +7742,8 @@ flush_clients_timed(void)
 	us = us_since(&t0);
 	if(us > wl_stat_flushworst_us)
 		wl_stat_flushworst_us = us;
+	if(us > 15000)
+		wl_stat_flushslow++;
 	if(us > 15000 && wl_debug)
 		fprintf(stderr,
 			"foreign-wl: flush_clients SLOW %.1fms"
@@ -7456,10 +7766,14 @@ wl_watchdog_tick(void)
 		last_in_ms = now;
 		return;
 	}
-	if(wl_last_done_send_ms > last_done_ms)
-		last_done_ms = wl_last_done_send_ms;
-	if(wl_last_input_ms > last_in_ms)
-		last_in_ms = wl_last_input_ms;
+	{ uint32_t cur = atomic_get_u32(&wl_last_done_send_ms);
+
+	if(cur > last_done_ms)
+		last_done_ms = cur; }
+	{ uint32_t cur = atomic_get_u32(&wl_last_input_ms);
+
+	if(cur > last_in_ms)
+		last_in_ms = cur; }
 	/* Client gone quiet while we keep forwarding its input: the felt
 	 * freeze lives inside the client (Gecko main thread), not here. */
 	if(now - last_done_ms > 1200 && now - last_in_ms < 500
@@ -7476,7 +7790,7 @@ static void*
 wl_watchdog_thread(void *arg)
 {
 	(void)arg;
-	while(wl_running){
+	while(__atomic_load_n(&wl_running, __ATOMIC_ACQUIRE)){
 		sleep(1);
 		if(wl_now_in != NULL){
 			wl_now_in_ms++;
@@ -7496,7 +7810,7 @@ static void*
 wl_server_thread(void *arg)
 {
 	(void)arg;
-	while(wl_running){
+	while(__atomic_load_n(&wl_running, __ATOMIC_ACQUIRE)){
 		struct timespec t0, t1;
 		long dt;
 		const char *kind;
@@ -7582,6 +7896,18 @@ wl_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 		snprintf(err, (size_t)errsz, "wl_display_create failed");
 		return -1;
 	}
+#define WL_FAIL(msg_) do{ \
+		snprintf(err, (size_t)errsz, "%s", msg_); \
+		if(wl_frame_timer != NULL) wl_event_source_remove(wl_frame_timer); \
+		if(wl_paint_timer != NULL) wl_event_source_remove(wl_paint_timer); \
+		wl_frame_timer = wl_paint_timer = NULL; \
+		wl_display_destroy(wl_dpy); \
+		wl_dpy = NULL; \
+		close(notify_pipe[0]); close(notify_pipe[1]); \
+		close(cmd_pipe[0]); close(cmd_pipe[1]); \
+		cmd_pipe[0]=cmd_pipe[1]=notify_pipe[0]=notify_pipe[1]=-1; \
+		return -1; \
+	}while(0)
 	snprintf(wl_sock_name, sizeof wl_sock_name, "acme-embed-%d", (int)getpid());
 	if(wl_display_add_socket(wl_dpy, wl_sock_name) < 0){
 		const char *auto_name = wl_display_add_socket_auto(wl_dpy);
@@ -7611,6 +7937,8 @@ wl_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 	wl_event_loop_add_fd(wl_loop, cmd_pipe[0], WL_EVENT_READABLE, cmd_pipe_cb, NULL);
 	wl_frame_timer = wl_event_loop_add_timer(wl_loop, frame_timer_cb, NULL);
 	wl_paint_timer = wl_event_loop_add_timer(wl_loop, paint_timer_cb, NULL);
+	if(wl_frame_timer == NULL || wl_paint_timer == NULL)
+		WL_FAIL("event loop setup failed");
 
 	/* Promote any snarf pushed before the first Embed window started */
 	pthread_mutex_lock(&clip_mu);
@@ -7631,12 +7959,10 @@ wl_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 		fprintf(stderr, "foreign-wl: listening on WAYLAND_DISPLAY=%s\n", wl_sock_name);
 
 	spawn_masked_thread(wl_server_thread, NULL);
-	{
-		pthread_t wdt;
-
-		if(pthread_create(&wdt, NULL, wl_watchdog_thread, NULL) == 0)
-			pthread_detach(wdt);
-	}
+	/* Watchdog also starts with the process signal mask blocked: an
+	 * unmasked SIGWINCH/CHLD on this sleeper thread would otherwise
+	 * consume/redirect notifications unpredictably. */
+	spawn_masked_thread(wl_watchdog_thread, NULL);
 	return 0;
 }
 
@@ -7652,6 +7978,10 @@ wl_spawn(const char *cmd, const char *dir, int x, int y, int w, int h,
 	char **envp;
 
 	(void)x; (void)y;
+	if(cmd == NULL){
+		snprintf(err, (size_t)errsz, "nil command");
+		return NULL;
+	}
 	while(*cmd == ' ' || *cmd == '\t')
 		cmd++;
 	if(strncmp(cmd, "-x11", 4) == 0 && (cmd[4] == ' ' || cmd[4] == '\t')){
@@ -7724,7 +8054,8 @@ wl_spawn(const char *cmd, const char *dir, int x, int y, int w, int h,
 
 	pthread_mutex_lock(&slot_mu);
 	s->pid = pid;
-	s->pgid = (s->pid > 0) ? getpgid(s->pid) : 0;
+	/* spawn_monitored_sh returns the MONITOR == group leader. */
+	s->pgid = pid;
 	s->wl_status_fd = st_fd;
 	s->wl_err_fd = er_fd;
 	pthread_mutex_unlock(&slot_mu);
@@ -7806,7 +8137,8 @@ wl_copyframe(void *handle, unsigned char **buf, int *cap,
 	int *fw, int *fh, int *dx, int *dy, int *dw, int *dh, int force_full)
 {
 	WlSlot *s = (WlSlot*)handle;
-	int x0, y0, x1, y1, rw, rh, need, y;
+	int x0, y0, x1, y1, rw, rh, y;
+	size_t need;
 
 	if(s == NULL || __atomic_load_n(&s->destroying, __ATOMIC_ACQUIRE))
 		return 0;
@@ -7830,15 +8162,24 @@ wl_copyframe(void *handle, unsigned char **buf, int *cap,
 		pthread_mutex_unlock(&s->pix_mu);
 		return 0;
 	}
-	need = rw * rh * 4;
+	if((int64_t)rw * rh > (int64_t)(ACME_CLIP_MAX / 4 + 1024 * 1024)){
+		/* Cannot happen given slot caps, but keep the clamp honest */
+		rw = ACME_CLIP_MAX / 8 / (rh > 0 ? rh : 1);
+		if(rw <= 0){
+			s->dirty = 0;
+			pthread_mutex_unlock(&s->pix_mu);
+			return 0;
+		}
+	}
+	need = (size_t)rw * rh * 4;
 	if(need > *cap){
-		unsigned char *nb = (unsigned char*)realloc(*buf, (size_t)need);
+		unsigned char *nb = (unsigned char*)realloc(*buf, need);
 		if(nb == NULL){
 			pthread_mutex_unlock(&s->pix_mu);
 			return 0;
 		}
 		*buf = nb;
-		*cap = need;
+		*cap = (int)need;
 	}
 	for(y = 0; y < rh; y++){
 		memcpy(*buf + (size_t)y * rw * 4,
