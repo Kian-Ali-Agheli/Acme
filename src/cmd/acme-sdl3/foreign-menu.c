@@ -24,8 +24,6 @@ enum {
 	MPROTO_NATIVE		/* OS-native menubar imported into the model (Win32) */
 };
 
-
-
 typedef struct MenuItem MenuItem;
 
 typedef struct GtkVal GtkVal;
