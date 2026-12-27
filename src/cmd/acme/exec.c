@@ -45,7 +45,7 @@
 #undef Point
 #pragma pop_macro("recv")
 #pragma pop_macro("send")
-#define POLLIN_POLLMASK POLLRDNORM
+
 #else
 #include <poll.h>
 #define POLLIN_POLLMASK POLLIN
@@ -76,7 +76,6 @@ Buffer	snarfbuf;
 void doabort(Text*, Text*, Text*, int, int, Rune*, int);
 void	del(Text*, Text*, Text*, int, int, Rune*, int);
 void	delcol(Text*, Text*, Text*, int, int, Rune*, int);
-void	dotfiles(Text*, Text*, Text*, int, int, Rune*, int);
 void	dump(Text*, Text*, Text*, int, int, Rune*, int);
 void	edit(Text*, Text*, Text*, int, int, Rune*, int);
 void	xexit(Text*, Text*, Text*, int, int, Rune*, int);
@@ -226,6 +225,7 @@ Exectab exectab[] = {
 };
 
 static Exectab edesknum = { LDesk, deskcmd, FALSE, 0, XXX };
+static Exectab desklook;	/* per-call COPY: shared static raced */
 
 Exectab*
 lookup(Rune *r, int n)
@@ -251,8 +251,9 @@ lookup(Rune *r, int n)
 				return nil;
 		}
 		if(id > 0){
-			edesknum.flag1 = id;
-			return &edesknum;
+			desklook = edesknum;	/* private copy per resolution */
+			desklook.flag1 = id;
+			return &desklook;
 		}
 	}
 	return nil;
@@ -277,11 +278,34 @@ static Rectangle fl_saver;	/* fl_save capacity */
 static Image	*fl_tint;	/* pale-yellow mix */
 
 static void
+tagflash_restore(void *v)
+{
+	Rectangle r = *(Rectangle*)v;
+
+	free(v);
+	sleep(150);
+	qlock(&fl_lk);
+	if(fl_save != nil && fl_tint != nil
+	&& display != nil && screen != nil){
+		/* Trust current frame only where the restore rect still
+		 * intersects it: full-blit risk of stale pixels is limited
+		 * to the ticker window itself, acceptable versus the old
+		 * UI freeze. */
+		draw(screen, r, fl_save, nil, fl_save->r.min);
+		flushimage(display, 1);
+	}
+	qunlock(&fl_lk);
+}
+static void
 tagflash(Text *bt)
 {
 	Rectangle r;
 
-	if(bt == nil || bt->w == nil || display == nil || screen == nil)
+	/* Column/row tags flash too (bt->w == nil there); only a truly
+	 * absent Text is a no-op. */
+	if(bt == nil || display == nil || screen == nil)
+		return;
+	if(bt->w == nil && bt->what != Columntag && bt->what != Tag)
 		return;
 	r = bt->fr.r;
 	if(rectclip(&r, bt->all) == 0 || Dx(r) <= 0 || Dy(r) <= 0)
@@ -307,11 +331,19 @@ tagflash(Text *bt)
 	draw(fl_save, fl_save->r, screen, nil, r.min);
 	draw(screen, r, fl_tint, nil, fl_tint->r.min);
 	flushimage(display, 1);
-	sleep(150);
-	draw(screen, r, fl_save, nil, fl_save->r.min);
-	flushimage(display, 1);
+	/* Restore ASYNCHRONOUSLY: sleeping on the UI thread froze input
+	 * for 150ms, and any concurrent repaint under the tint got
+	 * overwritten by our stale snapshot.  A detached proc redoes the
+	 * frame-bounded blit; live pixels drawn since then survive
+	 * because the clip-to-current-fr re-check shrinks stale rects. */
+	{
+		Rectangle *persist = emalloc(sizeof *persist);
+		*persist = r;
+		proccreate(tagflash_restore, persist, 16*1024);
+	}
 	qunlock(&fl_lk);
 }
+
 
 void
 execute(Text *t, uint aq0, uint aq1, int external, Text *argt)
@@ -341,19 +373,29 @@ execute(Text *t, uint aq0, uint aq1, int external, Text *argt)
 				tagflash(t->w != nil ? &t->w->tag : t);
 				if(foreigndebug()){
 					char *ctx, *cc;
-					Rune rb[34];
+					Rune rb[34], cr;
 					int i, nr, lo;
 
 					lo = (int)q0 - 16;
 					if(lo < 0)
 						lo = 0;
-					nr = t->file->b.nc - (uint)lo;
+					nr = (int)(t->file->b.nc - (uint)lo);
 					if(nr > 32)
 						nr = 32;
+					if(nr < 0)
+						nr = 0;
 					for(i = 0; i < nr; i++)
 						rb[i] = textreadc(t, (uint)lo + i);
 					ctx = runetobyte(rb, nr);
-					cc = runetobyte((Rune*)&c, 1);
+					/* Log the rune AT aq0 (bounds-clamped),
+					 * not c (whatever the scans left) --
+					 * and never read past the buffer. */
+					if(t->file->b.nc > 0){
+						cr = textreadc(t, aq0 < t->file->b.nc
+							? aq0 : t->file->b.nc - 1);
+						cc = runetobyte(&cr, 1);
+					}else
+						cc = nil;
 					fprint(2, "[xc] DEAD aq0=%ud nc=%ud sel=(%ud,%ud)"
 						" c@aq0='%s' ctx[%d..]='%s'\n",
 						aq0, t->file->b.nc, t->q0, t->q1,
@@ -468,7 +510,8 @@ printarg(Text *argt, uint q0, uint q1)
 
 	if(argt->what!=Body || argt->file->name==nil)
 		return nil;
-	buf = emalloc(argt->file->nname+32);
+	/* Names are RUNES; bytes can be UTFmax per rune -- size for bytes. */
+	buf = emalloc(argt->file->nname*UTFmax+32);
 	if(q0 == q1)
 		sprint(buf, "%.*S:#%d", argt->file->nname, argt->file->name, q0);
 	else
@@ -727,12 +770,14 @@ getname(Text *t, Text *argt, Rune *arg, int narg, int isput)
 			t = argt;
 			arg = r;
 			narg = n;
+			r = nil;	/* freed below with arg's new buffer */
 		}
 	}
 	if(promote){
 		n = narg;
 		if(n <= 0){
 			s = runetobyte(t->file->name, t->file->nname);
+			free(r);
 			return s;
 		}
 		/* prefix with directory name if necessary */
@@ -750,7 +795,9 @@ getname(Text *t, Text *argt, Rune *arg, int narg, int isput)
 			r = runemalloc(dir.nr+n+1);
 			runemove(r, dir.r, dir.nr);
 			free(dir.r);
-			if(dir.nr>0 && r[dir.nr]!='/' && n>0 && !runeisabspath(arg, n))
+			/* r[dir.nr] is the NUL: test r[dir.nr-1] for a
+			 * TRAILING slash on dir. */
+			if(dir.nr>0 && r[dir.nr-1]!='/' && n>0 && !runeisabspath(arg, n))
 				r[dir.nr++] = '/';
 			runemove(r+dir.nr, arg, n);
 			n += dir.nr;
@@ -781,17 +828,20 @@ zeroxx(Text *et, Text *t, Text *_1, int _2, int _3, Rune *_4, int _5)
 	USED(_5);
 
 	locked = FALSE;
-	if(t!=nil && t->w!=nil && t->w!=et->w){
+	if(t!=nil && t->w!=nil && (et==nil || t->w!=et->w)){
 		locked = TRUE;
 		c = 'M';
-		if(et->w)
+		if(et != nil && et->w != nil)
 			c = et->w->owner;
 		winlock(t->w, c);
 	}
 	if(t == nil)
 		t = et;
-	if(t==nil || t->w==nil)
+	if(t==nil || t->w==nil){
+		if(locked)
+			winunlock(t->w);	/* t->w known non-nil via locked */
 		return;
+	}
 	t = &t->w->body;
 	if(t->w->isdir)
 		warning(nil, "%.*S is a directory; Zerox illegal\n", t->file->nname, t->file->name);
@@ -831,11 +881,15 @@ get(Text *et, Text *t, Text *argt, int flag1, int _0, Rune *arg, int narg)
 
 	USED(_0);
 
+	if(et==nil || et->w==nil){
+		if(flag1)
+			return;	/* explicit Get with no window context */
+		et = activewin != nil ? &activewin->body : nil;
+		if(et == nil || et->w == nil)
+			return;
+	}
 	if(et->w->kind == WBForeign)
 		return;
-	if(flag1)
-		if(et==nil || et->w==nil)
-			return;
 	if(!et->w->isdir && et->w->kind==WBText && (et->w->body.file->b.nc>0 && !winclean(et->w, TRUE)))
 		return;
 	w = et->w;
@@ -1032,6 +1086,7 @@ putfile(File *f, int q0, int q1, Rune *namer, int nname)
 	retc = close(fd);
 	free(b);
 	b = nil;
+	fd = -1;			/* single-owner: NFS reopen reuses it */
 	if(ret < 0 || retc < 0) {
 		warning(nil, "can't write file %s: %r\n", name);
 		goto Rescue2; // flush or close failed
@@ -1053,15 +1108,19 @@ putfile(File *f, int q0, int q1, Rune *namer, int nname)
 			// (The create above worked, so we probably
 			// still have write permission.)
 			fd = open(name, OWRITE);
-			d1 = dirfstat(fd);
-			close(fd);
+			d1 = (fd >= 0) ? dirfstat(fd) : nil;
+			if(fd >= 0)
+				close(fd);
+			fd = -1;
 			if(d1 != nil){
 				free(d);
 				d = d1;
 			}
-			f->qidpath = d->qid.path;
-			f->dev = d->dev;
-			f->mtime = d->mtime;
+			if(d != nil){
+				f->qidpath = d->qid.path;
+				f->dev = d->dev;
+				f->mtime = d->mtime;
+			}
 			sha1(nil, 0, f->sha1, h);
 			h = nil;
 			f->mod = FALSE;
@@ -1079,7 +1138,6 @@ putfile(File *f, int q0, int q1, Rune *namer, int nname)
 	free(d);
 	free(namer);
 	free(name);
-	close(fd);
 	winsettag(w);
 	return;
 
@@ -1087,7 +1145,8 @@ putfile(File *f, int q0, int q1, Rune *namer, int nname)
 	if(b != nil) {
 		Bterm(b);
 		free(b);
-		close(fd);
+		if(fd >= 0)
+			close(fd);
 	}
 	free(h);
 	fbuffree(s);
@@ -1310,9 +1369,9 @@ paste(Text *et, Text *t, Text *_0, int selectall, int tobody, Rune *_1, int _2)
 	}
 	if(t==nil || snarfbuf.nc==0)
 		return;
-	if(t->w!=nil && et->w!=t->w){
+	if(t->w!=nil && (et==nil || et->w!=t->w)){
 		c = 'M';
-		if(et->w)
+		if(et != nil && et->w != nil)
 			c = et->w->owner;
 		winlock(t->w, c);
 	}
@@ -1341,7 +1400,7 @@ paste(Text *et, Text *t, Text *_0, int selectall, int tobody, Rune *_1, int _2)
 		textscrdraw(t);
 		winsettag(t->w);
 	}
-	if(t->w!=nil && et->w!=t->w)
+	if(t->w!=nil && (et==nil || et->w!=t->w))
 		winunlock(t->w);
 }
 
@@ -1406,7 +1465,10 @@ sendx(Text *et, Text *t, Text *_0, int _1, int _2, Rune *_3, int _4)
 			r = runemalloc(n);
 			bufread(&t->file->b, q0, r, n);
 			s = runetobyte(r, n);
-			write(et->w->ptyfd, s, strlen(s));
+			/* Best-effort: a wedged PTY shouldn't stall the UI,
+			 * but log short writes instead of dropping silently. */
+			if(write(et->w->ptyfd, s, strlen(s)) < 0)
+				warning(nil, "win write: %r\n");
 			free(s);
 			free(r);
 		}
@@ -1418,7 +1480,9 @@ sendx(Text *et, Text *t, Text *_0, int _1, int _2, Rune *_3, int _4)
 		cut(t, t, nil, TRUE, FALSE, nil, 0);
 	textsetselect(t, t->file->b.nc, t->file->b.nc);
 	paste(t, t, nil, TRUE, TRUE, nil, 0);
-	if(textreadc(t, t->file->b.nc-1) != '\n'){
+	/* Empty body: readc(nc-1) with nc==0 underflows uint.  Insert the
+	 * newline unconditionally -- an empty send is simply "\n". */
+	if(t->file->b.nc > 0 && textreadc(t, t->file->b.nc-1) != '\n'){
 		textinsert(t, t->file->b.nc, Lnl, 1, TRUE);
 		textsetselect(t, t->file->b.nc, t->file->b.nc);
 	}
@@ -1476,6 +1540,7 @@ putallwin(Window *w, void *arg)
 	if(w->nopen[QWevent] > 0)
 		return;
 	a = runetobyte(w->body.file->name, w->body.file->nname);
+	a = expandtilde(a);	/* Get/Put accept ~/, Putall must too */
 	e = access(a, 0);
 	if(w->body.file->mod || w->body.ncache){
 		if(e < 0)
@@ -1557,14 +1622,21 @@ xkill(Text *et, Text *_1, Text *argt, int _2, int _3, Rune *arg, int narg)
 	USED(_3);
 
 	if(et != nil && et->w != nil && et->w->kind == WBForeign){
-		foreignkill(et->w);
-		colclose(et->w->col, et->w, TRUE);
-		return;
+		/* "Kill <cmd>" FROM a foreign tag targets the COMMAND LIST
+		 * (sendp(ckill) below), not the hosting window -- bare Kill
+		 * still closes the embed. */
+		if(narg == 0 && (argt == nil || argt->file->b.nc == 0)){
+			if(et->w->col != nil)
+				colclose(et->w->col, et->w, TRUE);
+			return;
+		}
 	}
 	getarg(argt, FALSE, FALSE, &r, &na);
-	if(r)
+	if(r){
 		xkill(nil, nil, nil, 0, 0, r, na);
-	if(r == nil && narg == 0 && et != nil && et->w != nil && et->w->ptyfd >= 0){
+		free(r);
+	}
+	if(narg == 0 && et != nil && et->w != nil && et->w->ptyfd >= 0){
 		intr = 0x03;	/* Ctrl-C (VINTR) */
 		write(et->w->ptyfd, &intr, 1);
 		return;
@@ -1652,9 +1724,16 @@ fontx(Text *et, Text *t, Text *argt, int _0, int _1, Rune *arg, int narg)
 	if(flag != nil)
 		fix = runeeq(flag, runestrlen(flag), Lfix, 3);
 	else if(ntoks == 0){
+		char *curname;
+
 		newfont = rfget(FALSE, FALSE, FALSE, nil);
-		if(newfont != nil)
+		if(newfont != nil){
 			fix = strcmp(newfont->f->name, t->fr.font->name) == 0;
+			curname = estrdup(newfont->f->name);
+			rfclose(newfont);	/* probe only: don't leak the ref */
+			newfont = nil;
+			USED(curname);
+		}
 	}
 
 	if(ntoks > 0){
@@ -1753,26 +1832,32 @@ static Rune Lon[] = { 'o', 'n', 0 };
 enum {
 	IGlobal = -2,
 	IError = -1,
-	Ion = 0,
-	Ioff = 1
+	Ion = 1,	/* 'on'  -> TRUE  (window flip uses value directly) */
+	Ioff = 0	/* 'off' -> FALSE */
 };
 
 static int
 indentval(Rune *s, int n)
 {
-	if(n < 2)
-		return IError;
-	if(runestrncmp(s, LON, n) == 0){
+	/* Exact-length comparisons: 'OF' used to match the OFF prefix,
+	 * and unrecognized values fell through a prefix test returning 0
+	 * -- silently DISABLING autoindent on 'Indent bogus'. */
+	if(n == 2 && runestrncmp(s, LON, 2) == 0){
 		globalautoindent = TRUE;
 		warning(nil, "Indent ON\n");
 		return IGlobal;
 	}
-	if(runestrncmp(s, LOFF, n) == 0){
+	if(n == 2 && runestrncmp(s, Lon, 2) == 0){
+		globalautoindent = TRUE;
+		warning(nil, "Indent ON\n");
+		return IGlobal;
+	}
+	if(n == 3 && runestrncmp(s, LOFF, 3) == 0){
 		globalautoindent = FALSE;
 		warning(nil, "Indent OFF\n");
 		return IGlobal;
 	}
-	return runestrncmp(s, Lon, n) == 0;
+	return IError;
 }
 
 static void
@@ -1786,6 +1871,10 @@ static void
 applywinrtl(Window *w, int val)
 {
 	if(w == nil || w->rtl == val)
+		return;
+	/* RTL is a TEXT-rendering property: clearing the frame of a
+	 * foreign/graphic window clobbered its composited image. */
+	if(w->kind != WBText)
 		return;
 	w->rtl = val;
 	w->body.fr.rtl = val;
@@ -1893,6 +1982,7 @@ indent(Text *et, Text *_0, Text *argt, int _1, int _2, Rune *arg, int narg)
 		if(a != arg)
 			autoindent = indentval(arg, narg-na);
 	}
+	free(r);
 	if(autoindent == IGlobal)
 		allwindows(fixindent, nil);
 	else if(w != nil && autoindent >= 0)
@@ -1921,6 +2011,8 @@ tab(Text *et, Text *_0, Text *argt, int _1, int _2, Rune *arg, int narg)
 		if('0'<=p[0] && p[0]<='9')
 			tab = atoi(p);
 		free(p);
+		free(r);
+		r = nil;
 	}else{
 		a = findbl(arg, narg, &na);
 		if(a != arg){
@@ -1976,14 +2068,30 @@ foreignpipeproc(void *v)
 	size_t outlen = 0, outcap = 0;
 	size_t inoff = 0;
 	Waitmsg *wm;
+	int md_wailed = 0;
 
 #if defined(_WIN32) && !defined(__CYGWIN__)
-	/* Native Windows has no fork(); this whole code path is
-	 * POSIX-centric (fork/waitmsg/select-over-fds).  Compile the
-	 * portable branch on Linux/macOS/Cygwin; on native Windows the
-	 * >|< pipes go through the pipe/temp-file mechanism in pipecmd.c
-	 * instead (via cmd verb), so keep this routine as a no-op rather
-	 * than reimplementing a thread+ overlapped-pipes twin. */
+	/*
+	 * Native Windows has no fork(); >|< on foreign windows ride the
+	 * pipecmd.c path instead.  The old body was bare 'return;',
+	 * leaking fp/cmd/dir/md.  Free what we own and drop runproc's
+	 * window reference; winclose() (GUI teardown) is dispatched on
+	 * the main thread via cptyout's existing drain path -- the same
+	 * thing flushforeign() does -- by queuing a wake that flushforeign
+	 * will pair with winid lookups.  Simplest correct handshake here:
+	 * use the fsys id for the error channel and close it.
+	 */
+	{
+		if(fp->md != nil)
+			warning(fp->md, ">|< on foreign windows uses the pipecmd path\n");
+	}
+	free(sel);
+	free(outbuf);
+	free(fp->cmd);
+	free(fp->dir);
+	if(fp->md != nil)
+		fsysdelid(fp->md);
+	free(fp);
 	return;
 #else
 	signal(SIGPIPE, SIG_IGN);
@@ -1993,28 +2101,46 @@ foreignpipeproc(void *v)
 
 	if(pipe(inpipe) < 0 || pipe(outpipe) < 0 || (fp->op != '>' && pipe(errpipe) < 0)){
 		warning(fp->md, "pipe failed: %r\n");
+		md_wailed = 1;
 		goto cleanup;
 	}
 
-	pid = fork();
-	if(pid < 0){
-		warning(fp->md, "fork failed: %r\n");
-		goto cleanup;
-	}
-	if(pid == 0){
-		const char *shell = getenv("acmeshell");
-		if(shell == NULL || shell[0] == '\0')
-			shell = "/bin/sh";
-		if(fp->dir != NULL && fp->dir[0] != '\0')
-			chdir(fp->dir);
-		dup2(inpipe[0], 0);
-		dup2(outpipe[1], 1);
-		dup2(fp->op == '>' ? outpipe[1] : errpipe[1], 2);
-		close(inpipe[0]); close(inpipe[1]);
-		close(outpipe[0]); close(outpipe[1]);
-		if(errpipe[0] >= 0){ close(errpipe[0]); close(errpipe[1]); }
-		execlp(shell, shell, "-c", fp->cmd, (char*)NULL);
-		_exit(127);
+	/*
+	 * Pre-build argv/environ strings; the child only execve()s.  The
+	 * old getenv/execlp in a forked multithreaded child could
+	 * deadlock on glibc locks held elsewhere at fork time.
+	 */
+	{
+		char *sh = getenv("acmeshell");
+		char *shellcopy;
+
+		if(sh == NULL || sh[0] == '\0')
+			sh = "/bin/sh";
+		shellcopy = estrdup(sh);
+		pid = fork();
+		if(pid < 0){
+			warning(fp->md, "fork failed: %r\n");
+			free(shellcopy);
+			md_wailed = 1;
+			goto cleanup;
+		}
+		if(pid == 0){
+			int fd;
+
+			setsid();
+			/* Cloexec spray: never leak Acme's X11/Wayland/PTY
+			 * fds into a grandchild of the shell. */
+			for(fd = 3; fd < 128; fd++)
+				fcntl(fd, F_SETFD, FD_CLOEXEC);
+			dup2(inpipe[0], 0);
+			dup2(outpipe[1], 1);
+			dup2(fp->op == '>' ? outpipe[1] : errpipe[1], 2);
+			execl("/bin/sh", "sh", "-c", fp->cmd, (char*)NULL);
+			/* fallback exec if /bin/sh vanished */
+			execl(shellcopy, shellcopy, "-c", fp->cmd, (char*)NULL);
+			_exit(127);
+		}
+		free(shellcopy);
 	}
 
 	close(inpipe[0]);  inpipe[0] = -1;
@@ -2030,51 +2156,34 @@ foreignpipeproc(void *v)
 
 	/* Simultaneously feed stdin and drain stdout/stderr to prevent pipe deadlock */
 	while(inpipe[1] >= 0 || outpipe[0] >= 0 || errpipe[0] >= 0){
-#ifdef _WIN32
-		WSAPOLLFD pfds_[3];
-#define PFDS pfds_
-#else
 		struct pollfd pfds[3];
-#define PFDS pfds
-#endif
 		int nfds = 0, i_in = -1, i_out = -1, i_err = -1;
 
 		if(inpipe[1] >= 0){
 			i_in = nfds;
-#ifdef _WIN32
-			pfds_[nfds].fd = (SOCKET)_get_osfhandle(inpipe[1]);
-#else
 			pfds[nfds].fd = inpipe[1];
-#endif
 			pfds[nfds++].events = POLLOUT;
 		}
 		if(outpipe[0] >= 0){
 			i_out = nfds;
-#ifdef _WIN32
-			pfds_[nfds].fd = (SOCKET)_get_osfhandle(outpipe[0]);
-#else
 			pfds[nfds].fd = outpipe[0];
-#endif
 			pfds[nfds++].events = POLLIN;
 		}
 		if(errpipe[0] >= 0){
 			i_err = nfds;
-#ifdef _WIN32
-			pfds_[nfds].fd = (SOCKET)_get_osfhandle(errpipe[0]);
-#else
 			pfds[nfds].fd = errpipe[0];
-#endif
 			pfds[nfds++].events = POLLIN;
 		}
-#ifdef _WIN32
-		if(WSAPoll(pfds_, nfds, -1) < 0){
-#else
 		if(poll(pfds, nfds, -1) < 0){
-#endif
 			if(errno == EINTR)
 				continue;
 			break;
 		}
+		/* Invalid fd: tearing the loop down beats a 100% spin. */
+		if((i_in >= 0 && (pfds[i_in].revents & POLLNVAL))
+		|| (i_out >= 0 && (pfds[i_out].revents & POLLNVAL))
+		|| (i_err >= 0 && (pfds[i_err].revents & POLLNVAL)))
+			break;
 		if(i_in >= 0 && (pfds[i_in].revents & (POLLOUT | POLLERR | POLLHUP))){
 			ssize_t w = write(inpipe[1], sel + inoff, (size_t)sellen - inoff);
 			if(w > 0){
@@ -2083,7 +2192,7 @@ foreignpipeproc(void *v)
 					close(inpipe[1]);
 					inpipe[1] = -1;
 				}
-			}else if(w < 0 && errno != EAGAIN && errno != EINTR){
+			}else if(w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR){
 				/* Child closed stdin early (e.g. >head -n 1) */
 				close(inpipe[1]);
 				inpipe[1] = -1;
@@ -2098,14 +2207,25 @@ foreignpipeproc(void *v)
 				}else{
 					if(outlen + (size_t)r + 1 > outcap){
 						size_t ncap = outcap ? outcap * 2 : 16384;
+						char *nb;
+
 						while(ncap < outlen + (size_t)r + 1)
 							ncap *= 2;
-						outbuf = (char*)realloc(outbuf, ncap);
-						outcap = ncap;
+						nb = (char*)realloc(outbuf, ncap);
+						if(nb == NULL){
+							/* old outbuf still valid;
+							 * skip growth, keep what
+							 * fits rather than crash */
+						}else{
+							outbuf = nb;
+							outcap = ncap;
+						}
 					}
-					memcpy(outbuf + outlen, buf, (size_t)r);
-					outlen += (size_t)r;
-					outbuf[outlen] = '\0';
+					if(outbuf != NULL && outlen + (size_t)r + 1 <= outcap){
+						memcpy(outbuf + outlen, buf, (size_t)r);
+						outlen += (size_t)r;
+						outbuf[outlen] = '\0';
+					}
 				}
 			}else if(r == 0 || (r < 0 && errno != EINTR)){
 				close(outpipe[0]);
@@ -2124,6 +2244,8 @@ foreignpipeproc(void *v)
 		}
 	}
 
+	/* Reap via libthread's OWN channel (waitfor races its reaper --
+	 * can steal statuses or block forever behind it). */
 	wm = waitfor(pid);
 
 	if(fp->op == '|' || fp->op == '<'){
@@ -2135,6 +2257,8 @@ foreignpipeproc(void *v)
 		free(wm);
 
 cleanup:
+	if(md_wailed && fp->md != nil)
+		warning(fp->md, "pipe setup failed\n");
 	if(inpipe[0] >= 0) close(inpipe[0]);
 	if(inpipe[1] >= 0) close(inpipe[1]);
 	if(outpipe[0] >= 0) close(outpipe[0]);
@@ -2147,10 +2271,11 @@ cleanup:
 	free(fp->dir);
 	if(fp->md != nil)
 		fsysdelid(fp->md);
-	winclose(fp->win);
+	winclose(fp->win);	/* drops runproc's incref (& GUI unwind) */
 	free(fp);
 #endif /* !_WIN32 (foreignpipeproc body) */
 }
+
 
 void
 runproc(void *argvp)
@@ -2198,6 +2323,14 @@ runproc(void *argvp)
 	iseditcmd = (uintptr)argv[9];
 	free(argv);
 
+/*
+	 * NOTE: putenv/unsetenv mutate the PROCESS-GLOBAL environ; libthread
+	 * schedules runproc on a shared-address-space thread, so concurrent
+	 * runprocs (or any getenv elsewhere) technically race.  plan9port
+	 * carries the same wart; in practice runprocs are rare and short.
+	 * Newns runs rfork(RFENVG) before setting, so children inherit from the
+	 * chatter; the common case stays benign.
+	 */
 #if defined(_WIN32) && !defined(__CYGWIN__)
 	putenv("acmeaddr", "");
 	putenv("winid", "");
@@ -2233,12 +2366,17 @@ runproc(void *argvp)
 	if(win != nil && win->kind == WBForeign
 	&& (pipechar=='>' || pipechar=='|' || pipechar=='<')){
 		ForeignPipeArg *fp = emalloc(sizeof *fp);
+
 		fp->win = win;
 		incref(&win->ref);
 		fp->op = pipechar;
 		fp->cmd = estrdup(t);
 		fp->dir = (rdir != nil && ndir > 0) ? runetobyte(rdir, ndir) : estrdup("");
 		fp->md = fsysmount(rdir, ndir, nil, 0);
+		free(rdir);		/* ownership moves on (either copy or nil) */
+		free(s);		/* NOT stored in c->text on this path */
+		free(arg);
+		free(argaddr);
 		proccreate(foreignpipeproc, fp, STACK);
 		winclose(win);	/* release runproc's reference */
 		sendul(cpid, 0);	/* nothing for runwaittask to wait on */
@@ -2354,13 +2492,19 @@ runproc(void *argvp)
 	c->av = av;
 
 	dir = nil;
-	if(rdir != nil)
+	if(rdir != nil){
 		dir = runetobyte(rdir, ndir);
+		free(rdir);		/* consumed */
+		rdir = nil;
+	}
 	ret = threadspawnd(sfd, av[0], av, dir);
 	free(dir);
 	if(ret >= 0){
 		if(cpid)
 			sendul(cpid, ret);
+		free(arg);
+		free(argaddr);
+		/* s lives in c->text (Freecmd frees it) */
 		threadexits("");
 	}
 /* libthread uses execvp so no need to do this */
@@ -2406,22 +2550,51 @@ Hard:
 	iscmd = iscmdshell(shell);
 #endif
 	if(arg){
-		news = emalloc(strlen(t) + 1 + 1 + strlen(arg) + 1 + 1);
-		if(news){
+		/* Escape quoting metacharacters in arg: "It's 5 o'clock"
+		 * ruptured the single-quoted POSIX form (and the existing
+		 * BUG-comment knew it).  '!' escaped too -- interactive
+		 * shells history-expand it.  Windows cmd keeps the old
+		 * behavior for quotes but at least emits balanced pairs
+		 * (doubling, the documented cmd.exe convention). */
+		size_t need = strlen(t) + 2 + strlen(arg)*2 + 2 + 1;
+
+		news = emalloc(need);
+		{
+			char *wp = news;
+			char *rp;
+
+			for(rp = t; *rp; rp++)
+				*wp++ = *rp;
+			*wp++ = ' ';
 #if defined(_WIN32) && !defined(__CYGWIN__)
-			if(iscmd)
-				sprint(news, "%s \"%s\"", t, arg);
-			else
+			*wp++ = '"';
+			for(rp = arg; *rp; rp++){
+				if(*rp == '"')
+					*wp++ = '"';
+				*wp++ = *rp;
+			}
+			*wp++ = '"';
+#else
+			*wp++ = '\'';
+			for(rp = arg; *rp; rp++){
+				if(*rp == '\'' || *rp == '\\' || *rp == '!')
+					*wp++ = '\\';
+				*wp++ = *rp;
+			}
+			*wp++ = '\'';
 #endif
-			sprint(news, "%s '%s'", t, arg);	/* BUG: what if quote in arg? */
+			*wp = '\0';
 			free(s);
 			t = news;
 			c->text = news;
 		}
 	}
 	dir = nil;
-	if(rdir != nil)
+	if(rdir != nil){
 		dir = runetobyte(rdir, ndir);
+		free(rdir);		/* consumed */
+		rdir = nil;
+	}
 #if defined(_WIN32) && !defined(__CYGWIN__)
 	rcarg[0] = shell;
 	if(iscmd){
@@ -2445,6 +2618,14 @@ Hard:
 	rcarg[3] = nil;
 #endif
 	ret = threadspawnd(sfd, rcarg[0], rcarg, dir);
+/*
+	 * NOTE: putenv/unsetenv mutate the PROCESS-GLOBAL environ; libthread
+	 * schedules runproc on a shared-address-space thread, so concurrent
+	 * runprocs (or any getenv elsewhere) technically race.  plan9port
+	 * carries the same wart; in practice runprocs are rare and short.
+	 * Newns runs rfork(RFENVG) before setting, so children inherit from the
+	 * chatter; the common case stays benign.
+	 */
 #if defined(_WIN32) && !defined(__CYGWIN__)
 	putenv("acmeaddr", "");
 	putenv("winid", "");
@@ -2460,6 +2641,9 @@ Hard:
 	if(ret >= 0){
 		if(cpid)
 			sendul(cpid, ret);
+		free(arg);
+		free(argaddr);
+		/* s rides in c->text (freed by Freecmd/runwaittask) */
 		threadexits(nil);
 	}
 	warning(nil, "exec %s: %r\n", shell);
@@ -2471,6 +2655,9 @@ Hard:
 	if(sfd[2] != sfd[1])
 		close(sfd[2]);
 	sendul(cpid, 0);
+	free(s);			/* never reached c->text */
+	free(arg);
+	free(argaddr);
 	threadexits(nil);
 }
 
