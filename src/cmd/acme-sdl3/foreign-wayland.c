@@ -109,6 +109,7 @@ struct WlSurface
 	/* xdg_surface.set_window_geometry (double-buffered, surface-local) */
 	int			geom_set;
 	int32_t			geom_x, geom_y, geom_w, geom_h;
+	int			fullscreen;	/* xdg_toplevel FULLSCREEN state */
 	int			pending_geom_set;
 	int32_t			pending_geom_x, pending_geom_y, pending_geom_w, pending_geom_h;
 	WlFrameCb		*frame_cbs;
@@ -2227,8 +2228,27 @@ xwl_slot_thread(void *arg)
 			root_w = init_w;
 			root_h = init_h;
 		}
-		atom_wm_proto = XInternAtom(xdpy, "WM_PROTOCOLS", False);
-		atom_wm_del = XInternAtom(xdpy, "WM_DELETE_WINDOW", False);
+		{
+			Atom sup, fs;
+			Atom supported[6];
+			int nsup = 0;
+
+			atom_wm_proto = XInternAtom(xdpy, "WM_PROTOCOLS", False);
+			atom_wm_del = XInternAtom(xdpy, "WM_DELETE_WINDOW", False);
+			/* GTK3 DISABLES its fullscreen menu item unless the
+			 * root advertises support -- without this line the
+			 * ClientMessage below never even gets sent. */
+			sup = XInternAtom(xdpy, "_NET_SUPPORTED", False);
+			fs = XInternAtom(xdpy, "_NET_WM_STATE_FULLSCREEN", False);
+			supported[nsup++] = fs;
+			supported[nsup++] = XInternAtom(xdpy, "_NET_WM_STATE", False);
+			supported[nsup++] = XInternAtom(xdpy, "_NET_WM_STATE_FOCUSED", False);
+			supported[nsup++] = atom_wm_proto;
+			supported[nsup++] = atom_wm_del;
+			XChangeProperty(xdpy, xroot, sup, XA_ATOM, 32,
+				PropModeReplace, (unsigned char*)supported, nsup);
+			(void)sup; (void)fs;
+		}
 		x11_init_menu_atoms(xdpy, &matoms);
 		xwl_clip_init(xdpy, xroot, &xclip);
 		xclip_inited = 1;
@@ -2524,6 +2544,77 @@ xwl_slot_thread(void *arg)
 				case SelectionRequest:
 					xwl_clip_handle_request(xdpy, &xclip, &ev.xselectionrequest);
 					break;
+
+				case ClientMessage: {
+					Atom wm_state, fs, st1;
+					Window w = ev.xclient.window;
+					Atom actual;
+					int fmt;
+					unsigned long n, after;
+					unsigned char *pd = NULL;
+					Atom *lst = NULL;
+					int i, have = 0, want;
+					Atom *upd;
+					int nu;
+
+					st1 = XInternAtom(xdpy, "_NET_WM_STATE", False);
+
+					if(ev.xclient.message_type != st1
+					|| ev.xclient.format != 32)
+						break;
+					fs = XInternAtom(xdpy, "_NET_WM_STATE_FULLSCREEN", False);
+					if((Atom)ev.xclient.data.l[1] != fs
+					&& (Atom)ev.xclient.data.l[2] != fs)
+						break;
+					/* Our WM: track managed windows only
+					 * (membership in the managed[] set). */
+					{
+						int f2 = 0, i2;
+
+						for(i2 = 0; i2 < nmanaged; i2++)
+							if(managed[i2] == w)
+								f2 = 1;
+						if(!f2)
+							break;
+					}
+					wm_state = st1;
+					if(XGetWindowProperty(xdpy, w, wm_state, 0, 64, False,
+						XA_ATOM, &actual, &fmt, &n, &after, &pd) == Success
+					&& pd != NULL && fmt == 32){
+						lst = (Atom*)pd;
+						for(i = 0; (unsigned long)i < n; i++)
+							if(lst[i] == fs)
+								have = 1;
+					}
+					want = have;
+					switch(ev.xclient.data.l[0]){
+					case 0: want = 0; break;
+					case 1: want = 1; break;
+					case 2: want = !have; break;
+					}
+					if(want != have){
+						upd = (Atom*)malloc(((n > 0 ? n : 0) + 1) * sizeof(Atom));
+						nu = 0;
+						if(pd != NULL)
+							for(i = 0; (unsigned long)i < n; i++)
+								if(lst[i] != fs)
+									upd[nu++] = lst[i];
+						if(want)
+							upd[nu++] = fs;
+						if(nu > 0)
+							XChangeProperty(xdpy, w, wm_state, XA_ATOM, 32,
+								PropModeReplace, (unsigned char*)upd, nu);
+						else
+							XDeleteProperty(xdpy, w, wm_state);
+						free(upd);
+						if(wl_debug)
+							fprintf(stderr, "foreign-xwl: fullscreen %s win=0x%lx\n",
+								want ? "ON" : "OFF", (unsigned long)w);
+					}
+					if(pd != NULL)
+						XFree(pd);
+					break;
+				}
 				case SelectionClear:
 					if(ev.xselectionclear.selection == xclip.clipboard){
 						xclip.owns = 0;
@@ -2964,9 +3055,14 @@ send_configure_surface(WlSurface *surf)
 		st = wl_array_add(&states, sizeof *st);
 		if(st) *st = XDG_TOPLEVEL_STATE_ACTIVATED;
 	}
-	/* All four edges tiled inside an Acme pane; only legal from
-	 * xdg_toplevel v2 (where the TILED_* enums were introduced) */
-	if(wl_resource_get_version(surf->xdg_toplevel) >= XDG_TOPLEVEL_STATE_TILED_LEFT_SINCE_VERSION){
+	/* EVERY configure must carry FULLSCREEN while the client asked
+	 * for it -- one omitted flag (focus change, pane resize) and
+	 * Firefox drops DOM fullscreen instantly.  While fullscreen,
+	 * MAXIMIZED/TILED stay OFF (mutually exclusive presentation). */
+	if(surf->fullscreen){
+		st = wl_array_add(&states, sizeof *st);
+		if(st) *st = XDG_TOPLEVEL_STATE_FULLSCREEN;
+	}else if(wl_resource_get_version(surf->xdg_toplevel) >= XDG_TOPLEVEL_STATE_TILED_LEFT_SINCE_VERSION){
 		st = wl_array_add(&states, sizeof *st);
 		if(st) *st = XDG_TOPLEVEL_STATE_TILED_LEFT;
 		st = wl_array_add(&states, sizeof *st);
@@ -5522,8 +5618,41 @@ static void tl_set_max(struct wl_client *c, struct wl_resource *r, int32_t w, in
 static void tl_set_min(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) { (void)c;(void)r;(void)w;(void)h; }
 static void tl_set_maximized(struct wl_client *c, struct wl_resource *r) { (void)c;(void)r; }
 static void tl_unset_maximized(struct wl_client *c, struct wl_resource *r) { (void)c;(void)r; }
-static void tl_set_fullscreen(struct wl_client *c, struct wl_resource *r, struct wl_resource *o) { (void)c;(void)r;(void)o; }
-static void tl_unset_fullscreen(struct wl_client *c, struct wl_resource *r) { (void)c;(void)r; }
+
+/* Pane-local fullscreen: flag the surface and IMMEDIATELY re-configure
+ * with the same (non-zero!) pane dims -- the client learns its
+ * fullscreen target size is exactly the Embed pane. */
+static void
+tl_set_fullscreen(struct wl_client *c, struct wl_resource *r,
+	struct wl_resource *output)
+{
+	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(r);
+
+	(void)c;
+	(void)output;
+	if(surf == NULL || surf->slot == NULL)
+		return;
+	surf->fullscreen = 1;
+	if(wl_debug)
+		fprintf(stderr, "foreign-wl: toplevel fullscreen ON surf=%p\n", (void*)surf);
+	send_configure_surface(surf);
+	slot_request_paint(surf->slot);
+}
+
+static void
+tl_unset_fullscreen(struct wl_client *c, struct wl_resource *r)
+{
+	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(r);
+
+	(void)c;
+	if(surf == NULL || surf->slot == NULL)
+		return;
+	surf->fullscreen = 0;
+	if(wl_debug)
+		fprintf(stderr, "foreign-wl: toplevel fullscreen OFF surf=%p\n", (void*)surf);
+	send_configure_surface(surf);
+	slot_request_paint(surf->slot);
+}
 static void tl_set_minimized(struct wl_client *c, struct wl_resource *r) { (void)c;(void)r; }
 
 static const struct xdg_toplevel_interface toplevel_impl = {

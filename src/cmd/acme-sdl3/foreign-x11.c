@@ -77,6 +77,8 @@ struct X11Slot
 	int		unmap_pending;	/* client-initiated UnmapNotify grace active */
 	struct timespec	unmap_at;
 	int		exit_state;	/* 0=running, 1=closed cleanly, -1=failed */
+	int		fullscreen;	/* pane-local _NET_WM_STATE_FULLSCREEN */
+	int		hover_focus;	/* focus handed to this child via pointer entry */
 	int		exit_code;	/* monitor exit code when reaped */
 	char		errbuf[256];
 	char		*title;		/* initial name for auto-adopted Acme tag */
@@ -119,6 +121,9 @@ static Atom		atom_net_wm_name;
 static Atom		atom_net_wm_window_type_dialog;
 static Atom		atom_net_wm_window_type_utility;
 static Atom		atom_net_wm_window_type_splash;
+static Atom		atom_net_wm_state;
+static Atom		atom_net_wm_state_fs;
+static Atom		atom_net_wm_state_focused;
 static Atom		atom_net_wm_window_type_menu;
 static Atom		atom_net_wm_window_type_popup_menu;
 static Atom		atom_net_wm_window_type_dropdown_menu;
@@ -949,6 +954,100 @@ window_ids_equal(Window a, Window b)
 	return a != None && b != None && a == b;
 }
 
+
+/* Read-modify-write a comma-capable atom LIST property (_NET_WM_STATE
+ * and friends): adding or removing exactly ONE atom while preserving
+ * all the others.  Overwriting wholesale would drop sibling state
+ * (FULLSCREEN wiped by a FOCUSED transition and vice versa). */
+static void
+x11_atom_list_set(Display *dpy, Window w, Atom prop, Atom item, int want)
+{
+	Atom actual = None;
+	int fmt = 0, i, n;
+	unsigned long nitems = 0, after = 0;
+	unsigned char *pdata = NULL;
+	Atom *list, *out;
+	int have = 0;
+
+	if(prop == None || item == None || w == None)
+		return;
+	if(XGetWindowProperty(dpy, w, prop, 0, 64, False, XA_ATOM,
+		&actual, &fmt, &nitems, &after, &pdata) == Success
+	&& pdata != NULL && fmt == 32){
+		list = (Atom*)pdata;
+		out = (Atom*)malloc((nitems + 1) * sizeof(Atom));
+		if(out == NULL){
+			XFree(pdata);
+			return;
+		}
+		for(i = 0, n = 0; (unsigned long)i < nitems; i++){
+			if(list[i] == item){
+				have = 1;
+				if(!want)
+					continue;	/* drop */
+			}
+			out[n++] = list[i];
+		}
+		if(want && !have && n <= 64)
+			out[n++] = item;
+		if(n > 0)
+			XChangeProperty(dpy, w, prop, XA_ATOM, 32,
+				PropModeReplace, (unsigned char*)out, n);
+		else
+			XDeleteProperty(dpy, w, prop);
+		free(out);
+	}else if(want){
+		Atom one = item;
+
+		XChangeProperty(dpy, w, prop, XA_ATOM, 32,
+			PropModeReplace, (unsigned char*)&one, 1);
+	}
+	if(pdata != NULL)
+		XFree(pdata);
+}
+
+static int
+x11_has_protocol(Display *dpy, Window w, Atom protos_atom, Atom want)
+{
+	Atom *p = NULL;
+	int n = 0, i, yes = 0;
+
+	if(protos_atom == None || want == None)
+		return 0;
+	if(XGetWMProtocols(dpy, w, &p, &n) && p != NULL){
+		for(i = 0; i < n; i++)
+			if(p[i] == want){
+				yes = 1;
+				break;
+			}
+		XFree(p);
+	}
+	return yes;
+}
+
+/* ICCCM WM_TAKE_FOCUS: GTK3/Firefox gate real keyboard activation on
+ * this client-message when the protocol is advertised. */
+static void
+x11_send_take_focus(Display *dpy, Window w, Time ts)
+{
+	if(atom_wm_protocols == None || atom_wm_take_focus == None)
+		return;
+	if(!x11_has_protocol(dpy, w, atom_wm_protocols, atom_wm_take_focus))
+		return;
+	{
+		XClientMessageEvent cm;
+
+		memset(&cm, 0, sizeof cm);
+		cm.type = ClientMessage;
+		cm.window = w;
+		cm.message_type = atom_wm_protocols;
+		cm.format = 32;
+		cm.data.l[0] = (long)atom_wm_take_focus;
+		cm.data.l[1] = (long)(ts != CurrentTime ? ts : CurrentTime);
+		XSendEvent(dpy, w, False, NoEventMask, (XEvent*)&cm);
+	}
+}
+
 static void
 focus_slot_locked(X11Slot *s)
 {
@@ -963,6 +1062,12 @@ focus_slot_locked(X11Slot *s)
 	XSetInputFocus(x11_dpy, s->child, RevertToParent, CurrentTime);
 	/* Optimistic: the FocusIn on s->child confirms it. */
 	x11_focus_child = s->child;
+	/* EWMH twin of the X focus: GTK3 apps query _NET_WM_STATE_
+	 * FOCUSED for styling chrome; without it text fields render
+	 * unfocused even with the caret blinking. */
+	x11_atom_list_set(x11_dpy, s->child, atom_net_wm_state,
+		atom_net_wm_state_focused, 1);
+	s->hover_focus = 1;
 	/* The embedded child just took input: drop any phantom modifier
 	 * or button state SDL3 tracked while Acme owned the keyboard. */
 	sdl3_reset_input_state();
@@ -2265,6 +2370,79 @@ x11_watcher_thread(void *arg)
 
 			XNextEvent(x11_dpy, &ev);
 			switch(ev.type){
+			case ClientMessage:
+				if(ev.xclient.message_type == atom_net_wm_state
+				&& ev.xclient.format == 32){
+					/* GTK/Firefox ask the ROOT window for
+					 * state changes; the host WM ignores
+					 * messages about OUR reparented
+					 * children, so we honor them here:
+					 * pane-local fullscreen. */
+					for(s = x11_slots; s != NULL; s = s->next){
+						if(s->child != ev.xclient.window)
+							continue;
+						if(ev.xclient.data.l[1] != (long)atom_net_wm_state_fs
+						&& ev.xclient.data.l[2] != (long)atom_net_wm_state_fs)
+							break;
+						{
+							long act = ev.xclient.data.l[0];
+							int want = s->fullscreen;
+
+							if(act == 0)
+								want = 0;
+							else if(act == 1)
+								want = 1;
+							else if(act == 2)
+								want = !s->fullscreen;
+							if(want != s->fullscreen){
+								s->fullscreen = want;
+								x11_atom_list_set(x11_dpy,
+									s->child, atom_net_wm_state,
+									atom_net_wm_state_fs, want);
+								XFlush(x11_dpy);
+							}
+						}
+						break;
+					}
+				}
+				break;
+
+			case EnterNotify:
+				/* Focus-follows-mouse INTO embeds.  Filters:
+				 * grabs (Firefox menus/popups spam
+				 * NotifyGrab/NotifyUngrab), inferior detail
+				 * (movement among the child's own subwindows),
+				 * and buttons-down (dragging an Acme handle
+				 * across a pane must not yank focus). */
+				if(ev.xcrossing.mode != NotifyNormal
+				|| ev.xcrossing.detail == NotifyInferior
+				|| (ev.xcrossing.state & (Button1Mask | Button2Mask | Button3Mask)))
+					break;
+				for(s = x11_slots; s != NULL; s = s->next){
+					if(s->container != ev.xcrossing.window)
+						continue;
+					{
+						Window cur = None;
+						int rev;
+
+						XGetInputFocus(x11_dpy, &cur, &rev);
+						/* Steal only from within our
+						 * own window tree (host or a
+						 * sibling child) or from the
+						 * pointer-focus anomaly
+						 * (cur == PointerRoot /
+						 * NotifyPointer artifacts):
+						 * never from a foreign
+						 * desktop app. */
+						if(cur == x11_host || cur == PointerRoot
+						|| (x11_focus_child != None && cur == x11_focus_child)
+						|| cur == s->child)
+							focus_slot_locked(s);
+					}
+					break;
+				}
+				break;
+
 			case ButtonPress:
 				if(ev.xbutton.window == x11_host){
 					/* Drag born on Acme itself: lock the
@@ -2397,6 +2575,31 @@ x11_watcher_thread(void *arg)
 					 * never leave the pointer grabbed. */
 					if(ev.xfocus.mode == NotifyUngrab)
 						x11_end_drag_grab_locked();
+				}else if(ev.type == FocusIn
+				&& ev.xfocus.window == x11_host
+				&& ev.xfocus.mode == NotifyNormal
+				&& ev.xfocus.detail != NotifyInferior){
+					/* Workspace/Alt-Tab return with the
+					 * pointer ALREADY parked over an
+					 * embed: EnterNotify won't refire.
+					 * Query and hand focus to whoever
+					 * sits under it. */
+					Window rr, cc;
+					int rx, ry, wx, wy;
+					unsigned int msk;
+					X11Slot *hit = NULL;
+
+					if(XQueryPointer(x11_dpy, x11_host,
+						&rr, &cc, &rx, &ry, &wx, &wy, &msk)
+					&& !(msk & (Button1Mask | Button2Mask | Button3Mask))){
+						for(s = x11_slots; s != NULL; s = s->next)
+							if(s->container == cc || s->child == cc){
+								hit = s;
+								break;
+							}
+					}
+					if(hit != NULL)
+						focus_slot_locked(hit);
 				}
 				for(s = x11_slots; s != NULL; s = s->next){
 					if(s->child == ev.xfocus.window){
@@ -2891,6 +3094,9 @@ x11_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 	atom_net_wm_window_type_dialog = XInternAtom(x11_dpy, "_NET_WM_WINDOW_TYPE_DIALOG", False);
 	atom_net_wm_window_type_utility = XInternAtom(x11_dpy, "_NET_WM_WINDOW_TYPE_UTILITY", False);
 	atom_net_wm_window_type_splash = XInternAtom(x11_dpy, "_NET_WM_WINDOW_TYPE_SPLASH", False);
+	atom_net_wm_state = XInternAtom(x11_dpy, "_NET_WM_STATE", False);
+	atom_net_wm_state_fs = XInternAtom(x11_dpy, "_NET_WM_STATE_FULLSCREEN", False);
+	atom_net_wm_state_focused = XInternAtom(x11_dpy, "_NET_WM_STATE_FOCUSED", False);
 	atom_net_wm_window_type_menu = XInternAtom(x11_dpy, "_NET_WM_WINDOW_TYPE_MENU", False);
 	atom_net_wm_window_type_popup_menu = XInternAtom(x11_dpy, "_NET_WM_WINDOW_TYPE_POPUP_MENU", False);
 	atom_net_wm_window_type_dropdown_menu = XInternAtom(x11_dpy, "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU", False);
@@ -3044,12 +3250,11 @@ create_slot_locked(int x, int y, int w, int h)
 	s->visible = 1;
 	s->next = x11_slots;
 	x11_slots = s;
-	/* Button masks on the container give the watcher ButtonRelease
-	 * copies for chords that END over an embed (buttons_held needs
-	 * those to release the drag grab at zero).  No EnterWindowMask:
-	 * the watcher has no EnterNotify case. */
+	/* Button masks give the watcher ButtonRelease copies for chords
+	 * that END over an embed; EnterWindowMask drives the
+	 * focus-follows-mouse handler in the watcher. */
 	add_event_mask_locked(s->container,
-		ButtonPressMask | ButtonReleaseMask);
+		ButtonPressMask | ButtonReleaseMask | EnterWindowMask);
 	x11_sync_shield_locked();
 	XSync(x11_dpy, False);
 	return s;
@@ -3476,13 +3681,27 @@ x11_focus(void *handle)
 	pthread_mutex_unlock(&x11_mu);
 }
 
+/* TRUE if ANY slot received pointer-driven focus and still displays
+ * its focused state: even with x11_focus_child cleared, the child's
+ * _NET_WM_STATE_FOCUSED must come down before we return to typing. */
+static int
+x11_any_hover_focus(void)
+{
+	X11Slot *s;
+
+	for(s = x11_slots; s != NULL; s = s->next)
+		if(s->hover_focus)
+			return 1;
+	return 0;
+}
+
 static void
 x11_unfocus(void)
 {
 	if(!x11_started)
 		return;
 	pthread_mutex_lock(&x11_mu);
-	if(x11_focus_child == None){
+	if(x11_focus_child == None && !x11_any_hover_focus()){
 		pthread_mutex_unlock(&x11_mu);
 		return;
 	}
@@ -3497,6 +3716,16 @@ x11_unfocus(void)
 	&& x11_prim_copy_state == 0 && x11_host != None){
 		if(x11_debug)
 			fprintf(stderr, "foreign-x11: unfocus -> host=0x%lx\n", (unsigned long)x11_host);
+		/* Dismount EWMH focused state from EVERY child that got it
+		 * via pointer entry (usually one; walks all for safety). */
+		for(X11Slot *hs = x11_slots; hs != NULL; hs = hs->next){
+			if(hs->hover_focus && hs->child != None){
+				x11_atom_list_set(x11_dpy, hs->child,
+					atom_net_wm_state,
+					atom_net_wm_state_focused, 0);
+				hs->hover_focus = 0;
+			}
+		}
 		XSetInputFocus(x11_dpy, x11_host, RevertToParent, CurrentTime);
 		XFlush(x11_dpy);
 		/* Track honestly: after returning focus to the host, no child
@@ -3605,6 +3834,14 @@ undock_locked(X11Slot *s)
 	XUnmapWindow(x11_dpy, s->container);
 	XSync(x11_dpy, False);
 	ignore_window_locked(s->child);
+	/* Pane-fullscreen is OUR concept; popping out should arrive as a
+	 * NORMAL window, not inherit _NET_WM_STATE_FULLSCREEN into the
+	 * host WM's true-fullscreen layout. */
+	if(s->fullscreen){
+		s->fullscreen = 0;
+		x11_atom_list_set(x11_dpy, s->child, atom_net_wm_state,
+			atom_net_wm_state_fs, 0);
+	}
 	XReparentWindow(x11_dpy, s->child, root, rx, ry);
 	XMapWindow(x11_dpy, s->child);
 	XUngrabServer(x11_dpy);

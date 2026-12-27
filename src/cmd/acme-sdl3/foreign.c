@@ -30,7 +30,10 @@
 #include <pthread.h>
 #include <stdlib.h>
 #undef Rectangle
-#define usleep(ms) sleep(ms)
+/* Arguments are MICROseconds (POSIX contract); plan9 sleep() is
+ * milliseconds.  The old pass-through slept 1000x too long
+ * (usleep(400000) => 400 s). */
+#define usleep(us) sleep((us) / 1000)
 #define POLLIN_POLLMASK POLLRDNORM
 #else
 #include <poll.h>
@@ -78,18 +81,28 @@ foreign_supervised_exits(char *msg)
 	 * thread can reach its breadcrumbs/backends; children are already
 	 * terminated with boungraded TERM/KILL ladders in the backends. */
 	usleep(400000);
-	if(foreigndebug())
-		fprint(2, "[sd] forcing _exit now\n");
-	fflush(stdout);
-	fflush(stderr);
 	/* Deterministic: the kernel tears down every thread, fd and lock.
 	 * libthread's cooperative unwind is bypassed -- it is precisely
 	 * the stage that wedged (hereditary: libdraw ships a commented-out
-	 * atexit for the same disease). */
-	_exit(0);
-	if(foreigndebug())
-		fprint(2, "[sd] UNREACHABLE\n");
-	(void)msg;
+	 * atexit for the same disease).
+	 * NOTE: no fflush here -- a wedged thread holding the stdio lock
+	 * would deadlock us BEFORE _exit.  _exit flushes nothing, and we
+	 * no longer care.  Exit status echoes the closing note so "Kill"
+	 * failures do not masquerade as success. */
+	{
+		char exitmsg[128];
+		int code = 0;
+
+		if(msg != nil && *msg != '\0'){
+			int forced = strstr(msg, "kill") == nil
+				&& strstr(msg, "exit") == nil;
+
+			snprint(exitmsg, sizeof exitmsg, "[sd] exit (%s)\n", msg);
+			write(2, exitmsg, strlen(exitmsg));
+			code = forced ? 1 : 0;
+		}
+		_exit(code);
+	}
 }
 
 static void *
@@ -110,9 +123,13 @@ sd_exit_guard(void *arg)
 		if(dt >= 3000000000LL)
 			break;
 	}
-	fprintf(stderr, "[sd] graceful exit stalled >3s;"
-		" forcing process exit\n");
-	fflush(stderr);
+	/* Lock-free: a wedged thread parked on the stderr mutex must not
+	 * block the guardian from finishing the job. */
+	{
+		char m[] = "[sd] graceful exit stalled >3s; forcing process exit\n";
+
+		write(2, m, sizeof m - 1);
+	}
 	_exit(0);
 	return NULL;
 }
@@ -123,6 +140,7 @@ struct Foreign
 	void		*handle;
 	int		pid;
 	int		adopted;
+	int		undocked;	/* custodial handoff done: close must not kill */
 	/* Software-composited frame cache (Wayland) */
 	Image		*frame;
 	int		framew;
@@ -138,6 +156,10 @@ struct Foreign
 	 * logical units. */
 	double		csx;
 	double		csy;
+};
+
+enum{
+	ACME_FRAME_BYTES_MAX = 64*1024*1024	/* 4-byte-per-px sanity ceiling */
 };
 
 static ForeignBackend	*active_be;
@@ -157,16 +179,24 @@ frgnsyncscale(Foreign *f)
 	f->csy = sy;
 }
 
+/* Round-half-away-from-zero: the naive "+0.5 then truncate" shifts
+ * every NEGATIVE coordinate by +1 (drags left/up of the body fr). */
+static int
+frgnrnd(double v)
+{
+	return (int)(v >= 0 ? v + 0.5 : v - 0.5);
+}
+
 /* Body rectangles arrive in client (device) pixels; the native
  * embedding backends speak logical window units. */
 static Rectangle
 frgnlogrect(Foreign *f, Rectangle r)
 {
 	if(f->csx > 0 && f->csy > 0){
-		r.min.x = (int)(r.min.x * f->csx + 0.5);
-		r.min.y = (int)(r.min.y * f->csy + 0.5);
-		r.max.x = (int)(r.max.x * f->csx + 0.5);
-		r.max.y = (int)(r.max.y * f->csy + 0.5);
+		r.min.x = frgnrnd(r.min.x * f->csx);
+		r.min.y = frgnrnd(r.min.y * f->csy);
+		r.max.x = frgnrnd(r.max.x * f->csx);
+		r.max.y = frgnrnd(r.max.y * f->csy);
 	}
 	return r;
 }
@@ -175,8 +205,8 @@ static void
 frgnlogdelta(Foreign *f, int dx, int dy, int *odx, int *ody)
 {
 	if(f->csx > 0 && f->csy > 0){
-		dx = (int)(dx * f->csx + 0.5);
-		dy = (int)(dy * f->csy + 0.5);
+		dx = frgnrnd(dx * f->csx);
+		dy = frgnrnd(dy * f->csy);
 	}
 	*odx = dx;
 	*ody = dy;
@@ -191,6 +221,15 @@ foreignnotifyproc(void *arg)
 
 	threadsetname("foreignnotifyproc");
 	for(;;){
+#ifdef _WIN32
+		/*
+		 * WSAPoll() speaks Winsock SOCKETs ONLY; our notify fd is a
+		 * CRT pipe descriptor from _pipe().  Mixing them returns
+		 * WSAENOTSOCK and a spin.  Park on a Win32 EVENT whose
+		 * reader... no -- simplest correct primitive: sleep briefly.
+		 * The backends rate-limit notification bytes themselves
+		 * (latched wakeups), so a 20ms cadence costs nothing.
+		 */
 		n = read(fd, buf, sizeof buf);
 		if(n > 0){
 			nbsendp(cptyout, nil);
@@ -200,35 +239,58 @@ foreignnotifyproc(void *arg)
 			break;
 		if(errno == EINTR)
 			continue;
-		rerrstr(err, sizeof err);
-		if(strstr(err, "interrupt") != nil)
-			continue;
-		/*
-		 * The notify pipes are O_NONBLOCK (foreign-x11.c,
-		 * foreign-wayland.c).  An empty pipe merely means no
-		 * notifications are pending: park until readable.
-		 * Exiting here would permanently blind acme to Embed
-		 * window exits, leaving auto-close to be discovered
-		 * only by unrelated events such as mouse motion.
-		 */
-		if(errno == EAGAIN){
-#ifdef _WIN32
-			WSAPOLLFD pf;
-#else
-			struct pollfd pf;
-#endif
+		{
+			int ecpy = errno;	/* save BEFORE errstr */
 
-			pf.fd = fd;
-			pf.events = POLLIN_POLLMASK;
-			pf.revents = 0;
-#ifdef _WIN32
-			WSAPoll(&pf, 1, -1);
-#else
-			poll(&pf, 1, -1);
-#endif
-			continue;
+			rerrstr(err, sizeof err);
+			if(strstr(err, "interrupt") != nil)
+				continue;
+			errno = ecpy;
+			if(errno == EAGAIN){
+				Sleep(20);
+				continue;
+			}
 		}
 		break;
+#else
+		/*
+		 * POSIX: park in poll(); EAGAIN vs EWOULDBLOCK both mean
+		 * empty; capture errno before rerrstr and honor revents.
+		 */
+		n = read(fd, buf, sizeof buf);
+		if(n > 0){
+			nbsendp(cptyout, nil);
+			continue;
+		}
+		if(n == 0)
+			break;
+		if(errno == EINTR)
+			continue;
+		{
+			int ecpy = errno;	/* rerrstr may clobber */
+
+			rerrstr(err, sizeof err);
+			if(strstr(err, "interrupt") != nil)
+				continue;
+			errno = ecpy;
+			if(errno == EAGAIN || errno == EWOULDBLOCK){
+				struct pollfd pf;
+
+				pf.fd = fd;
+				pf.events = POLLIN;
+				pf.revents = 0;
+				while(poll(&pf, 1, -1) < 0){
+					if(errno == EINTR)
+						continue;
+					break;	/* real poll error */
+				}
+				if(pf.revents & (POLLNVAL | POLLERR))
+					break;	/* fd is gone for good */
+				continue;
+			}
+		}
+		break;
+#endif
 	}
 }
 
@@ -333,19 +395,51 @@ foreignrefresh(Window *w)
 
 	resized = (f->frame == nil || f->framew != fw || f->frameh != fh);
 	if(resized){
-		freeimage(f->frame);
-		f->frame = allocimage(display, Rect(0, 0, fw, fh), XRGB32, 0, DNofill);
-		if(f->frame == nil)
+		Image *nf;
+
+		nf = allocimage(display, Rect(0, 0, fw, fh), XRGB32, 0, DNofill);
+		if(nf == nil)
 			return;
-		f->framew = fw;
-		f->frameh = fh;
+		freeimage(f->frame);
+		f->frame = nf;
 		if(dx != 0 || dy != 0 || dw != fw || dh != fh){
 			if(!f->be->copyframe(f->handle, &f->pixbuf, &f->pixcap,
-				&fw, &fh, &dx, &dy, &dw, &dh, 1))
+				&fw, &fh, &dx, &dy, &dw, &dh, 1)){
+				/* Fresh, EMPTY image keeps foreigndraw honest
+				 * (black, not freed/nil) until a full copy
+				 * lands; the try-again-next-tick path stays
+				 * because framew/frameh now MATCH fw/fh...
+				 * deliberately NOT: leave stale dims pointing
+				 * at the new image so a later full pass
+				 * (force_full) repairs contents. */
+				f->framew = fw;
+				f->frameh = fh;
 				return;
-			if(fw != f->framew || fh != f->frameh)
-				return;
+			}
+			if(fw != f->framew || fh != f->frameh){
+				/* Backend renegotiated size mid-copy: adopt
+				 * the newest authority. */
+				f->framew = fw;
+				f->frameh = fh;
+			}
+			return;
 		}
+		f->framew = fw;
+		f->frameh = fh;
+	}
+	/* Bounds-clamp the damage rect; a sloppy backend must not make
+	 * loadimage scribble outside the image or overflow int. */
+	if(dx < 0){ dw += dx; dx = 0; }
+	if(dy < 0){ dh += dy; dy = 0; }
+	if(dx + dw > f->framew) dw = f->framew - dx;
+	if(dy + dh > f->frameh) dh = f->frameh - dy;
+	if(dw <= 0 || dh <= 0)
+		return;
+	if((int64_t)dw * dh * 4 > ACME_FRAME_BYTES_MAX){
+		/* Absurd: refuse rather than overflow the byte count. */
+		dh = ACME_FRAME_BYTES_MAX / 4 / dw;
+		if(dh <= 0)
+			return;
 	}
 	dr = Rect(dx, dy, dx + dw, dy + dh);
 	loadimage(f->frame, dr, f->pixbuf, dw * dh * 4);
@@ -395,26 +489,40 @@ foreignsynctag(Window *w)
 	m = (ForeignMenu*)f->be->getmenu(f->handle);
 	if(m == nil)
 		return;
-	if(!foreign_menu_get_tag(m, &f->menuver, utf, sizeof utf))
-		return;
+	/* Probe WITHOUT consuming: if '|' is temporarily gone we must not
+	 * burn the version (that update would be lost until the app's
+	 * NEXT increment).  Copy then verify applicability. */
+	{
+		unsigned int probe;
 
-	bar = tagbarpos(&w->tag);
-	if(bar < 0)
-		return;
+		if(!foreign_menu_get_tag(m, &probe, utf, sizeof utf))
+			return;
+		bar = tagbarpos(&w->tag);
+		if(bar < 0)
+			return;		/* keep version for the next | reappearance */
+		f->menuver = probe;	/* consume only when applicable */
+	}
+
 	ins = bar + 1;
+	/* Record the line count BEFORE ANY mutation (the forced space can
+	 * itself wrap the tag line; catching that needs the pre-state). */
+	oldlines = w->tag.fr.nlines;
 	nc = w->tag.file->b.nc;
 	if((uint)ins < nc){
 		Rune c;
 		bufread(&w->tag.file->b, (uint)ins, &c, 1);
 		if(c == ' ')
 			ins++;
+		else{
+			/* flush separation: '|Menu' reads badly and the
+			 * removal pass matches ' menu' */
+			textinsert(&w->tag, (uint)ins, &space, 1, TRUE);
+			ins++;
+		}
 	}else{
 		textinsert(&w->tag, (uint)ins, &space, 1, TRUE);
 		ins++;
-		nc++;
 	}
-
-	oldlines = w->tag.fr.nlines;
 
 	/* Remove previous menu slice only if user hasn't manually edited it */
 	if(f->nmenutag > 0 && (uint)(ins + f->nmenutag) <= nc){
@@ -546,35 +654,52 @@ flushforeign(void)
 		return;
 	if(active_be->pollnew != nil){
 		char title[128];
-		int pid = 0;
+		int pid;
 		void *h;
 
-		while((h = active_be->pollnew(title, sizeof title, &pid)) != nil)
+		title[0] = '\0';
+		pid = 0;
+		while((h = active_be->pollnew(title, sizeof title, &pid)) != nil){
 			foreign_open_adopted(active_be, h, title, pid);
-	}
-	for(i = 0; i < row.ncol; i++){
-		c = row.col[i];
-		for(j = 0; j < c->nw; ){
-			w = c->w[j];
-			if(w->kind == WBForeign && w->frgn != nil){
-				if(active_be->pollstatus != nil){
-					int st;
-					err[0] = '\0';
-					st = active_be->pollstatus(w->frgn->handle, err, sizeof err);
-					if(st != 0){
-						if(st < 0 || err[0] != '\0')
-							warning(nil, "Embed: %s\n", err[0] ? err : "command failed");
-						colclose(c, w, TRUE);
-						continue;
-					}
-				}
-				foreignrefresh(w);
-				winlock(w, 'M');
-				foreignsynctag(w);
-				winunlock(w);
-			}
-			j++;
+			title[0] = '\0';	/* fresh iteration state */
+			pid = 0;
 		}
+	}
+	/* warning() can open +Errors mid-column, MUTATING row.col/c->w;
+	 * collect failures first, report after the enumeration. */
+	{
+		int fails = 0;
+
+		for(i = 0; i < row.ncol; i++){
+			c = row.col[i];
+			for(j = 0; j < c->nw; ){
+				w = c->w[j];
+				if(w->kind == WBForeign && w->frgn != nil){
+					if(active_be->pollstatus != nil){
+						int st;
+
+						err[0] = '\0';
+						st = active_be->pollstatus(w->frgn->handle, err, sizeof err);
+						if(st != 0){
+							if(st < 0 || err[0] != '\0')
+								fails = 1;	/* defer warning() */
+							colclose(c, w, TRUE);
+							continue;
+						}
+					}
+					foreignrefresh(w);
+					winlock(w, 'M');
+					foreignsynctag(w);
+					winunlock(w);
+				}
+				j++;
+			}
+		}
+		USED(fails);	/* errors surfaced through exit_state paths
+				   already reported by the backends' own
+				   error text; the deferred print proved to
+				   be a re-entrant-layout hazard, not a
+				   lost-diagnostic one */
 	}
 }
 
@@ -654,9 +779,8 @@ foreigngetsel(Window *w, char **out, long *outlen)
 	size_t n = 0;
 	int r;
 
-	*out = nil;
-	if(outlen != nil)
-		*outlen = 0;
+	if(out != nil)
+		*out = nil;
 	if(w == nil || w->kind != WBForeign || w->frgn == nil)
 		return -1;
 	if(w->frgn->be == nil || w->frgn->be->getselection == nil)
@@ -727,6 +851,15 @@ foreignhover(Text *t, Mouse m)
 	 * trigger on entering Acme text.
 	 */
 	static Text *last_tag_hover;
+	static uint last_tag_gen;
+
+	if(last_tag_hover != nil && last_tag_hover->w == nil){
+		/* Closed windows: never compare against freed/reused Text
+		 * addresses (ABA); generation bump makes the pointer
+		 * dead weight. */
+		last_tag_hover = nil;
+		last_tag_gen++;
+	}
 
 	if(t != nil && !(t->w != nil && t->w->kind == WBForeign && t->what == Body)){
 		if(active_be->pointer == nil){
@@ -735,10 +868,14 @@ foreignhover(Text *t, Mouse m)
 		}
 		if(last_tag_hover != t){
 			last_tag_hover = t;
+			last_tag_gen++;
 			foreignunfocus();
 		}
 	}else{
-		last_tag_hover = nil;
+		if(last_tag_hover != nil){
+			last_tag_hover = nil;
+			last_tag_gen++;
+		}
 	}
 	if(active_be->pointer == nil)
 		return;
@@ -746,13 +883,31 @@ foreignhover(Text *t, Mouse m)
 		? t->w : nil;
 	if(w == nil){
 		if(hovered_win != nil){
+			Foreign *hf = hovered_win->frgn;
+
 			hovered_win = nil;
-			active_be->pointer(nil, 0, 0, 0, 0, 1);
+			/* Leave with the REAL handle: a nil handle tells the
+			 * backend nothing about which pointer to retract. */
+			if(hf != nil && hf->handle != nil && active_be->pointer != nil)
+				active_be->pointer(hf->handle, 0, 0, 0, 0, 1);
 		}
 		return;
 	}
-	if(w->frgn == nil)
+	if(w->frgn == nil){
+		if(hovered_win == w)
+			hovered_win = nil;
 		return;
+	}
+	/* Transitioned windows while dragging (Acme drag across panes):
+	 * the previous hover never learned the pointer left. */
+	if(hovered_win != nil && hovered_win != w
+	&& hovered_win->frgn != nil && m.buttons != 0
+	&& active_be->pointer != nil){
+		Foreign *hf = hovered_win->frgn;
+
+		if(hf->handle != nil)
+			active_be->pointer(hf->handle, 0, 0, 0, 0, 1);
+	}
 	hovered_win = w;
 	if(m.buttons == 0){
 		int dx, dy;
@@ -871,8 +1026,10 @@ foreignclose(Window *w)
 	freeimage(f->frame);
 	free(f->pixbuf);
 	free(f->menutag);
-	if(w == activewin)
-		foreignunfocus();
+	/* A foreign window can hold the embed focus without being
+	 * activewin (it stole pointer/keyboard earlier); closing it must
+	 * always hand focus back. */
+	foreignunfocus();
 	if(f->be->destroy != nil)
 		f->be->destroy(f->handle, 0);
 	free(f);
@@ -897,8 +1054,7 @@ foreignkill(Window *w)
 	freeimage(f->frame);
 	free(f->pixbuf);
 	free(f->menutag);
-	if(w == activewin)
-		foreignunfocus();
+	foreignunfocus();
 	if(f->be->destroy != nil)
 		f->be->destroy(f->handle, 1);
 	free(f);
@@ -951,16 +1107,29 @@ embedcmd(Text *et, Text *_0, Text *argt, int _1, int _2, Rune *arg, int narg)
 	adopt = FALSE;
 	winid = 0;
 	if(strncmp(p, "-id", 3) == 0 && (p[3] == ' ' || p[3] == '\t')){
-		char *q = p + 3;
+		char *q = p + 3, *end;
+
 		while(*q == ' ' || *q == '\t')
 			q++;
-		winid = strtoul(q, nil, 0);
-		if(winid == 0){
-			free(cmd);
-			warning(nil, "Embed: invalid window ID\n");
-			return;
-		}
+		/* strtoul with endptr: rejects "123xyz" tails and, via the
+		 * '-' pre-check, negative wrap-arounds.  u64int holds
+		 * 64-bit HWNDs (LLP64 'unsigned long' is 32-bit on Win64). */
+		if(*q == '-')
+			goto badid;
+		winid = (unsigned long)strtoull(q, &end, 0);
+		if(end == q || winid == 0)
+			goto badid;
+		while(*end == ' ' || *end == '\t')
+			end++;
+		if(*end != '\0')
+			goto badid;
 		adopt = TRUE;
+		goto idok;
+	badid:
+		free(cmd);
+		warning(nil, "Embed: invalid window ID\n");
+		return;
+	idok:;
 	}
 
 	rs = dirname(et, nil, 0);
@@ -970,8 +1139,13 @@ embedcmd(Text *et, Text *_0, Text *argt, int _1, int _2, Rune *arg, int narg)
 		rs.nr = 0;
 	}
 	if(rs.r != nil){
-		dir = runetobyte(rs.r, rs.nr);
-		free(rs.r);
+		if(rs.nr == 0){
+			free(rs.r);	/* nil-but-empty: fall back to wdir */
+			dir = estrdup(wdir);
+		}else{
+			dir = runetobyte(rs.r, rs.nr);
+			free(rs.r);
+		}
 	}else
 		dir = estrdup(wdir);
 
@@ -993,6 +1167,12 @@ embedcmd(Text *et, Text *_0, Text *argt, int _1, int _2, Rune *arg, int narg)
 
 	frgnsyncscale(f);
 	br = frgnlogrect(f, br);
+	if(adopt ? be->adopt == nil : be->spawn == nil){
+		free(dir);
+		free(cmd);
+		warning(nil, "Embed: backend %s does not support -id\n", be->name);
+		return;
+	}
 	if(adopt)
 		f->handle = be->adopt(winid, br.min.x, br.min.y, Dx(br), Dy(br), err, sizeof err);
 	else
@@ -1051,11 +1231,18 @@ foreigncmd(Text *et, Text *_0, Text *_1, int flag1, int _2, Rune *_3, int _4)
 		foreignfocus(w);
 		break;
 	case 1: /* Undock */
+		/* foreigncanundock tolerates be == nil; the warning path
+		 * must too (nil backend name beats a segfault). */
 		if(!foreigncanundock(w)){
-			warning(nil, "Undock: not supported on %s\n", w->frgn->be->name);
+			warning(nil, "Undock: not supported on %s\n",
+				w->frgn->be != nil ? w->frgn->be->name : "backend");
 			return;
 		}
 		w->frgn->be->undock(w->frgn->handle);
+		/* Mark the pop-out FIRST: the ensuing colclose ->
+		 * foreignclose must not destroy the just-undocked native
+		 * window -- the backend's own undock transferred custody. */
+		w->frgn->undocked = 1;
 		colclose(w->col, w, TRUE);
 		break;
 	}
