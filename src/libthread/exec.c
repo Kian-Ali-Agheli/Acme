@@ -175,35 +175,80 @@ _threadprochandle(int pid)
 	return h;
 }
 
+typedef struct Handleclist Handleclist;
+struct Handleclist
+{
+	STARTUPINFOEXA	six;
+	HANDLE		h[3];
+};
+
 int
 _threadspawn(int fd[3], char *cmd, char *argv[], char *dir)
 {
 	char *cmdline;
-	STARTUPINFOA si;
+	Handleclist cl;
 	PROCESS_INFORMATION pi;
 	HANDLE hStdin, hStdout, hStderr;
 	BOOL ok;
+	SIZE_T attrsz;
 
 	cmdline = buildcmdline(argv);
 	if(cmdline == nil)
 		return -1;
 
-	memset(&si, 0, sizeof si);
-	si.cb = sizeof si;
-	si.dwFlags = STARTF_USESTDHANDLES;
-
+	/*
+	 * Only the three child-side stdio handles may cross into the new
+	 * process.  Everything else in this process (listening sockets,
+	 * pipe write-ends backing '>' collection, ConPTY masters) must
+	 * stay private, or a child inherits, say, its own stdin's write
+	 * end and never sees EOF (">wc" hangs forever).  We duplicate the
+	 * stdio handles as inheritable clones and pass an explicit
+	 * PROC_THREAD_ATTRIBUTE_HANDLE_LIST allow-list, so even another
+	 * stray inheritable handle cannot leak into the child.
+	 */
 	hStdin = (HANDLE)_get_osfhandle(fd[0]);
 	hStdout = (HANDLE)_get_osfhandle(fd[1]);
 	hStderr = (HANDLE)_get_osfhandle(fd[2]);
+	if(hStdin == INVALID_HANDLE_VALUE || hStdout == INVALID_HANDLE_VALUE
+	|| hStderr == INVALID_HANDLE_VALUE){
+		free(cmdline);
+		return -1;
+	}
 
-	/* ensure handles are inheritable */
-	SetHandleInformation(hStdin, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-	SetHandleInformation(hStdout, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-	SetHandleInformation(hStderr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+	if(!DuplicateHandle(GetCurrentProcess(), hStdin,
+		GetCurrentProcess(), &cl.h[0], 0, TRUE, DUPLICATE_SAME_ACCESS)
+	|| !DuplicateHandle(GetCurrentProcess(), hStdout,
+		GetCurrentProcess(), &cl.h[1], 0, TRUE, DUPLICATE_SAME_ACCESS)
+	|| !DuplicateHandle(GetCurrentProcess(), hStderr,
+		GetCurrentProcess(), &cl.h[2], 0, TRUE, DUPLICATE_SAME_ACCESS)){
+		free(cmdline);
+		return -1;
+	}
 
-	si.hStdInput = hStdin;
-	si.hStdOutput = hStdout;
-	si.hStdError = hStderr;
+	attrsz = 0;
+	InitializeProcThreadAttributeList(nil, 1, 0, &attrsz);
+	memset(&cl.six, 0, sizeof cl.six);
+	cl.six.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attrsz);
+	if(cl.six.lpAttributeList == nil
+	|| !InitializeProcThreadAttributeList(cl.six.lpAttributeList, 1, 0, &attrsz)
+	|| !UpdateProcThreadAttribute(cl.six.lpAttributeList, 0,
+		PROC_THREAD_ATTRIBUTE_HANDLE_LIST, cl.h,
+		3 * sizeof(HANDLE), nil, nil)){
+		if(cl.six.lpAttributeList != nil)
+			DeleteProcThreadAttributeList(cl.six.lpAttributeList);
+		free(cl.six.lpAttributeList);
+		CloseHandle(cl.h[0]);
+		CloseHandle(cl.h[1]);
+		CloseHandle(cl.h[2]);
+		free(cmdline);
+		return -1;
+	}
+
+	cl.six.StartupInfo.cb = sizeof cl.six;
+	cl.six.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+	cl.six.StartupInfo.hStdInput = cl.h[0];
+	cl.six.StartupInfo.hStdOutput = cl.h[1];
+	cl.six.StartupInfo.hStdError = cl.h[2];
 
 	ok = CreateProcessA(
 		nil,		/* application name (use cmdline) */
@@ -211,12 +256,17 @@ _threadspawn(int fd[3], char *cmd, char *argv[], char *dir)
 		nil,		/* process security */
 		nil,		/* thread security */
 		TRUE,		/* inherit handles */
-		CREATE_NEW_PROCESS_GROUP,
+		EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_PROCESS_GROUP,
 		nil,		/* environment (inherit) */
 		dir,		/* working directory */
-		&si,
+		&cl.six.StartupInfo,
 		&pi);
 
+	DeleteProcThreadAttributeList(cl.six.lpAttributeList);
+	free(cl.six.lpAttributeList);
+	CloseHandle(cl.h[0]);
+	CloseHandle(cl.h[1]);
+	CloseHandle(cl.h[2]);
 	free(cmdline);
 
 	if(!ok)

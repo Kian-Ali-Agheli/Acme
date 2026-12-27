@@ -1,0 +1,6 @@
+/* Application icon embedded as a PE resource (explorer.exe reads the
+ * compiled RT_GROUP_ICON from acme.exe -- WM_SETICON/runtime APIs only
+ * affect running windows, never the file-manager badge).  Resource id
+ * 1 is the conventional primary group icon.  Linked via windres in the
+ * WIN_CROSS build (see Makefile). */
+1 ICON "acme.ico"

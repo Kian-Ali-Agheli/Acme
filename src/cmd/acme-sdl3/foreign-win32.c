@@ -56,6 +56,13 @@ struct Win32IconCache {
 
 static Win32IconCache w32_icons;
 
+/* Native menubar scanning (definitions near the backend table; used by
+ * attach_child_on_worker as soon as a child window lands) */
+struct FMBuilder;
+typedef struct Win32Slot Win32Slot;
+static void win32_menu_scan(HMENU hm, FMBuilder *b, int depth);
+static void win32_slot_feed_menu(Win32Slot *s, HMENU hm);
+
 static HICON
 w32_icon_for(int width)
 {
@@ -65,6 +72,24 @@ w32_icon_for(int width)
 	const AppIcon *ic;
 	HICON h;
 	int i, idx, slot;
+
+	/* Prefer the icon linked into the binary as resource id 1
+	 * (acme.rc + acme.ico): sharper multi-res scaling, one code path
+	 * for taskbar/titlebar, and it doubles as the explorer icon. */
+	h = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1),
+		IMAGE_ICON, width, width, LR_DEFAULTCOLOR);
+	if(h != NULL){
+		slot = 0;
+		for(i = width; i > 8; i >>= 1)
+			slot++;
+		if(slot < 0 || slot >= 9)
+			slot = 0;
+		if(w32_icons.by_size[slot] == NULL)
+			w32_icons.by_size[slot] = h;
+		else if(w32_icons.by_size[slot] != h)
+			DestroyIcon(h);	/* cached one wins */
+		return w32_icons.by_size[slot];
+	}
 
 	idx = -1;
 	for(i = 0; i < NAPPICON; i++)
@@ -90,7 +115,7 @@ w32_icon_for(int width)
 	memset(&bi, 0, sizeof bi);
 	bi.bV5Size = sizeof bi;
 	bi.bV5Width = ic->w;
-	bi.bV5Height = ic->h;		/* + mask implicitly */
+	bi.bV5Height = -ic->h;		/* negative: top-down rows (px[]) */
 	bi.bV5Planes = 1;
 	bi.bV5BitCount = 32;
 	bi.bV5Compression = BI_BITFIELDS;
@@ -123,10 +148,18 @@ w32_icon_for(int width)
 		dst[2] = r;
 		dst[3] = a;
 	}
+	/* CreateIconIndirect requires a valid monochrome mask even for
+	 * 32bpp alpha icons: an all-opaque mask keeps every path honest. */
+	cmask = CreateBitmap(ic->w, ic->h, 1, 1, NULL);
+	if(cmask == NULL){
+		DeleteObject(ccolor);
+		return NULL;
+	}
 	h = CreateIconIndirect(&(ICONINFO){
 		.fIcon = TRUE, .xHotspot = 0, .yHotspot = 0,
 		.hbmMask = cmask, .hbmColor = ccolor,
 	});
+	DeleteObject(cmask);
 	DeleteObject(ccolor);
 	if(h == NULL)
 		return NULL;
@@ -182,7 +215,8 @@ struct Win32Slot
 	int		snap_cap;
 	char		*cmdname;
 	char		*title;
-	void		*menu;		/* ForeignMenu* fed from GetMenu(child) */
+	void		*menu;		/* ForeignMenu* fed from the child's HMENU */
+	HMENU		saved_menu;	/* captured BEFORE WS_CHILD/SetParent */
 
 	int		reacquiring;
 	int		scan_over;
@@ -854,6 +888,7 @@ static void
 attach_child_on_worker(Win32Slot *s, HWND child)
 {
 	HWND container;
+	HMENU hmenu;
 	LONG_PTR style, exstyle, new_style, new_exstyle;
 	int x, y, w, h, vis, sx, sy, sw, sh;
 	DWORD cpid = 0;
@@ -878,6 +913,10 @@ attach_child_on_worker(Win32Slot *s, HWND child)
 		return;
 
 	GetWindowThreadProcessId(child, &cpid);
+	/* The menubar handle must be captured BEFORE the window becomes a
+	 * WS_CHILD: GetMenu() on child windows is undefined (NULL or a
+	 * control id), and reparenting never re-establishes it reliably. */
+	hmenu = GetMenu(child);
 	style = GetWindowLongPtrW(child, GWL_STYLE);
 	exstyle = GetWindowLongPtrW(child, GWL_EXSTYLE);
 
@@ -905,6 +944,7 @@ attach_child_on_worker(Win32Slot *s, HWND child)
 	s->saved_style = style;
 	s->saved_exstyle = exstyle;
 	s->styles_saved = 1;
+	s->saved_menu = hmenu;
 	s->ever_mapped = 1;
 	s->reacquiring = 0;
 	s->scan_over = 0;
@@ -913,9 +953,14 @@ attach_child_on_worker(Win32Slot *s, HWND child)
 	s->poke_at_ms = now_ms() + 150;
 	LeaveCriticalSection(&w32_cs);
 
+	/* Import whatever menubar the app brought: tokens appear in the
+	 * tag bar immediately, and w32_notify_acme() inside wakes Acme. */
+	if(hmenu != NULL)
+		win32_slot_feed_menu(s, hmenu);
+
 	if(w32_debug)
-		fprintf(stderr, "foreign-win32: attach child=0x%p -> container=0x%p pid=%lu geom=%dx%d\n",
-			(void*)child, (void*)container, (unsigned long)cpid, sw, sh);
+		fprintf(stderr, "foreign-win32: attach child=0x%p -> container=0x%p pid=%lu geom=%dx%d menu=%p\n",
+			(void*)child, (void*)container, (unsigned long)cpid, sw, sh, (void*)hmenu);
 }
 
 static void
@@ -944,7 +989,7 @@ undock_child_on_worker(Win32Slot *s)
 	pt.y = sy;
 	ClientToScreen(w32_host, &pt);
 	if(container != NULL)
-		ShowWindow(container, SW_HIDE);
+		ShowWindowAsync(container, SW_HIDE);
 	SetParent(child, NULL);
 	if(styles_saved){
 		SetWindowLongPtrW(child, GWL_STYLE, style);
@@ -961,9 +1006,18 @@ clip_read_wide(void)
 	HANDLE h;
 	const wchar_t *src;
 	wchar_t *copy = NULL;
+	int tries;
 
-	if(!OpenClipboard(NULL))
-		return NULL;
+	/* The clipboard is a momentary-lock resource shared with every
+	 * app on the desktop: retry briefly instead of failing a whole
+	 * copy/paste because a browser held it for a millisecond. */
+	for(tries = 0; ; tries++){
+		if(OpenClipboard(NULL))
+			break;
+		if(tries >= 8)
+			return NULL;
+		Sleep(15);
+	}
 	h = GetClipboardData(CF_UNICODETEXT);
 	if(h != NULL){
 		src = (const wchar_t*)GlobalLock(h);
@@ -979,12 +1033,18 @@ clip_read_wide(void)
 static int
 clip_write_wide(const wchar_t *w)
 {
+	int tries;
 	size_t bytes;
 	HGLOBAL hg;
 	void *dst;
 
-	if(!OpenClipboard(NULL))
-		return 0;
+	for(tries = 0; ; tries++){
+		if(OpenClipboard(w32_host))
+			break;
+		if(tries >= 8)
+			return 0;
+		Sleep(15);
+	}
 	EmptyClipboard();
 	if(w != NULL){
 		bytes = (wcslen(w) + 1) * sizeof(wchar_t);
@@ -1024,6 +1084,30 @@ clip_restore_backup(void)
 	free(w32_clip_backup);
 	w32_clip_backup = NULL;
 	w32_clip_backup_valid = 0;
+}
+
+/* Synthesized keys land in whatever window owns the keyboard:
+ * make sure that is our host (and thereby the focused embed). */
+static void
+ensure_host_foreground(void)
+{
+	HWND fg = GetForegroundWindow();
+	DWORD cur_tid, host_tid;
+
+	if(w32_host == NULL || !IsWindow(w32_host))
+		return;
+	if(fg == w32_host)
+		return;
+	if(fg != NULL && IsChild(w32_host, fg))
+		return;
+	cur_tid = GetCurrentThreadId();
+	host_tid = GetWindowThreadProcessId(w32_host, NULL);
+	if(host_tid != 0 && host_tid != cur_tid)
+		AttachThreadInput(cur_tid, host_tid, TRUE);
+	BringWindowToTop(w32_host);
+	SetForegroundWindow(w32_host);
+	if(host_tid != 0 && host_tid != cur_tid)
+		AttachThreadInput(cur_tid, host_tid, FALSE);
 }
 
 static void
@@ -1272,10 +1356,17 @@ destroy_slot_on_worker(Win32Slot *s)
 {
 	HWND container, child;
 	HANDLE job, hproc;
-	int undock, killproc, adopted;
+	int undock, killproc, adopted, stopping;
+	void *menu = NULL;
 	Win32Slot **pp;
 
+	stopping = InterlockedCompareExchange(&w32_stopping, 0, 0) != 0;
+
 	EnterCriticalSection(&w32_cs);
+	if(s->menu != NULL){
+		menu = s->menu;
+		s->menu = NULL;
+	}
 	if(w32_paste_slot == s){
 		w32_paste_slot = NULL;
 		w32_paste_req = 0;
@@ -1305,13 +1396,24 @@ destroy_slot_on_worker(Win32Slot *s)
 	adopted = s->adopted;
 	LeaveCriticalSection(&w32_cs);
 
+	/* Kill owned children FIRST during shutdown: notepad parked on a
+	 * modal save dialog would otherwise eat the WM_CLOSE and wedge the
+	 * cross-thread parent/child coupling below. */
+	if(job != NULL && (killproc || (stopping && !adopted && !undock)))
+		TerminateJobObject(job, 1);
+
 	if(child != NULL && IsWindow(child)){
 		if(undock || (adopted && !killproc)){
+			/* Adopted or explicitly undocked windows survive: peel
+			 * them back to their desktop life asynchronously. */
 			undock_child_on_worker(s);
 		}else{
+			/* Everything here can block on the host (SDL) thread's
+			 * queue: use the async variants so a blocked or dying
+			 * host thread can never wedge the worker. */
 			if(container != NULL)
-				ShowWindow(container, SW_HIDE);
-			ShowWindow(child, SW_HIDE);
+				ShowWindowAsync(container, SW_HIDE);
+			ShowWindowAsync(child, SW_HIDE);
 			SetParent(child, NULL);
 			PostMessageW(child, WM_CLOSE, 0, 0);
 		}
@@ -1319,8 +1421,6 @@ destroy_slot_on_worker(Win32Slot *s)
 	if(container != NULL && IsWindow(container))
 		DestroyWindow(container);
 
-	if(killproc && job != NULL)
-		TerminateJobObject(job, 1);
 	if(hproc != NULL)
 		CloseHandle(hproc);
 	if(job != NULL)
@@ -1330,6 +1430,9 @@ destroy_slot_on_worker(Win32Slot *s)
 	free(s->cmdname);
 	free(s->title);
 	free(s);
+
+	if(menu != NULL)
+		foreign_menu_destroy((ForeignMenu*)menu);
 }
 
 static void
@@ -1359,6 +1462,7 @@ service_clipboard_on_worker(ULONGLONG now)
 	}else if(w32_sel_state == 1 && now >= w32_sel_at_ms){
 		w32_sel_state = 2;
 		w32_sel_at_ms = now + 280;
+		ensure_host_foreground();
 		send_key_combo('C', 1);
 	}else if(w32_sel_state == 2){
 		if(GetClipboardSequenceNumber() != w32_sel_seq_before){
@@ -1420,6 +1524,7 @@ service_clipboard_on_worker(ULONGLONG now)
 		w32_focus_hold = 1;
 		w32_focus_hold_until = now + 350;
 		LeaveCriticalSection(&w32_cs);
+		ensure_host_foreground();
 		send_key_combo(w32_paste_delete ? VK_DELETE : 'V', !w32_paste_delete);
 	}
 
@@ -1728,13 +1833,18 @@ win32_worker_thread(void *arg)
 	if(h_destroy != NULL)
 		UnhookWinEvent(h_destroy);
 
-	/* Teardown remaining slots */
+	/* Teardown remaining slots.  Anything we own is killed outright:
+	 * apps stuck in modal dialogs must never outlive acme.  Adopted
+	 * windows keep undock semantics (handled inside destroy). */
 	for(;;){
 		Win32Slot *s;
 		EnterCriticalSection(&w32_cs);
 		s = w32_slots;
-		if(s != NULL)
+		if(s != NULL){
 			s->destroy_req = 1;
+			if(!s->adopted)
+				s->kill_req = 1;
+		}
 		LeaveCriticalSection(&w32_cs);
 		if(s == NULL)
 			break;
@@ -1819,7 +1929,7 @@ win32_init(unsigned long long nativewin, void *wldpy, void *wlsurf,
 		|| getenv("ACME_DEBUG_FOREIGN") != NULL;
 
 	/* Native menubar -> tag engine (foreign-menu.c _WIN32 branch) */
-	foreign_menu_init(NULL);
+	foreign_menu_init(w32_notify_acme);
 
 	if(!w32_cs_init){
 		InitializeCriticalSection(&w32_cs);
@@ -1900,6 +2010,15 @@ win32_spawn(const char *cmd, const char *dir, int x, int y, int w, int h,
 	s->nsnap = collect_toplevels(&s->snap);
 	s->snap_cap = s->nsnap;
 	s->job = CreateJobObjectW(NULL, NULL);
+	if(s->job != NULL){
+		JOBOBJECT_EXTENDED_LIMIT_INFORMATION jl;
+
+		memset(&jl, 0, sizeof jl);
+		jl.BasicLimitInformation.LimitFlags =
+			JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+		SetInformationJobObject(s->job, JobObjectExtendedLimitInformation,
+			&jl, sizeof jl);
+	}
 	s->owns_job = 1;
 
 	expanded = expand_cmd_wid(cmd, (unsigned long long)(uintptr_t)w32_host);
@@ -2239,6 +2358,15 @@ win32_launch(const char *cmd, const char *dir, char *err, int errsz)
 	l->nsnap = collect_toplevels(&l->snap);
 	l->snap_cap = l->nsnap;
 	l->job = CreateJobObjectW(NULL, NULL);
+	if(l->job != NULL){
+		JOBOBJECT_EXTENDED_LIMIT_INFORMATION jl;
+
+		memset(&jl, 0, sizeof jl);
+		jl.BasicLimitInformation.LimitFlags =
+			JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+		SetInformationJobObject(l->job, JobObjectExtendedLimitInformation,
+			&jl, sizeof jl);
+	}
 
 	if(spawn_in_job(cmd, dir, l->job, &l->hproc, &l->pid, err, errsz) < 0){
 		if(l->job != NULL) CloseHandle(l->job);
@@ -2265,9 +2393,46 @@ win32_shutdown(void)
 	InterlockedExchange(&w32_stopping, 1);
 	w32_wake();
 	if(w32_thread != NULL){
-		WaitForSingleObject(w32_thread, 800);
-		CloseHandle(w32_thread);
-		w32_thread = NULL;
+		/*
+		 * The worker tears down containers/children with cross-thread
+		 * messages aimed at the host (SDL) thread.  When shutdown runs
+		 * ON that thread, a bare WaitForSingleObject deadlocks against
+		 * our own pending work: wait in bounded slices and pump this
+		 * thread's message queue between slices so sent messages are
+		 * dispatched and the worker can proceed.
+		 */
+		DWORD tick = GetTickCount();
+
+		for(;;){
+			DWORD res = MsgWaitForMultipleObjects(1, &w32_thread,
+				FALSE, 60, QS_ALLINPUT);
+
+			if(res == WAIT_OBJECT_0)
+				break;		/* worker finished */
+			if(GetTickCount() - tick > 1200)
+				break;		/* bound: donor Daemon lives on */
+			if(res == WAIT_OBJECT_0 + 1){
+				MSG msg;
+
+				while(PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)){
+					TranslateMessage(&msg);
+					DispatchMessageW(&msg);
+				}
+			}
+		}
+		/* Only close the thread handle once it actually exited;
+		 * otherwise leave it: a still-running worker must keep its
+		 * handle valid, and the OS reclaims everything at _exit. */
+		if(WaitForSingleObject(w32_thread, 0) == WAIT_OBJECT_0){
+			CloseHandle(w32_thread);
+			w32_thread = NULL;
+		}
+	}
+	/* Unblock any Acme thread parked on the notify pipe: EOF ends its
+	 * read loop so Exit cannot hang behind a starving select(). */
+	if(w32_notify_pipe[1] >= 0){
+		_close(w32_notify_pipe[1]);
+		w32_notify_pipe[1] = -1;
 	}
 	w32_started = 0;
 }
@@ -2287,6 +2452,17 @@ win32_strip_amp(WCHAR *w)
 {
 	WCHAR *r = w, *wr = w;
 
+	/* Drop the "\t<accelerator>" suffix menu strings carry (the tag
+	 * tokens would otherwise read like "Open_Ctrl+O") */
+	{
+		WCHAR *tab;
+
+		for(tab = w; *tab != 0; tab++)
+			if(*tab == L'\t'){
+				*tab = 0;
+				break;
+			}
+	}
 	while(*r){
 		if(*r == L'&'){
 			if(r[1] == L'&'){
@@ -2367,27 +2543,72 @@ win32_menu_scan(HMENU hm, FMBuilder *b, int depth)
 	}
 }
 
+/*
+ * (Re)import a menubar snapshot into the slot's ForeignMenu.  Safe to
+ * call repeatedly: set_native diffs the rendered tag string internally
+ * and only bumps the version (waking Acme) when the tokens change.
+ * Callable from either the worker thread or Acme threads; lock order
+ * is w32_cs -> fmw_cs everywhere, matching win32_destroy.
+ */
+static void
+win32_slot_feed_menu(Win32Slot *s, HMENU hm)
+{
+	HWND childh;
+	FMBuilder *b;
+	void *menu;
+
+	if(s == NULL || !w32_started)
+		return;
+
+	EnterCriticalSection(&w32_cs);
+	childh = s->child;
+	if(s->menu == NULL){
+		s->menu = foreign_menu_create();
+		menu = s->menu;
+	}else
+		menu = s->menu;
+	LeaveCriticalSection(&w32_cs);
+	if(menu == NULL)
+		return;
+
+	b = foreign_fmbuilder_new();
+	if(b == NULL)
+		return;
+	if(hm != NULL)
+		win32_menu_scan(hm, b, 0);
+	foreign_menu_set_native((ForeignMenu*)menu, b,
+		(hm != NULL && childh != NULL) ? (void*)childh : NULL);
+}
+
 static void*
 win32_getmenu(void *handle)
 {
 	Win32Slot *s = (Win32Slot*)handle;
-	HMENU hm;
-	FMBuilder *b;
+	HMENU hm = NULL;
+	LONG_PTR sty;
 
 	if(s == NULL || !w32_started)
 		return NULL;
-	if(s->menu == NULL){
-		s->menu = foreign_menu_create();
-		if(s->menu == NULL)
-			return NULL;
+
+	/* Preferred: the HMENU captured before reparenting.  Fall back to
+	 * a live GetMenu only when the child is not (yet) a WS_CHILD --
+	 * asking a child window for its menu yields NULL or nonsense. */
+	hm = s->saved_menu;
+	if(hm == NULL && s->child != NULL && IsWindow(s->child)){
+		sty = GetWindowLongPtrW(s->child, GWL_STYLE);
+		if(!(sty & WS_CHILD))
+			hm = GetMenu(s->child);
 	}
-	hm = (s->child != NULL && IsWindow(s->child)) ? GetMenu(s->child) : NULL;
-	b = foreign_fmbuilder_new();
-	if(b != NULL){
-		if(hm != NULL)
-			win32_menu_scan(hm, b, 0);
-		foreign_menu_set_native((ForeignMenu*)s->menu, b,
-			hm != NULL ? (void*)s->child : NULL);
+	if(hm != NULL)
+		win32_slot_feed_menu(s, hm);
+
+	if(s->menu == NULL){
+		/* Lazily allocate even without a menubar so the model exists
+		 * for the day the app creates one (some apps set menus late) */
+		EnterCriticalSection(&w32_cs);
+		if(s->menu == NULL)
+			s->menu = foreign_menu_create();
+		LeaveCriticalSection(&w32_cs);
 	}
 	return s->menu;
 }

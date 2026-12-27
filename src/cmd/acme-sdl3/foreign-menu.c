@@ -114,6 +114,7 @@ struct ForeignMenu
 	GtkAction	*gtk_actions;
 	uint32_t	xids[8];
 	int		nxids;
+	uintptr_t	native_hwnd;	/* HWND for MPROTO_NATIVE (full 64-bit) */
 	int		reg_retries;
 	int		bound_via_registrar;
 	MenuItem	*root;
@@ -3436,8 +3437,9 @@ struct FMBuilder
 {
 	MenuItem	*stack[MAX_MENU_DEPTH + 1];
 	int		depth;
-	MenuItem	*root;
+	MenuItem	*root;		/* synthetic: never rendered itself */
 	int		nnodes;
+	int		next_sub_id;	/* unique negative ids for submenus */
 };
 
 static void
@@ -3447,15 +3449,12 @@ fmb_attach(FMBuilder *b, MenuItem *n)
 
 	if(b == NULL || n == NULL)
 		return;
-	if(b->nnodes >= 512){	/* sanity cap: a menubar this large is pathological */
+	if(b->nnodes >= 1024){	/* sanity cap: a menubar this large is pathological */
 		menu_item_free(n);
 		return;
 	}
-	if(b->depth == 0 || b->depth > MAX_MENU_DEPTH){
-		if(b->root == NULL)
-			b->root = n;
-		else
-			menu_item_free(n);
+	if(b->depth <= 0 || b->depth > MAX_MENU_DEPTH + 1){
+		menu_item_free(n);
 		return;
 	}
 	top = b->stack[b->depth - 1];
@@ -3470,10 +3469,27 @@ fmb_attach(FMBuilder *b, MenuItem *n)
 	b->nnodes++;
 }
 
+/*
+ * Returns a builder with a SYNTHETIC root already on the stack, so the
+ * first imported top-level menu is a child (not the root) and sibling
+ * attach/free logic can never see root == NULL depth == 0 ambiguities.
+ */
 FMBuilder*
 foreign_fmbuilder_new(void)
 {
-	return (FMBuilder*)calloc(1, sizeof(FMBuilder));
+	FMBuilder *b = (FMBuilder*)calloc(1, sizeof *b);
+
+	if(b == NULL)
+		return NULL;
+	b->root = menu_item_new(NULL);
+	if(b->root == NULL){
+		free(b);
+		return NULL;
+	}
+	b->root->id = 0;
+	b->stack[0] = b->root;
+	b->depth = 1;
+	return b;
 }
 
 void
@@ -3511,8 +3527,11 @@ foreign_fmbuilder_begin(FMBuilder *b, const char *utf8_label)
 	if(n == NULL)
 		return;
 	n->is_submenu = 1;
+	/* Negative unique id: distinguishable from the synthetic root (0)
+	 * and from every 16-bit WM_COMMAND id the leaves carry. */
+	n->id = -(++b->next_sub_id);
 	fmb_attach(b, n);
-	if(b->depth < MAX_MENU_DEPTH)
+	if(b->depth < MAX_MENU_DEPTH + 1)
 		b->stack[b->depth++] = n;
 }
 
@@ -3535,23 +3554,45 @@ void
 foreign_menu_set_native(ForeignMenu *m, FMBuilder *b, void *hwnd)
 {
 	MenuItem *newroot;
+	char *saved_labels[MAX_MENU_DEPTH];
+	int saved_depth, i;
 
 	if(m == NULL || b == NULL)
 		return;
 	newroot = b->root;
 	b->root = NULL;
-	if(b->nnodes == 0)
-		newroot = NULL;	/* window has no menubar (yet / anymore) */
+	/* An empty synthetic root (no top-level menus attached) means the
+	 * window has no menubar (yet / anymore) */
+	if(newroot != NULL && newroot->nchildren == 0){
+		menu_item_free(newroot);
+		newroot = NULL;
+	}
 	free(b);
 
 	fmw_lock();
+	/* Preserve the open-submenu breadcrumb across rescans: grab the
+	 * labels out BEFORE menu_free_model clears the stack, reinstall
+	 * them after the new tree is in place, then re-walk. */
+	saved_depth = m->depth > MAX_MENU_DEPTH ? MAX_MENU_DEPTH : m->depth;
+	for(i = 0; i < saved_depth; i++){
+		saved_labels[i] = m->stack_labels[i];
+		m->stack_labels[i] = NULL;
+	}
 	menu_free_model(m);
 	m->root = newroot;
 	m->proto = MPROTO_NATIVE;
-	m->xids[0] = (uint32_t)(uintptr_t)hwnd;
+	m->native_hwnd = (uintptr_t)hwnd;
+	m->xids[0] = (uint32_t)(uintptr_t)hwnd;	/* low bits kept for parity/debug */
 	m->nxids = hwnd != NULL ? 1 : 0;
-	/* keep an open submenu level across rescans when it still exists */
-	menu_rewalk_stack_locked(m);
+	if(saved_depth > 0 && m->root != NULL){
+		for(i = 0; i < saved_depth; i++)
+			m->stack_labels[i] = saved_labels[i];
+		m->depth = saved_depth;
+		menu_rewalk_stack_locked(m);	/* drops levels that vanished */
+	}else{
+		for(i = 0; i < saved_depth; i++)
+			free(saved_labels[i]);
+	}
 	rebuild_tag_locked(m);
 	fmw_unlock();
 }
@@ -3655,7 +3696,7 @@ native_activate_id(ForeignMenu *m, int id)
 
 	if(id < 0 || id > 0xFFFF)
 		return 0;
-	h = (HWND)(uintptr_t)m->xids[0];
+	h = (HWND)m->native_hwnd;
 	if(h == NULL || !IsWindow(h))
 		return 0;
 	PostMessageW(h, WM_COMMAND, MAKEWPARAM((WORD)id, 0), 0);
@@ -3666,7 +3707,7 @@ native_activate_id(ForeignMenu *m, int id)
 static int
 native_exec_path(ForeignMenu *m, const char *path_arg)
 {
-	char *copy, *seg, *save = NULL;
+	char *copy, *seg;
 	int cur_id = 0;
 	int matched_id = -1, matched_sub = 0, ok = 0;
 	int walked[MAX_MENU_DEPTH];

@@ -183,22 +183,61 @@ flushptyout(void)
 
 /*
  * Strip ANSI/VT100 control sequences that acme can't sensibly render.
+ *
+ * Notes on the two classic blank-line bugs:
+ *  - Erase/motion sequences (H, J, K, G, ...) do NOT imply a newline.
+ *    cmd.exe / ConPTY sprinkles ESC[K after lines that already end in
+ *    \r\n; injecting \n for them doubles every line.  All CSI/OSC are
+ *    stripped without inventing line breaks.
+ *  - A \r\n split across ReadFile chunks used to yield two newlines
+ *    ("\r" alone -> \n at chunk end, then "\n" again).  A one-byte
+ *    carry (pendcr) stitches the pair across calls.
  */
 static int
 ptyclean(char *buf, int n)
 {
+	static int pendcr;	/* CR seen as last byte of previous chunk */
 	char *r, *w, *e;
+
 	r = w = buf;
 	e = buf + n;
+	/*
+	 * Strip ANSI/VT100 controls acme can't render.
+	 *
+	 * Two classic blank-line bugs live here:
+	 *  - Erase/motion sequences (H, J, K, G, ...) do NOT imply a
+	 *    newline: cmd.exe/ConPTY sprinkle ESC[K after lines that
+	 *    already end in \r\n; converting them to \n doubles every
+	 *    line.  All CSI/OSC are stripped without inventing breaks.
+	 *  - A CRLF split across ReadFile chunks used to become two
+	 *    newlines ("\r" handled alone, then "\n" again).  pendcr
+	 *    stitches the pair back together.
+	 */
+	if(pendcr && n > 0){
+		pendcr = 0;
+		if(*r == '\n')
+			*w++ = '\n', r++;	/* complete the split CRLF */
+		else{
+			/* lone CR completed: its rewind already happened */
+			while(w > buf && w[-1] != '\n')
+				w--;		/* (belt & braces) */
+		}
+	}
 	while(r < e){
-		/* CRLF -> LF; lone CR -> LF */
 		if(*r == '\r'){
 			r++;
 			if(r < e && *r == '\n'){
-				*w++ = '\n';
+				/* Real CRLF: exactly one newline.  Never
+				 * collapses deliberate blank lines. */
 				r++;
-			}else{
 				*w++ = '\n';
+			}else{
+				/* Lone CR: rewind this chunk's tail to the
+				 * line start (progress bars, spinners). */
+				while(w > buf && w[-1] != '\n')
+					w--;
+				if(r >= e)
+					pendcr = 1;	/* maybe \n next chunk */
 			}
 			continue;
 		}
@@ -214,27 +253,15 @@ ptyclean(char *buf, int n)
 		}
 		if(*r == '\033'){
 			r++;
-			if(r >= e) continue;
+			if(r >= e)
+				continue;
 			if(*r == '['){
-				/* CSI: ESC [ params... letter.
-				 * Some sequences imply line motion (e.g. cursor down,
-				 * "go to column 1 next row").  Convert those to \n. */
-				char *start = r;
+				/* CSI: ESC [ params(intermediates) final -- strip */
 				r++;
 				while(r < e && !((*r >= '@' && *r <= '~')))
 					r++;
-				if(r < e){
-					char final = *r;
-					r++;
-					/* H = cursor position, J = erase display.
-					 * cmd.exe via ConPTY uses these instead of newlines. */
-					if(final == 'H' || final == 'J' || final == 'K'){
-						/* If we're not at the start of a line, add one */
-						if(w > buf && *(w-1) != '\n')
-							*w++ = '\n';
-					}
-					(void)start;
-				}
+				if(r < e)
+					r++;	/* final byte */
 			}else if(*r == ']'){
 				/* OSC: ESC ] ... BEL or ESC ] ... ESC \ */
 				r++;

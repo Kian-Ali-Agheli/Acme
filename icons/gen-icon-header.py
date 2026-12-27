@@ -29,7 +29,7 @@ except ImportError:
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SVG = os.path.join(HERE, "anvil.svg")
-SIZES = (16, 24, 32, 48, 64, 128)
+SIZES = (16, 24, 32, 48, 64, 128, 256)
 
 # Plate + glyph in authentic Acme colors (include/draw.h):
 #   text window background = allocimagemix(DPaleyellow, DWhite);

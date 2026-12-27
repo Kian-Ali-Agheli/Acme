@@ -233,6 +233,7 @@ LDFLAGS = -static -L$(PLAN9)/lib -L$(MSYS_PREFIX)/lib \
 	-mwindows -static-libgcc -static-libstdc++
 
 TARGET = $(PLAN9)/bin/acme.exe
+LINK_OBJS = $(OBJS)
 else ifeq ($(WIN_CROSS),1)
 # Linux-host cross to Windows (llvm-mingw): do NOT pass -L$(MSYS_PREFIX)/lib
 # globally (MSYS2's CRT archives shadow llvm-mingw's __xp_a/__xp_z).
@@ -250,7 +251,16 @@ LDFLAGS = -static -L$(PLAN9)/lib \
 	-lm -lpthread -lstdc++ \
 	-mwindows
 
+# PE resource: embeds acme.ico as icon group id 1 so explorer.exe
+# (not just taskbar/Alt-Tab) shows the anvil in file listings.
+WINDRES ?= x86_64-w64-mingw32-windres
+WINRES := acme_res.o
+
+acme_res.o: acme.rc acme.ico
+	$(WINDRES) -O coff -o $@ $<
+
 TARGET = $(PLAN9)/bin/acme.exe
+LINK_OBJS = $(OBJS) $(WINRES)
 else
 SDL3_LDFLAGS_FIXED := $(SDL3_LDFLAGS)
 
@@ -269,6 +279,7 @@ LDFLAGS = -L$(PLAN9)/lib \
 	$(PLATFORM_LDFLAGS)
 
 TARGET = $(PLAN9)/bin/acme
+LINK_OBJS = $(OBJS)
 endif
 
 # Source directories
@@ -318,9 +329,9 @@ LIBARCHS = $(addprefix $(PLAN9)/lib/,lib9.a libbio.a libregexp9.a \
 
 all: $(TARGET)
 
-$(TARGET): $(OBJS) $(LIBARCHS)
+$(TARGET): $(LINK_OBJS) $(LIBARCHS)
 	@mkdir -p $(dir $@)
-	$(CC) -o $@ $(OBJS) $(LDFLAGS)
+	$(CC) -o $@ $(LINK_OBJS) $(LDFLAGS)
 
 # latin1.h is generated from lib/keyboard by the host tool mklatinkbd.
 # When cross-compiling (WIN_CROSS / OSXCROSS), $(CC) produces a foreign
