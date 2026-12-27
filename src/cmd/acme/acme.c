@@ -503,7 +503,7 @@ crashhandler(int sig, siginfo_t *si, void *uc)
  * focus regression crashing acme will now print the fault address and a
  * backtrace to stderr instead of vanishing silently.
  */
-static void
+void
 crashinit(void)
 {
 	struct sigaction sa;
