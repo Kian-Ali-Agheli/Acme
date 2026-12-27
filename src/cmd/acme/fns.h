@@ -46,6 +46,7 @@ int	foreigngetsel(Window*, char**, long*);
 void	foreignpastetext(Window*, char*, long);
 void	foreignshutdown(void);
 int	foreigndebug(void);
+void	crashinit(void);
 void	foreign_supervised_exits(char*);
 void	foreignclose(Window*);
 void	foreignkill(Window*);

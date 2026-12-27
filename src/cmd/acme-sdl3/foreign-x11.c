@@ -2583,7 +2583,8 @@ x11_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 {
 	(void)wldpy;
 	(void)wlsurf;
-	x11_debug = getenv("ACME_EMBED_DEBUG") != NULL
+	x11_debug = getenv("ACME_DEBUG_X11") != NULL
+		|| getenv("ACME_EMBED_DEBUG") != NULL
 		|| getenv("ACME_DEBUG_FOREIGN") != NULL;
 	pthread_mutex_lock(&x11_mu);
 	if(x11_started){

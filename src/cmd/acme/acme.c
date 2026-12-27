@@ -408,6 +408,7 @@ threadmain(int argc, char *argv[])
 	threadcreate(newwindowthread, nil, STACK);
 /*	threadcreate(shutdownthread, nil, STACK); */
 	threadnotify(shutdown, 1);
+	crashinit();
 	recvul(cexit);
 	if(foreigndebug())
 		fprint(2, "[sd] exit requested\n");
@@ -481,7 +482,42 @@ char *oknotes[] ={
 
 int	dumping;
 
-static int
+#include <signal.h>
+#include <execinfo.h>
+
+static void
+crashhandler(int sig, siginfo_t *si, void *uc)
+{
+	void *bt[24];
+	int n;
+
+	fprint(2, "acme: FATAL signal %d at address %p (git tip; report this)\n",
+		sig, si->si_addr);
+	n = backtrace(bt, nelem(bt));
+	backtrace_symbols_fd(bt, n, 2);
+	_exit(99);
+}
+
+/*
+ * Install SIGSEGV/SIGBUS/SIGFPE/SIGILL reporters: any Embed teardown or
+ * focus regression crashing acme will now print the fault address and a
+ * backtrace to stderr instead of vanishing silently.
+ */
+static void
+crashinit(void)
+{
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof sa);
+	sa.sa_sigaction = crashhandler;
+	sa.sa_flags = SA_SIGINFO;
+	sigaction(SIGSEGV, &sa, nil);
+	sigaction(SIGBUS, &sa, nil);
+	sigaction(SIGFPE, &sa, nil);
+	sigaction(SIGILL, &sa, nil);
+}
+
+int
 shutdown(void *v, char *msg)
 {
 	int i;
