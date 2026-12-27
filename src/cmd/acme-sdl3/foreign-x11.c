@@ -2171,7 +2171,8 @@ x11_watcher_thread(void *arg)
 			case FocusOut:
 				if(ev.type == FocusOut && ev.xfocus.window == x11_host){
 					sdl3_reset_input_state();
-					x11_focus_child = None;
+					if(ev.xfocus.detail != NotifyInferior)
+						x11_focus_child = None;
 				}
 				for(s = x11_slots; s != NULL; s = s->next){
 					if(s->child == ev.xfocus.window){
@@ -3099,6 +3100,10 @@ x11_unfocus(void)
 	if(!x11_started)
 		return;
 	pthread_mutex_lock(&x11_mu);
+	if(x11_focus_child == None){
+		pthread_mutex_unlock(&x11_mu);
+		return;
+	}
 	if(x11_focus_hold){
 		struct timespec now;
 

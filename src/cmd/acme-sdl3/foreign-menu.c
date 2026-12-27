@@ -2156,48 +2156,43 @@ poll_external_registrars(void)
 		uint32_t cands[8];
 		int ncands, i;
 		int has_real_menu;
-		int matched;
 
-		/* Hold refs on m AND its successor across the unlock window:
-		 * MCMD_DESTROY processed... (same thread, but destroy may have
-		 * been enqueued by the X11 thread just before we relocked;
-		 * the enqueue's ref keeps m alive, though its successor link
-		 * must be snapshotted while the list is stable). */
-		next = m->next;
-		if(next != NULL)
-			menu_ref_locked(next);
 		if(m->destroyed || m->nxids == 0){
-			m = next;
+			m = m->next;
 			continue;
 		}
 		has_real_menu = (m->proto != MPROTO_NONE && !m->bound_via_registrar
 			&& m->root != NULL && m->root->nchildren > 0);
-		if(!has_real_menu && m->reg_retries < 60){
-			m->reg_retries++;
-			pending = 1;
-			ncands = m->nxids;
-			for(i = 0; i < ncands; i++)
-				cands[i] = m->xids[i];
-			matched = 0;
-			pthread_mutex_unlock(&fm_mu);
-
-			for(i = 0; i < ncands; i++){
-				char *svc = NULL, *pth = NULL;
-				if(registrar_query_external(cands[i], &svc, &pth)){
-					if(fm_debug)
-						fprintf(stderr, "foreign-menu: late registrar match xid=0x%x -> %s %s\n",
-							cands[i], svc, pth);
-					post_mcmd(MCMD_SET_DBUSMENU, m, 1, svc, pth);
-					free(svc);
-					free(pth);
-					matched = 1;
-					break;
-				}
-			}
-
-			pthread_mutex_lock(&fm_mu);
+		if(has_real_menu || m->reg_retries >= 60){ /* stop after ~15s */
+			m = m->next;
+			continue;
 		}
-		/* Advance keeping m protected: ref next before unref m. */
+		m->reg_retries++;
+		pending = 1;
+		ncands = m->nxids;
+		for(i = 0; i < ncands; i++)
+			cands[i] = m->xids[i];
+		next = m->next;
+		menu_ref_locked(m);
+		if(next != NULL)
+			menu_ref_locked(next);
+		pthread_mutex_unlock(&fm_mu);
+
+		for(i = 0; i < ncands; i++){
+			char *svc = NULL, *pth = NULL;
+			if(registrar_query_external(cands[i], &svc, &pth)){
+				if(fm_debug)
+					fprintf(stderr, "foreign-menu: late registrar match xid=0x%x -> %s %s\n",
+						cands[i], svc, pth);
+				post_mcmd(MCMD_SET_DBUSMENU, m, 1, svc, pth);
+				free(svc);
+				free(pth);
+				break;
+			}
+		}
+
+		pthread_mutex_lock(&fm_mu);
+		menu_unref_locked(m);
 		if(next != NULL)
 			menu_unref_locked(next);
 		m = next;

@@ -482,8 +482,10 @@ char *oknotes[] ={
 
 int	dumping;
 
+#if defined(__linux__) && defined(__GLIBC__)
 #include <signal.h>
 #include <execinfo.h>
+#include <ucontext.h>
 
 static void
 crashhandler(int sig, siginfo_t *si, void *uc)
@@ -493,6 +495,25 @@ crashhandler(int sig, siginfo_t *si, void *uc)
 
 	fprint(2, "acme: FATAL signal %d at address %p (git tip; report this)\n",
 		sig, si->si_addr);
+#if defined(__x86_64__)
+	if(uc != nil){
+		ucontext_t *ctx = (ucontext_t*)uc;
+		/* Linux x86-64 glibc gregs ABI: 15=RSP, 16=RIP (REG_* needs _GNU_SOURCE) */
+		void *rip = (void*)(uintptr)ctx->uc_mcontext.gregs[16];
+		void **rsp = (void**)(uintptr)ctx->uc_mcontext.gregs[15];
+		fprint(2, "acme: rip=%p rsp=%p caller=%p\n",
+			rip, (void*)rsp, rsp != nil ? *rsp : nil);
+		if(rip != nil){
+			void *c[1] = { rip };
+			backtrace_symbols_fd(c, 1, 2);
+		}else if(rsp != nil && *rsp != nil){
+			void *c[1] = { *rsp };
+			backtrace_symbols_fd(c, 1, 2);
+		}
+	}
+#else
+	USED(uc);
+#endif
 	n = backtrace(bt, nelem(bt));
 	backtrace_symbols_fd(bt, n, 2);
 	_exit(99);
@@ -516,6 +537,12 @@ crashinit(void)
 	sigaction(SIGFPE, &sa, nil);
 	sigaction(SIGILL, &sa, nil);
 }
+#else
+void
+crashinit(void)
+{
+}
+#endif
 
 int
 shutdown(void *v, char *msg)

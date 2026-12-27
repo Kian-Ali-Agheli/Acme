@@ -717,29 +717,31 @@ foreignhover(Text *t, Mouse m)
 		return;
 
 	/*
-	 * ALL backends: hovering any Acme-owned tag (column/row/window tag)
-	 * hands keyboard focus back to Acme so typing always lands in the
-	 * tag under the pointer.  For X11-class backends this moves the X
-	 * focus; for Wayland it sends wl_keyboard.leave and disables the
-	 * key intercept.  The embedded app regains focus when the pointer
-	 * returns to its body.
+	 * ALL backends: hovering any Acme-owned text outside a foreign body
+	 * (foreign window's tag, column/row tag, or another Acme window)
+	 * hands keyboard focus back to Acme so typing always lands under
+	 * the pointer.  For X11/Win32 (pointer == nil), SDL does not see
+	 * pointer motion inside the native child window, so last_tag_hover
+	 * would stay stale across Tag -> Child -> Tag; those backends guard
+	 * unfocus themselves against redundant work.  For Wayland, edge-
+	 * trigger on entering Acme text.
 	 */
 	static Text *last_tag_hover;
 
-	if(t != nil && t->what == Tag && t->w != nil
-	&& t->w->kind == WBForeign){
-		/* Edge-trigger: unfocus once on entering the tag, not per
-		 * motion tick (a focus flood during child startup races the
-		 * embed adoption and can disturb WM focus assignment). */
+	if(t != nil && !(t->w != nil && t->w->kind == WBForeign && t->what == Body)){
+		if(active_be->pointer == nil){
+			foreignunfocus();
+			return;
+		}
 		if(last_tag_hover != t){
 			last_tag_hover = t;
 			foreignunfocus();
 		}
-		if(active_be->pointer == nil)
-			return;
 	}else{
 		last_tag_hover = nil;
 	}
+	if(active_be->pointer == nil)
+		return;
 	w = (t != nil && t->w != nil && t->w->kind == WBForeign && t->what == Body)
 		? t->w : nil;
 	if(w == nil){
