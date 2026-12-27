@@ -1,4 +1,5 @@
 #include "foreign-backend.h"
+#include <stdio.h>
 #ifdef _WIN32
 /* Pure Win32 TU: nothing from plan9's headers beyond foreign-backend.h
  * (stddef-only) and appicon.h (plain ints) is used, so keep plan9
