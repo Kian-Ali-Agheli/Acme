@@ -27,7 +27,7 @@ wininit(Window *w, Window *clone, Rectangle r)
 	w->taglines = 1;
 	w->tagexpand = TRUE;
 	w->body.w = w;
-	w->id = ++winid;
+	w->id = __atomic_add_fetch(&winid, 1, __ATOMIC_RELAXED);
 	incref(&w->ref);
 	if(globalincref)
 		incref(&w->ref);
@@ -67,8 +67,16 @@ wininit(Window *w, Window *clone, Rectangle r)
 		w->body.org = clone->body.org;
 		w->isscratch = clone->isscratch;
 		rf = rfget(FALSE, FALSE, FALSE, clone->body.reffont->f->name);
+		if(rf == nil)
+			rf = rfget(FALSE, FALSE, FALSE, nil);	/* clone's font unloadable: default */
 	}else
 		rf = rfget(FALSE, FALSE, FALSE, nil);
+	if(rf == nil){
+		/* Boot font path too: pin the ambient reffont (guaranteed
+		 * loaded) so textinit never stores a NULL. */
+		rf = &reffont;
+		incref(&reffont.ref);
+	}
 	f = fileaddtext(f, &w->body);
 	w->body.what = Body;
 	textinit(&w->body, f, r1, rf, textcols);
@@ -84,17 +92,26 @@ wininit(Window *w, Window *clone, Rectangle r)
 	w->filemenu = TRUE;
 	w->maxlines = w->body.fr.maxlines;
 	w->autoindent = globalautoindent;
-	w->rtl = globalrtl;
-	w->body.fr.rtl = w->rtl;
 	if(clone){
 		w->dirty = clone->dirty;
 		w->autoindent = clone->autoindent;
 		w->rtl = clone->rtl;
-		w->body.fr.rtl = w->rtl;
+	}else
+		w->rtl = globalrtl;
+	/* RTL must be set BEFORE any textsettling/drawing: the old order
+	 * rendered LTR first, then redrew WITHOUT frclear (stale glyph
+	 * ghosts in the frame).  Clone selection lands after the flag so
+	 * textsetselect inherits the right geometry too. */
+	w->body.fr.rtl = w->rtl;
+	if(w->rtl && winisvisible(w)){
+		frclear(&w->body.fr, 0);
+		textredraw(&w->body, w->body.fr.r, w->body.fr.font, w->body.fr.b, -1);
+	}
+	if(clone){
 		textsetselect(&w->body, clone->body.q0, clone->body.q1);
 		winsettag(w);
 	}
-	if(w->rtl)
+	if(w->rtl && winisvisible(w))
 		textredraw(&w->body, w->body.fr.r, w->body.fr.font, w->body.fr.b, -1);
 }
 
@@ -171,9 +188,11 @@ wintaglines(Window *w, Rectangle r)
 		return 1 + p.y / w->tag.fr.font->height;
 	}
 
-	/* can't use more than we have */
+	/* can't use more than we have; a degenerate pane (Dy < 1 line)
+	 * resolves maxlines==0 -- report ONE line requirement so
+	 * winresize's callers don't divide-and-collapse to 0. */
 	if(w->tag.fr.nlines >= w->tag.fr.maxlines)
-		return w->tag.fr.maxlines;
+		return w->tag.fr.maxlines > 0 ? w->tag.fr.maxlines : 1;
 
 	/* if tag ends with \n, include empty line at end for typing */
 	n = w->tag.fr.nlines;
@@ -244,7 +263,10 @@ winresize(Window *w, Rectangle r, int safe, int keepextra)
 	if(!safe || !eqrect(w->body.all, r1)){
 		oy = y;
 		if(w->kind == WBGraphic || w->kind == WBForeign){
-			if(y+1 <= r.max.y){
+			/* Border row only when a FULL tag strip exists:
+			 * y+1 on a shorter-than-font pane previously drew
+			 * OVER the partial tag line. */
+			if(y+font->height <= r.max.y){
 				r1.min.y = y;
 				r1.max.y = y+1;
 				draw(screen, r1, tagcols[BORD], nil, ZP);
@@ -288,6 +310,11 @@ winresize(Window *w, Rectangle r, int safe, int keepextra)
 			textscrdraw(&w->body);
 			w->body.all.min.y = oy;
 		}
+	}else{
+		/* Body extents unchanged BUT the window still MOVED (pure
+		 * translation): publish w->r so hit-tests and visibility
+		 * use today's geometry. */
+		w->r = r;
 	}
 	w->maxlines = min(w->body.fr.nlines, max(w->maxlines, w->body.fr.maxlines));
 	return w->r.max.y;
@@ -304,32 +331,58 @@ winlock1(Window *w, int owner)
 void
 winlock(Window *w, int owner)
 {
-	int i;
+	int i, n;
 	File *f;
+	Text *snap[16], **dyn = nil, **txt;
 
 	f = w->body.file;
-	for(i=0; i<f->ntext; i++)
-		winlock1(f->text[i]->w, owner);
+	/* Snapshot f->text BEFORE locking: Zerox/Del mutate the array
+	 * while we hold individual window locks (old code walked it
+	 * live).  fileaddtext/textclose mutate under file's own
+	 * bookkeeping; there is no dedicated lock, so the w->lk chain of
+	 * windows is the mutual exclusion -- snapshot first, lock after. */
+	n = f->ntext;
+	if(n <= 16)
+		txt = snap;
+	else{
+		dyn = emalloc(n*sizeof(Text*));
+		txt = dyn;
+	}
+	memmove(txt, f->text, n*sizeof(Text*));
+	for(i=0; i<n; i++)
+		winlock1(txt[i]->w, owner);
+	free(dyn);
 }
 
 void
 winunlock(Window *w)
 {
-	int i;
+	int i, n;
 	File *f;
+	Text *snap[16], **dyn = nil, **txt;
 
 	/*
-	 * subtle: loop runs backwards to avoid tripping over
-	 * winclose indirectly editing f->text and freeing f
-	 * on the last iteration of the loop.
+	 * subtle: loop runs BACKWARDS (reverse of winlock) to release in
+	 * opposite acquisition order; winclose on the last item may edit
+	 * f->text and free f.  Snapshot first for the same race reason
+	 * as winlock.
 	 */
 	f = w->body.file;
-	for(i=f->ntext-1; i>=0; i--){
-		w = f->text[i]->w;
+	n = f->ntext;
+	if(n <= 16)
+		txt = snap;
+	else{
+		dyn = emalloc(n*sizeof(Text*));
+		txt = dyn;
+	}
+	memmove(txt, f->text, n*sizeof(Text*));
+	for(i=n-1; i>=0; i--){
+		w = txt[i]->w;
 		w->owner = 0;
 		qunlock(&w->lk);
 		winclose(w);
 	}
+	free(dyn);
 }
 
 void
@@ -407,14 +460,24 @@ winundo(Window *w, int isundo)
 	w->utflastqid = -1;
 	body = &w->body;
 	fileundo(body->file, isundo, &body->q0, &body->q1);
-	textshow(body, body->q0, body->q1, 1);
+	if(winisvisible(w))
+		textshow(body, body->q0, body->q1, 1);
 	f = body->file;
 	for(i=0; i<f->ntext; i++){
 		v = f->text[i]->w;
 		v->dirty = (f->seq != v->putseq);
-		if(v != w && winisvisible(v)){
-			v->body.q0 = v->body.fr.p0+v->body.org;
-			v->body.q1 = v->body.fr.p1+v->body.org;
+		if(v != w){
+			if(winisvisible(v)){
+				v->body.q0 = v->body.fr.p0+v->body.org;
+				v->body.q1 = v->body.fr.p1+v->body.org;
+			}else if(v->body.q0 > body->file->b.nc
+			     || v->body.q1 > body->file->b.nc){
+				/* Hidden clones keep selections past the
+				 * (shrunk) EOF; clamp so a later unhide
+				 * doesn't paint OOB ranges. */
+				v->body.q0 = min(v->body.q0, body->file->b.nc);
+				v->body.q1 = min(v->body.q1, body->file->b.nc);
+			}
 		}
 	}
 	winsettag(w);
@@ -432,16 +495,25 @@ winsetname(Window *w, Rune *name, int n)
 	t = &w->body;
 	if(runeeq(t->file->name, t->file->nname, name, n) == TRUE)
 		return;
-	w->isscratch = FALSE;
+	/* Scratch policy: /guide and +Errors ARE scratch; everything else
+	 * defaults by WINDOW KIND.  Foreign/graphic panes adopt non-file
+	 * names (embed:*, image paths) and winsetname runs AFTER their
+	 * caller set isscratch=TRUE -- clobbering it made Del nag, the
+	 * dirty button flare, and Putall sweep them.  Text windows keep
+	 * the classic rule. */
 	if(n>=6 && runeeq(Lslashguide, 6, name+(n-6), 6))
 		w->isscratch = TRUE;
 	else if(n>=7 && runeeq(Lpluserrors, 7, name+(n-7), 7))
 		w->isscratch = TRUE;
+	else if(w->kind == WBText)
+		w->isscratch = FALSE;
 	filesetname(t->file, name, n);
 	for(i=0; i<t->file->ntext; i++){
 		v = t->file->text[i]->w;
-		winsettag(v);
+		/* set the flag BEFORE drawing the tag: windrawbutton
+		 * rendered clones with the stale isscratch. */
 		v->isscratch = w->isscratch;
+		winsettag(v);	/* winsettag already loops f->ntext: O(N) */
 	}
 }
 
@@ -479,8 +551,10 @@ wincleartag(Window *w)
 	for(; i<n; i++)
 		if(r[i] == '|')
 			break;
-	if(i == n)
+	if(i == n){
+		free(r);	/* no '|': parsetag's buffer leaked here */
 		return;
+	}
 	i++;
 	textdelete(&w->tag, i, n, TRUE);
 	free(r);
@@ -626,14 +700,35 @@ winsettag1(Window *w)
 	}
 	runemove(new+i, Lpipe, 2);
 	i += 2;
-	r = runestrchr(old, '|');
-	if(r)
-		k = r-old+1;
-	else{
-		k = w->tag.file->b.nc;
-		if(w->body.file->seq == 0){
-			runemove(new+i, Llook, 6);
-			i += 6;
+	/* Bar search MUST start AFTER the name region: filenames and
+	 * adopted titles routinely contain '|' ("embed:Page | Site"),
+	 * and runestrchr(old,'|') from 0 shredded the user half there,
+	 * duplicating the tag on every winsettag.  Recover the name
+	 * boundary exactly like parsetag does: " Del Snarf" marker
+	 * first, else the first space/tab. */
+	{
+		int ibeg = 0;
+		Rune *pb;
+		static Rune Ldsn[] = { ' ', 'D', 'e', 'l', ' ', 'S', 'n', 'a', 'r', 'f', 0 };
+
+		pb = runestrstr(old, Ldsn);
+		if(pb != nil)
+			ibeg = pb - old;
+		else
+			for(ibeg=0; ibeg<w->tag.file->b.nc; ibeg++)
+				if(old[ibeg]==' ' || old[ibeg]=='\t')
+					break;
+		pb = runestrchr(old+ibeg, '|');
+		if(pb)
+			k = (pb-old)+1;
+		else{
+			k = w->tag.file->b.nc;
+			/* " Look " is a TEXT-window affordance: appending it
+			 * to graphic/foreign tags mis-invoked the lexer. */
+			if(w->body.file->seq == 0 && w->kind == WBText){
+				runemove(new+i, Llook, 6);
+				i += 6;
+			}
 		}
 	}
 	new[i] = 0;
@@ -652,14 +747,32 @@ winsettag1(Window *w)
 		q1 = w->tag.q1;
 		textdelete(&w->tag, j, k, TRUE);
 		textinsert(&w->tag, j, new+j, i-j, TRUE);
-		/* try to preserve user selection */
-		r = runestrchr(old, '|');
-		if(r){
-			bar = r-old;
-			if(q0 > bar){
-				bar = (runestrchr(new, '|')-new)-bar;
-				w->tag.q0 = q0+bar;
-				w->tag.q1 = q1+bar;
+		/* preserve user selection relative to the USER bar (found
+		 * after the name region -- same rationale as above) */
+		{
+			int ibeg2 = 0;
+			Rune *pb2;
+			static Rune Ldsn2[] = { ' ', 'D', 'e', 'l', ' ', 'S', 'n', 'a', 'r', 'f', 0 };
+
+			pb2 = runestrstr(old, Ldsn2);
+			if(pb2 != nil)
+				ibeg2 = pb2 - old;
+			else
+				for(ibeg2=0; ibeg2<w->tag.file->b.nc; ibeg2++)
+					if(old[ibeg2]==' ' || old[ibeg2]=='\t')
+						break;
+			r = runestrchr(old+ibeg2, '|');
+			if(r){
+				bar = r-old;
+				if(q0 > bar){
+					Rune *pn = runestrchr(new+ibeg2, '|');
+
+					if(pn != nil){
+						bar = (pn-new)-bar;
+						w->tag.q0 = q0+bar;
+						w->tag.q1 = q1+bar;
+					}
+				}
 			}
 		}
 	}
@@ -743,16 +856,29 @@ winaddincl(Window *w, Rune *r, int n)
 		r = runerealloc(r, n+1);
 		r[n] = 0;
 	}
-	free(a);
 	if((d->qid.type&QTDIR) == 0){
+		/* diagnose BEFORE freeing: the freed 'a' was read right
+		 * after free() (use-after-free on every non-dir Incl). */
 		free(d);
 		warning(nil, "%s: not a directory\n", a);
+		free(a);
 		free(r);
 		return;
 	}
 	free(d);
+	free(a);
 	w->nincl++;
-	w->incl = realloc(w->incl, w->nincl*sizeof(Rune*));
+	{
+		Rune **ni = realloc(w->incl, w->nincl*sizeof(Rune*));
+
+		if(ni == NULL){
+			w->nincl--;
+			free(r);	/* previous array still valid: keep it */
+			warning(nil, "Incl: out of memory\n");
+			return;
+		}
+		w->incl = ni;
+	}
 	memmove(w->incl+1, w->incl, (w->nincl-1)*sizeof(Rune*));
 	w->incl[0] = runemalloc(n+1);
 	runemove(w->incl[0], r, n);
@@ -790,8 +916,13 @@ winclean(Window *w, int conservative)
 char*
 winctlprint(Window *w, char *buf, int fonts)
 {
-	sprint(buf, "%11d %11d %11d %11d %11d ", w->id, w->tag.file->b.nc,
-		w->body.file->b.nc, w->isdir, w->dirty);
+	/* Counts are unsigned; %11d displayed huge buffers negatively.
+	 * Callers pass a Caller-sized buffer (xfid allocates ctl line
+	 * sized for this shape); snprint keeps the bound explicit. */
+	enum { WCTL_MIN = 128 };	/* fixed shape: 5*12 + margin */
+	snprint(buf, 128, "%11d %11ud %11ud %11d %11d ", w->id,
+		(unsigned)w->tag.file->b.nc, (unsigned)w->body.file->b.nc,
+		w->isdir, w->dirty);
 	if(fonts)
 		return smprint("%s%11d %q %11d %11d %11d ", buf, Dx(w->body.fr.r),
 			w->body.reffont->f->name, w->body.fr.maxtab, seqof(w, 1) != 0, seqof(w, 0) != 0);
@@ -816,6 +947,18 @@ winevent(Window *w, char *fmt, ...)
 	if(b == nil)
 		error("vsmprint failed");
 	n = strlen(b);
+	/* Bound the unread queue: a stalled/holding event client used to
+	 * grow events without limit (and the size math could overflow).
+	 * Cap at 1 MiB; beyond that drop the OLDEST bytes (clients only
+	 * parse trailing events). */
+	if(w->nevents + 1 + n > (1<<20)){	/* 1 MiB unread-event ceiling */
+		int drop = w->nevents + 1 + n - (1<<20);
+
+		if(drop > w->nevents)
+			drop = w->nevents;
+		memmove(w->events, w->events+drop, w->nevents-drop);
+		w->nevents -= drop;
+	}
 	w->events = erealloc(w->events, w->nevents+1+n);
 	w->events[w->nevents++] = w->owner;
 	memmove(w->events+w->nevents, b, n);
