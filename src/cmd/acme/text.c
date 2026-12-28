@@ -36,6 +36,17 @@ textinit(Text *t, File *f, Rectangle r, Reffont *rf, Image *cols[NCOL])
 	t->reffont = rf;
 	t->tabstop = maxtab;
 	memmove(t->fr.cols, cols, sizeof t->fr.cols);
+	/* Frame basis MUST exist even when hidden: textredraw returns
+	 * early for invisible windows, leaving fr.font/fr.b nil; the
+	 * first textresize/textload/stringwidth then dereferenced nil.
+	 * Frinit a 0-area frame here; textredraw upgrades it on reveal. */
+	{
+		Rectangle r0 = r;
+
+		if(Dy(r0) <= 0)
+			r0.max.y = r0.min.y;
+		frinit(&t->fr, r0, rf->f, screen, t->fr.cols);
+	}
 	textredraw(t, r, rf->f, screen, -1);
 }
 
@@ -106,6 +117,11 @@ textresize(Text *t, Rectangle r, int keepextra)
 	return t->all.max.y;
 }
 
+static	Text	*clicktext;
+static	uint	clickmsec;
+static	Text	*selecttext;
+static	uint	selectq;
+
 void
 textclose(Text *t)
 {
@@ -124,6 +140,10 @@ textclose(Text *t)
 		mousetext = nil;
 	if(barttext == t)
 		barttext = nil;
+	if(clicktext == t)
+		clicktext = nil;	/* reused addresses gave phantom dbl-clicks */
+	if(selecttext == t)
+		selecttext = nil;	/* framescroll() asserts on its ->fr */
 }
 
 int
@@ -135,9 +155,12 @@ dircmp(const void *a, const void *b)
 	da = *(Dirlist**)a;
 	db = *(Dirlist**)b;
 	n = min(da->nr, db->nr);
-	i = memcmp(da->r, db->r, n*sizeof(Rune));
-	if(i)
-		return i;
+	/* Compare by CODE POINT: memcmp on Runes compares byte-by-byte,
+	 * so little-endian hosts sorted U+0100 (0x00 0x01 LE) before
+	 * '!' (0x21 0x00 LE). */
+	for(i=0; i<n; i++)
+		if(da->r[i] != db->r[i])
+			return da->r[i] < db->r[i] ? -1 : 1;
 	return da->nr - db->nr;
 }
 
@@ -236,7 +259,11 @@ textload(Text *t, uint q0, char *file, int setqid)
 		/* this is checked in get() but it's possible the file changed underfoot */
 		if(t->file->ntext > 1){
 			warning(nil, "%s is a directory; can't read with multiple windows on it\n", file);
-			goto Rescue;
+			free(d);
+			if(h != nil)
+				free(h);
+			close(fd);
+			return -1;
 		}
 		t->w->isdir = TRUE;
 		t->w->filemenu = FALSE;
@@ -263,12 +290,37 @@ textload(Text *t, uint q0, char *file, int setqid)
 				dl->wid = stringwidth(t->fr.font, tmp);
 				free(tmp);
 				ndl++;
-				dlp = realloc(dlp, ndl*sizeof(Dirlist*));
+				{
+					Dirlist **nd = realloc(dlp,
+						ndl*sizeof(Dirlist*));
+
+					if(nd == NULL){
+						int z;
+
+						for(z=0; z<ndl-1; z++)
+							free(dlp[z]->r), free(dlp[z]);
+						free(dlp);
+						free(dl->r);
+						free(dl);
+						free(dbuf);
+						free(d);
+						if(h != nil)
+							free(h);
+						close(fd);
+						t->w->dlp = nil;
+						t->w->ndl = 0;
+						warning(nil, "text.load: out of memory\n");
+						return -1;
+					}
+					dlp = nd;
+				}
 				dlp[ndl-1] = dl;
 			}
 			free(dbuf);
 		}
-		qsort(dlp, ndl, sizeof(Dirlist*), dircmp);
+		/* qsort on NULL/0 is UB (empty directory) */
+		if(ndl > 0 && dlp != nil)
+			qsort(dlp, ndl, sizeof(Dirlist*), dircmp);
 		t->w->dlp = dlp;
 		t->w->ndl = ndl;
 		textcolumnate(t, dlp, ndl);
@@ -290,7 +342,9 @@ textload(Text *t, uint q0, char *file, int setqid)
 		t->file->dev = d->dev;
 		t->file->mtime = d->mtime;
 		t->file->qidpath = d->qid.path;
-	}
+	}else
+		free(h);	/* digest computed but unclaimed: free it */
+	h = nil;
 	close(fd);
 	if(!textisvisible(t)){
 		if(q0 < t->org)
@@ -317,7 +371,9 @@ textload(Text *t, uint q0, char *file, int setqid)
 			if(u->org > u->file->b.nc)	/* will be 0 because of reset(), but safety first */
 				u->org = 0;
 			textresize(u, u->all, TRUE);
-			textbacknl(u, u->org, 0);	/* go to beginning of line */
+			/* Old code discarded the result: a non-zero offset
+			 * org never snapped back to its line start. */
+			u->org = textbacknl(u, u->org, 0);
 		}
 		textsetselect(u, q0, q0);
 	}
@@ -422,7 +478,7 @@ textinsert(Text *t, uint q0, Rune *r, uint n, int tofile)
 		if(n <= EVENTSIZE)
 			winevent(t->w, "%c%d %d 0 %d %.*S\n", c, q0, q0+n, n, n, r);
 		else
-			winevent(t->w, "%c%d %d 0 0 \n", c, q0, q0+n, n);
+			winevent(t->w, "%c%d %d 0 0 \n", c, q0, q0+n);
 	}
 }
 
@@ -447,8 +503,8 @@ textfill(Text *t)
 		typecommit(t);
 	rp = fbufalloc();
 	do{
-		n = t->file->b.nc-(t->org+t->fr.nchars);
-		if(n == 0)
+		n = (int)(t->file->b.nc-(t->org+t->fr.nchars));
+		if(n <= 0)	/* == or overrun (org+nchars past EOF) */
 			break;
 		if(n > 2000)	/* educated guess at reasonable amount */
 			n = 2000;
@@ -637,12 +693,24 @@ textcomplete(Text *t)
 		dir = runestr(path, npath);
 	else{
 		dir = dirname(t, nil, 0);
-		if(dir.nr + 1 + npath > nelem(tmp)){
-			free(dir.r);
-			goto Return;
+		/* Validate with the POST-bump dir.nr (==0 case grows by 1
+		 * below): the old check used the raw nr and let
+		 * "dir.nr==0 && npath==199" run one rune past tmp[]. */
+		{
+			int eff = dir.nr;
+
+			if(eff == 0)
+				eff = 1;
+			if(eff + 1 + npath > nelem(tmp)){
+				free(dir.r);
+				goto Return;
+			}
 		}
 		if(dir.nr == 0){
 			dir.nr = 1;
+			free(dir.r);			/* dirname may have
+							   returned an empty
+							   ALLOCATED buffer */
 			dir.r = runestrdup(Ldot);
 		}
 		runemove(tmp, dir.r, dir.nr);
@@ -742,7 +810,10 @@ texttype(Text *t, Rune r)
 		typecommit(t);
 		if(t->what == Tag)
 			goto Tagdown;
-		p = frptofchar(&t->fr, t->q0-t->org);
+		/* Caret may sit ABOVE the viewport after scrolling: the
+		 * unsigned (t->q0 - t->org) previously underflowed and
+		 * teleported it to the frame bottom. */
+		p = frptofchar(&t->fr, t->q0 >= t->org ? t->q0-t->org : 0);
 		if(t->goalx < 0)
 			t->goalx = p.x;
 		p.x = t->goalx;
@@ -759,6 +830,7 @@ texttype(Text *t, Rune r)
 		textshow(t, q0, q0, TRUE);
 		return;
 	case Kscrollonedown:
+		typecommit(t);
 		if(t->what == Tag)
 			goto Tagdown;
 		n = mousescrollsize(t->fr.maxlines);
@@ -766,6 +838,7 @@ texttype(Text *t, Rune r)
 			n = 1;
 		goto case_Down;
 	case Kpgdown:
+		typecommit(t);
 		if(t->org+t->fr.nchars >= t->file->b.nc)
 			return;
 		n = t->fr.maxlines;
@@ -777,7 +850,7 @@ texttype(Text *t, Rune r)
 		typecommit(t);
 		if(t->what == Tag)
 			goto Tagup;
-		p = frptofchar(&t->fr, t->q0-t->org);
+		p = frptofchar(&t->fr, t->q0 >= t->org ? t->q0-t->org : 0);
 		if(t->goalx < 0)
 			t->goalx = p.x;
 		p.x = t->goalx;
@@ -792,11 +865,15 @@ texttype(Text *t, Rune r)
 		textshow(t, q0, q0, TRUE);
 		return;
 	case Kscrolloneup:
+		typecommit(t);
 		if(t->what == Tag)
 			goto Tagup;
 		n = mousescrollsize(t->fr.maxlines);
+		if(n <= 0)
+			n = 1;	/* short windows: same floor as Down */
 		goto case_Up;
 	case Kpgup:
+		typecommit(t);
 		n = t->fr.maxlines;
 	case_Up:
 		q0 = textbacknl(t, t->org, n);
@@ -882,11 +959,10 @@ texttype(Text *t, Rune r)
 		}
 		return;
 	}
-	if(t->what == Body){
-		seq++;
-		filemark(t->file);
-	}
-	/* cut/paste must be done after the seq++/filemark */
+	/* seq++/filemark moved INTO the mutating handlers: the blanket
+	 * checkpoint fired for ^X/^V (which each did a SECOND mark),
+	 * no-op Esc, failed ^F, and backspace-at-0 -- splitting typing
+	 * from the operation and pinning empty undo entries. */
 	switch(r){
 	case 0x18:	/* ^X: cut */
 	case Kcmd+'x':	/* %X: cut */
@@ -914,6 +990,10 @@ texttype(Text *t, Rune r)
 	if(t->q1 > t->q0){
 		if(t->ncache != 0)
 			error("text.type");
+		if(t->what == Body){
+			seq++;
+			filemark(t->file);
+		}
 		cut(t, t, nil, TRUE, TRUE, nil, 0);
 		t->eq0 = ~0;
 		if(r == 0x08 || r == 0x15 || r == 0x17){
@@ -929,7 +1009,7 @@ texttype(Text *t, Rune r)
 		typecommit(t);
 		rp = textcomplete(t);
 		if(rp == nil)
-			return;
+			return;	/* failed completion: NO checkpoint made */
 		nr = runestrlen(rp);
 		break;	/* fall through to normal insertion case */
 	case 0x1B:
@@ -958,9 +1038,16 @@ texttype(Text *t, Rune r)
 		}
 		if(nnb <= 0)
 			return;
+		/* RAISE nofill for EVERY view BEFORE any deletes: the old
+		 * loop raised it view-by-view, so the tofile-delete on an
+		 * EARLIER view propagated textdelete(...,FALSE)+textfill
+		 * to a LATER view whose nofill was still FALSE -- its
+		 * textfill committed a STALE cq0 into the file mid-delete
+		 * (Zerox corruption). */
+		for(i=0; i<t->file->ntext; i++)
+			t->file->text[i]->nofill = TRUE;
 		for(i=0; i<t->file->ntext; i++){
 			u = t->file->text[i];
-			u->nofill = TRUE;
 			nb = nnb;
 			n = u->ncache;
 			if(n > 0){
@@ -980,8 +1067,9 @@ texttype(Text *t, Rune r)
 				textsetselect(u, u->q0, u->q1);
 			else
 				textsetselect(t, q0, q0);
-			u->nofill = FALSE;
 		}
+		for(i=0; i<t->file->ntext; i++)
+			t->file->text[i]->nofill = FALSE;
 		for(i=0; i<t->file->ntext; i++)
 			textfill(t->file->text[i]);
 		if(t->what == Body)
@@ -989,17 +1077,28 @@ texttype(Text *t, Rune r)
 		t->iq1 = t->q0;
 		return;
 	case '\n':
-		if(t->w->autoindent){
-			/* find beginning of previous line using backspace code */
+		/* Autoindent is a BODY affordance; running it in a tag
+		 * indented file names after every Enter.  Uses a LOCAL rr:
+		 * clobbering the parameter r broke the trailing
+		 * if(r=='\n') wincommit() (Enter + indent left the newline
+		 * uncommitted in t->cache whenever the previous line was
+		 * non-empty). */
+		if(t->what == Body && t->w->autoindent){
+			Rune rr;
+			int cpos;
+
 			nnb = textbswidth(t, 0x15); /* ^U case */
 			rp = runemalloc(nnb + 1);
 			nr = 0;
-			rp[nr++] = r;
-			for(i=0; i<nnb; i++){
-				r = textreadc(t, t->q0-nnb+i);
-				if(r != ' ' && r != '\t')
+			rp[nr++] = '\n';
+			cpos = t->q0 - nnb;	/* start of the previous line */
+			for(i=0; i<nnb; i++, cpos++){
+				if(cpos < 0 || cpos >= (int)t->file->b.nc)
 					break;
-				rp[nr++] = r;
+				rr = textreadc(t, cpos);
+				if(rr != ' ' && rr != '\t')
+					break;
+				rp[nr++] = rr;
 			}
 		}
 		break; /* fall through to normal code */
@@ -1054,11 +1153,6 @@ textcommit(Text *t, int tofile)
 	}
 	t->ncache = 0;
 }
-
-static	Text	*clicktext;
-static	uint	clickmsec;
-static	Text	*selecttext;
-static	uint	selectq;
 
 /*
  * called from frame library
@@ -1174,6 +1268,13 @@ textselect(Text *t)
 			if(b & 2){
 				if(state==Paste && t->what==Body){
 					winundo(t->w, TRUE);
+					/* Undo may shrink below the saved
+					 * q0; textsetselect sysfatals on
+					 * an inverted/EOB range. */
+					if(q0 > t->file->b.nc)
+						q0 = t->file->b.nc;
+					if(q0 > t->q1)
+						q0 = t->q1;
 					textsetselect(t, q0, t->q1);
 					state = None;
 				}else if(state != Cut){
@@ -1183,6 +1284,10 @@ textselect(Text *t)
 			}else{
 				if(state==Cut && t->what==Body){
 					winundo(t->w, TRUE);
+					if(q0 > t->file->b.nc)
+						q0 = t->file->b.nc;
+					if(q0 > t->q1)
+						q0 = t->q1;
 					textsetselect(t, q0, t->q1);
 					state = None;
 				}else if(state != Paste){
@@ -1248,7 +1353,7 @@ textshow(Text *t, uint q0, uint q1, int doselect)
 	if(tsd)
 		textscrdraw(t);
 	else{
-		if(t->w->nopen[QWevent] > 0)
+		if(t->w != nil && t->w->nopen[QWevent] > 0)
 			nl = 3*t->fr.maxlines/4;
 		else
 			nl = t->fr.maxlines/4;
@@ -1256,8 +1361,12 @@ textshow(Text *t, uint q0, uint q1, int doselect)
 		/* avoid going backwards if trying to go forwards - long lines! */
 		if(!(q0>t->org && q<t->org))
 			textsetorigin(t, q, TRUE);
-		while(q0 > t->org+t->fr.nchars)
-			textsetorigin(t, t->org+1, FALSE);
+		/* Step to the LINE boundary each time: the +1-char crawl
+		 * on very long lines quit as much as 256 runes past q0,
+		 * scrolling the target OFF the top.  exact=TRUE snaps to
+		 * the line containing q0 directly. */
+		if(q0 > t->org+t->fr.nchars)
+			textsetorigin(t, q0, TRUE);
 	}
 }
 
@@ -1449,9 +1558,16 @@ xselect(Frame *f, Mousectl *mc, Image *col, uint *p1p)	/* when called, button is
 	if(p0 == p1)
 		frtick(f, pt0, 0);
 	selrestore(f, pt0, p0, p1);
-	/* restore tick */
-	if(f->p0 == f->p1)
-		frtick(f, frptofchar(f, f->p0), 1);
+	/* restore tick only when the caret position is ON-SCREEN: after
+	 * a click-driven view change frptofchar(f, f->p0) can fall
+	 * outside f->r; drawing then strobes a stray caret at the
+	 * clipped edge. */
+	if(f->p0 == f->p1 && f->ticked == 0){
+		Point cpt = frptofchar(f, f->p0);
+
+		if(ptinrect(cpt, f->r))
+			frtick(f, cpt, 1);
+	}
 	flushimage(f->display, 1);
 	*p1p = p1;
 	return p0;
@@ -1470,12 +1586,15 @@ textselect23(Text *t, uint *q0, uint *q1, Image *high, int mask)
 		*q1 = p1+t->org;
 	}
 
-	/* Drain queued mouse events non-blockingly; never deadlock on a dropped UP */
-	while(mousectl->m.buttons){
-		if(nbrecv(mousectl->c, &mousectl->m) <= 0){
-			mousectl->m.buttons = 0;
-			break;
-		}
+	/* Drain the chord's tail BLOCKINGLY: the previous nbrecv+break
+	 * bailed instantly, so 2-1 / 2-3 chords ran while buttons were
+	 * still physically held, and the later real UP events surfaced
+	 * as stray B1 selections / B3 lookups. */
+	while(mousectl->m.buttons & mask){
+		Mouse mtmp;
+
+		if(recv(mousectl->c, &mtmp) == 0)
+			break;		/* channel closed: give up */
 	}
 	return buts;
 }
@@ -1615,20 +1734,21 @@ ishtmlstart(Text *t, uint q, uint *q1)
 		return 0;
 	if(textreadc(t, q++) != '<')
 		return 0;
-	c = textreadc(t, q++);
+	c = textreadc(t, q++);	/* char just after '<' */
 	c1 = c;
-	c2 = c;
 	while(c != '>') {
 		if(q >= t->file->b.nc)
 			return 0;
-		c2 = c;
 		c = textreadc(t, q++);
 	}
 	if(q1)
 		*q1 = q;
-	if(c1 == '/')	// closing tag
+	if(c1 == '/')			// closing tag
 		return -1;
-	if(c2 == '/' || c2 == '!')	// open + close tag or comment
+	if(c1 == '!' || c1 == '?')	// <!-- -->, <? … ?>: comment/PI, not open
+		return 0;
+	/* self-closing <a/>: the '/' is the LAST char before '>' */
+	if(q >= 2 && textreadc(t, q-2) == '/')
 		return 0;
 	return 1;
 }
@@ -1639,26 +1759,29 @@ ishtmlstart(Text *t, uint q, uint *q1)
 static int
 ishtmlend(Text *t, uint q, uint *q0)
 {
-	int c, c1, c2;
+	uint q2;
+	int after_lt, cprev;
 
 	if(q < 2)
 		return 0;
 	if(textreadc(t, --q) != '>')
 		return 0;
-	c = textreadc(t, --q);
-	c1 = c;
-	c2 = c;
-	while(c != '<') {
-		if(q == 0)
-			return 0;
-		c1 = c;
-		c = textreadc(t, --q);
+	/* Classify by the char just AFTER the '<' (symmetric contract
+	 * with ishtmlstart); the old code tested the char before '>',
+	 * so comments/classification were inverted. */
+	q2 = q;
+	cprev = textreadc(t, q2);	/* can't be '<' since q2+1 holds '>'... */
+	while(cprev != '<' && q2 > 0){
+		cprev = textreadc(t, --q2);
 	}
+	if(cprev != '<')
+		return 0;
+	after_lt = (q2+1 < t->file->b.nc) ? textreadc(t, q2+1) : 0;
 	if(q0)
-		*q0 = q;
-	if(c1 == '/')	// closing tag
+		*q0 = q2;
+	if(after_lt == '/')		// closing tag
 		return -1;
-	if(c2 == '/' || c2 == '!')	// open + close tag or comment
+	if(after_lt == '!' || after_lt == '?')	// comment/PI
 		return 0;
 	return 1;
 }
@@ -1737,6 +1860,10 @@ textsetorigin(Text *t, uint org, int exact)
 	Rune *r;
 	uint n;
 
+	/* Clamp FIRST: callers pass estimates (frcharofpt overshoot on
+	 * long lines); reading org-1 past b.nc underflowed past EOF. */
+	if(org > t->file->b.nc)
+		org = t->file->b.nc;
 	if(org>0 && !exact && textreadc(t, org-1) != '\n'){
 		/* org is an estimate of the char posn; find a newline */
 		/* don't try harder than 256 chars */
@@ -1786,6 +1913,9 @@ textreset(Text *t)
 	t->org = 0;
 	t->q0 = 0;
 	t->q1 = 0;
+	t->ncache = 0;	/* stale cache replayed into the fresh buffer */
+	t->iq1 = 0;	/* next-type hint pointed past the reset */
+	t->goalx = -1;	/* column goal belonged to the erased layout */
 	filereset(t->file);
 	bufreset(&t->file->b);
 }
