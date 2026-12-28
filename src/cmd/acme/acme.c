@@ -208,15 +208,14 @@ threadmain(int argc, char *argv[])
 	userfont[1] = FALSE;
 	p = getenv("font");
 	if(p!=nil && p[0]!='\0'){
-		/* estrdup'd twins: $font's buffer is freed after copying
-		 * (it was leaked every startup). */
-		fontnames[0] = estrdup(p);
-		fontnames[1] = estrdup(p);
+		/* NOTE: p points INTO environ (plan9port getenv does not
+		 * allocate) -- it must never be freed.  Ownership is taken
+		 * by the unconditional estrdup after ARGEND below. */
+		fontnames[0] = p;
+		fontnames[1] = p;
 		userfont[0] = TRUE;
 		userfont[1] = TRUE;
-		free(p);
-	}else
-		free(p);
+	}
 
 	loadfile = nil;
 	ARGBEGIN{
@@ -285,14 +284,14 @@ threadmain(int argc, char *argv[])
 		threadexitsall("usage");
 	}ARGEND
 
-	/* Both pointers are guaranteed fresh (ARGV defaults are literals;
-	 * $font was estrdup'd above): NO extra dup, and defaults need their
-	 * heap copy only when they weren't heap-made.  Defaults here are
-	 * literals, so dup them; env path already private. */
-	if(!userfont[0])
-		fontnames[0] = estrdup(fontnames[0]);
-	if(!userfont[1])
-		fontnames[1] = estrdup(fontnames[1]);
+	/* Take HEAP OWNERSHIP unconditionally: fontnames[] may point into
+	 * argv (from -f/-F via ARGF) or into environ ($font via getenv);
+	 * both get rewritten later (fontsrv_resolvefont, putenv("font")),
+	 * and freeing a non-heap pointer aborts.  One startup leak of the
+	 * env-backed copy when $font was set is irrelevant next to
+	 * correctness. */
+	fontnames[0] = estrdup(fontnames[0]);
+	fontnames[1] = estrdup(fontnames[1]);
 
 	quotefmtinstall();
 	fmtinstall('t', timefmt);
@@ -301,14 +300,12 @@ threadmain(int argc, char *argv[])
 	objtype = getenv("objtype");
 	home = getenv("HOME");
 	acmeshell = getenv("acmeshell");
-	if(acmeshell && *acmeshell == '\0'){
-		free(acmeshell);
-		acmeshell = nil;
-	}
+	if(acmeshell && *acmeshell == '\0')
+		acmeshell = nil;	/* points into environ: NEVER free */
 	p = getenv("tabstop");
 	if(p != nil){
 		maxtab = strtoul(p, nil, 0);
-		free(p);
+		/* p lives in environ: no free (same as $font/$acmeshell) */
 	}
 	if(maxtab == 0)
 		maxtab = 4;
@@ -316,22 +313,26 @@ threadmain(int argc, char *argv[])
 		rowloadfonts(loadfile);
 	i = strcmp(fontnames[0], fontnames[1]) == 0;	/* same font: resolve (and warn) once */
 	{
+		/*
+		 * CAUTION: fontsrv_resolvefont() often returns its INPUT
+		 * pointer unchanged (bitmap fonts on disk, resolvable X
+		 * fonts).  Freeing the old name before overwrite therefore
+		 * frees the string we are ABOUT to store -- the previous
+		 * attempt crashed with free(): invalid pointer / garbage
+		 * font paths.  Overwrite without freeing: at most a
+		 * handful of startup strings leak, which is harmless.
+		 */
 		char *r0 = fontsrv_resolvefont(fontnames[0], userfont[0]);
-		char *r1;
 
-		if(r0 == nil)
-			r0 = estrdup(fontnames[0]);	/* resolve failure: keep requested */
-		free(fontnames[0]);
-		fontnames[0] = r0;
-		if(i){
-			free(fontnames[1]);		/* previous dup leaked */
-			fontnames[1] = estrdup(fontnames[0]);
-		}else{
-			r1 = fontsrv_resolvefont(fontnames[1], userfont[1]);
-			if(r1 == nil)
-				r1 = estrdup(fontnames[1]);
-			free(fontnames[1]);
-			fontnames[1] = r1;
+		if(r0 != nil)
+			fontnames[0] = r0;	/* else: keep requested name */
+		if(i)
+			fontnames[1] = fontnames[0];
+		else{
+			char *r1 = fontsrv_resolvefont(fontnames[1], userfont[1]);
+
+			if(r1 != nil)
+				fontnames[1] = r1;
 		}
 	}
 	putenv("font", fontnames[0]);
