@@ -4284,6 +4284,7 @@ static void
 popup_buffer_origin(WlSlot *sl, WlSurface *surf, int *ox, int *oy)
 {
 	int x = 0, y = 0;
+	int depth = 0;
 	WlSurface *s;
 
 	if(ox != NULL) *ox = 0;
@@ -4291,39 +4292,28 @@ popup_buffer_origin(WlSlot *sl, WlSurface *surf, int *ox, int *oy)
 	if(sl == NULL || surf == NULL || sl->nsurfaces <= 0)
 		return;
 
-	/* Base layer: buffer drawn with its (0,0) at -geom so the
-	 * window geometry lands on pane (0,0). */
-	if(surf == sl->surfaces[0]){
-		int gx = surf->geom_set ? surf->geom_x : 0;
-		int gy = surf->geom_set ? surf->geom_y : 0;
-
-		if(ox != NULL) *ox = -gx;
-		if(oy != NULL) *oy = -gy;
-		return;
-	}
-
-	for(s = surf; s != NULL && s->is_popup && s->popup_parent != NULL
-	&& s->popup_parent != s; s = s->popup_parent){
-		WlSurface *pp = s->popup_parent;
-		int pgx = pp->geom_set ? pp->geom_x : 0;
-		int pgy = pp->geom_set ? pp->geom_y : 0;
-		int sgx = s->geom_set ? s->geom_x : 0;
-		int sgy = s->geom_set ? s->geom_y : 0;
-		int cfgx = s->pop_cfg_x, cfgy = s->pop_cfg_y;
-
-		if(pp != sl->surfaces[0]){
-			/* Popup parent: its cfg was ALSO parent-relative;
-			 * translate this link's cfg into the parent's
-			 * parent space by recursion (kept iterative below
-			 * naturally since we walk upward and accumulate). */
-			cfgx = s->pop_cfg_x;	/* already PARENT-rel */
+	/*
+	 * Base toplevel's window geometry sits at pane (0,0), so its
+	 * buffer (0,0) is at -base.geom.  For any popup chain
+	 * base -> pop1 -> ... -> popK:
+	 *   origin(pop1) = origin(base) + base.geom + cfg1 - pop1.geom
+	 *                = cfg1 - pop1.geom
+	 *   origin(popK) = cfg1 + ... + cfgK - popK.geom
+	 * (each intermediate parent.geom cancels its own -geom).
+	 */
+	if(surf->is_popup){
+		for(s = surf; s != NULL && s->is_popup && depth < 32; s = s->popup_parent, depth++){
+			x += s->pop_cfg_x;
+			y += s->pop_cfg_y;
+			if(s->popup_parent == NULL || s->popup_parent == s
+			|| s->popup_parent == sl->surfaces[0])
+				break;
 		}
-		x += pgx + cfgx - sgx;
-		y += pgy + cfgy - sgy;
-		if(pp == sl->surfaces[0])
-			break;
 	}
-	/*surf may be a direct child of base (loop above handled 1 link).*/
+	if(surf->geom_set){
+		x -= surf->geom_x;
+		y -= surf->geom_y;
+	}
 	if(ox != NULL) *ox = x;
 	if(oy != NULL) *oy = y;
 }

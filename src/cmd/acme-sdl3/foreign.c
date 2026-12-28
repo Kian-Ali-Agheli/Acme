@@ -397,35 +397,23 @@ foreignrefresh(Window *w)
 	if(resized){
 		Image *nf;
 
-		nf = allocimage(display, Rect(0, 0, fw, fh), XRGB32, 0, DNofill);
-		if(nf == nil)
-			return;
-		freeimage(f->frame);
-		f->frame = nf;
 		if(dx != 0 || dy != 0 || dw != fw || dh != fh){
 			if(!f->be->copyframe(f->handle, &f->pixbuf, &f->pixcap,
-				&fw, &fh, &dx, &dy, &dw, &dh, 1)){
-				/* Fresh, EMPTY image keeps foreigndraw honest
-				 * (black, not freed/nil) until a full copy
-				 * lands; the try-again-next-tick path stays
-				 * because framew/frameh now MATCH fw/fh...
-				 * deliberately NOT: leave stale dims pointing
-				 * at the new image so a later full pass
-				 * (force_full) repairs contents. */
-				f->framew = fw;
-				f->frameh = fh;
+				&fw, &fh, &dx, &dy, &dw, &dh, 1))
 				return;
-			}
-			if(fw != f->framew || fh != f->frameh){
-				/* Backend renegotiated size mid-copy: adopt
-				 * the newest authority. */
-				f->framew = fw;
-				f->frameh = fh;
-			}
-			return;
+			if(fw <= 0 || fh <= 0 || dw <= 0 || dh <= 0)
+				return;
+			resized = (f->frame == nil || f->framew != fw || f->frameh != fh);
 		}
-		f->framew = fw;
-		f->frameh = fh;
+		if(resized){
+			nf = allocimage(display, Rect(0, 0, fw, fh), XRGB32, 0, DBlack);
+			if(nf == nil)
+				return;
+			freeimage(f->frame);
+			f->frame = nf;
+			f->framew = fw;
+			f->frameh = fh;
+		}
 	}
 	/* Bounds-clamp the damage rect; a sloppy backend must not make
 	 * loadimage scribble outside the image or overflow int. */
@@ -493,7 +481,7 @@ foreignsynctag(Window *w)
 	 * burn the version (that update would be lost until the app's
 	 * NEXT increment).  Copy then verify applicability. */
 	{
-		unsigned int probe;
+		unsigned int probe = f->menuver;
 
 		if(!foreign_menu_get_tag(m, &probe, utf, sizeof utf))
 			return;
@@ -523,6 +511,7 @@ foreignsynctag(Window *w)
 		textinsert(&w->tag, (uint)ins, &space, 1, TRUE);
 		ins++;
 	}
+	nc = w->tag.file->b.nc;
 
 	/* Remove previous menu slice only if user hasn't manually edited it */
 	if(f->nmenutag > 0 && (uint)(ins + f->nmenutag) <= nc){
@@ -1155,6 +1144,14 @@ embedcmd(Text *et, Text *_0, Text *argt, int _1, int _2, Rune *arg, int narg)
 	}else
 		dir = estrdup(wdir);
 
+	if(adopt ? be->adopt == nil : be->spawn == nil){
+		free(dir);
+		free(cmd);
+		warning(nil, "Embed: backend %s does not support %s\n",
+			be->name, adopt ? "-id" : "spawn");
+		return;
+	}
+
 	w = makenewwindow(et);
 	w->kind = WBForeign;
 	w->isdir = FALSE;
@@ -1173,12 +1170,6 @@ embedcmd(Text *et, Text *_0, Text *argt, int _1, int _2, Rune *arg, int narg)
 
 	frgnsyncscale(f);
 	br = frgnlogrect(f, br);
-	if(adopt ? be->adopt == nil : be->spawn == nil){
-		free(dir);
-		free(cmd);
-		warning(nil, "Embed: backend %s does not support -id\n", be->name);
-		return;
-	}
 	if(adopt)
 		f->handle = be->adopt(winid, br.min.x, br.min.y, Dx(br), Dy(br), err, sizeof err);
 	else

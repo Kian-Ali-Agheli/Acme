@@ -368,12 +368,12 @@ recreate_texture(Sdlwin *w)
 
 /*
  * Replace the screen image after a resize.
+ * Caller must hold sdllk (runs on the graphics thread from sdlloop or
+ * via gfxcall).  Releases sdllk only across gfx_replacescreenimage so
+ * drawlk/eventlk never nest inside sdllk.
  */
-/* Core replacement WITHOUT sdllock: for callers already holding it
- * (sdlloop).  Replaces devdraw's client screen image so acme's copy
- * tracks the new size. */
-static void
-replacescreenimage_nolock(Client *client)
+static int
+sdl_replacescreenimage(Client *client)
 {
 	Memimage *m;
 	Sdlwin *w;
@@ -381,23 +381,14 @@ replacescreenimage_nolock(Client *client)
 	w = (Sdlwin*)client->view;
 	m = allocmemimage(w->screenr, XRGB32);
 	if(m == nil)
-		return;
+		return 0;
 	w->screenimage = m;
 	recreate_texture(w);
 	client->mouserect = w->screenr;
-	gfx_replacescreenimage(client, m);
-}
-
-static int
-sdl_replacescreenimage(Client *client)
-{
-	int ok;
-
 	sdlunlock();
-	replacescreenimage_nolock(client);
+	gfx_replacescreenimage(client, m);
 	sdllock();
-	ok = 1;
-	return ok;
+	return 1;
 }
 
 static Memimage*
@@ -928,6 +919,8 @@ sdlloop(void)
 		w = nil;
 		if(ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED
 		|| ev.type == SDL_EVENT_WINDOW_RESIZED
+		|| ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
+		|| ev.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED
 		|| ev.type == SDL_EVENT_WINDOW_EXPOSED
 		|| ev.type == SDL_EVENT_WINDOW_FOCUS_LOST
 		|| ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
@@ -980,8 +973,12 @@ sdlloop(void)
 			qunlock(&drawlk);
 			break;
 
+		case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+			cache_scales();
+			/* fall through in case pixel size also changed */
+		case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
 		case SDL_EVENT_WINDOW_RESIZED: {
-			Rectangle lr, pr;
+			Rectangle lr, pr, oldr;
 
 			lr = sdllogrect(w);
 			pr = sdlpixrect(w);
@@ -992,7 +989,7 @@ sdlloop(void)
 			 * restore path short-circuits on equality. */
 			if(Dx(pr) <= 0 || Dy(pr) <= 0)
 				break;
-					if(debugmouse)
+			if(debugmouse)
 				fprint(2, "acme: RESIZED win=%p logical=(%d,%d)"
 					" display=(%d,%d)-(%d,%d) pix=(%d,%d)\n",
 					(void*)w, Dx(lr), Dy(lr),
@@ -1000,17 +997,13 @@ sdlloop(void)
 					w->screenrect.max.x, w->screenrect.max.y,
 					Dx(pr), Dy(pr));
 			if(Dx(pr) != Dx(w->screenr) || Dy(pr) != Dy(w->screenr)) {
-				/* Go through the sanctioned replacement: the
-				 * inline swap done in an earlier commit
-				 * leaked the old image AND never told acme
-				 * (gfx_replacescreenimage), leaving acme
-				 * painting into a stale screen -- Embed
-				 * panes showed solid black after any
-				 * resize, notably freshly-launched
-				 * konsole.  Must run with sdllock HELD (we
-				 * are inside sdlloop): use the nolock core. */
+				oldr = w->screenr;
 				w->screenr = pr;
-				 replacescreenimage_nolock(w->client);
+				if(!sdl_replacescreenimage(w->client))
+					w->screenr = oldr;
+				else
+					cache_scales();
+			} else {
 				cache_scales();
 			}
 			break;
@@ -1705,15 +1698,12 @@ rpc_flush(Client *client, Rectangle r)
 	SDL_Event ev;
 
 	qlock(&flushlk);
-	/* Empty on EITHER axis starts a fresh rect (old X-only test let a
-	 * zero-height rect poison combinerect); pending-client overwrites
-	 * preserve the previous client's rect instead of stealing it --
-	 * the graphics thread flattens one rect per client, so a second
-	 * pending client would otherwise paint the first client's
-	 * accumulated damage. */
-	if(Dx(flushr) <= 0 || Dy(flushr) <= 0)
+	if(flushclient == client && Dx(flushr) > 0 && Dy(flushr) > 0)
+		combinerect(&flushr, r);
+	else {
 		flushr = r;
-	flushclient = client;
+		flushclient = client;
+	}
 	qunlock(&flushlk);
 
 	memset(&ev, 0, sizeof ev);
@@ -2121,54 +2111,53 @@ sdl3_get_native_window(char *driver, int drvsz, unsigned long long *x11win,
  */
 /*
  * Cached logical->pixel scales, MAINTAINED ON THE GRAPHICS THREAD
- * (sdlattach and WINDOW_RESIZED) so this accessor needs no gfxcall:
- * it is called from Acme's libthread contexts today and from wlloop
- * in principle -- both would deadlock/hazard inside gfxcall's
- * qlock/rsleep.  Doubles are read torn-free enough for a UI scale via
- * the 64-bit atomic bit-copy below.
+ * (sdlattach and WINDOW_RESIZED / PIXEL_SIZE_CHANGED / DISPLAY_SCALE_CHANGED)
+ * so this accessor needs no gfxcall: it is called from Acme's libthread
+ * contexts today and from wlloop in principle -- both would deadlock or
+ * hazard inside gfxcall's qlock/rsleep.  Each double's raw 64-bit IEEE-754
+ * bit pattern is stored/loaded atomically via memcpy.
  */
-static volatile uvlong cachescalEnum, cachescalEden;	/* num/den per axis */
-static volatile uvlong cachescalYnum, cachescalYden;
+typedef char _sdl3_scale_bits_size_check[sizeof(uvlong) == sizeof(double) ? 1 : -1];
+static uvlong cached_scalex_bits;
+static uvlong cached_scaley_bits;
 
 static void
 cache_scales(void)
 {
 	NativeWinInfo info;
 	double px, py;
+	uvlong bx, by;
 
 	memset(&info, 0, sizeof info);
 	info.scalex = info.scaley = 1.0;
 	getnativeinfocall(&info);
 	px = info.scalex > 0 ? info.scalex : 1.0;
 	py = info.scaley > 0 ? info.scaley : 1.0;
-	__atomic_store_n(&cachescalEnum, (uvlong)px, __ATOMIC_RELEASE);
-	__atomic_store_n(&cachescalEden, (uvlong)py, __ATOMIC_RELEASE);
-	/* NOTE: bit patterns of doubles; read back by clientscale. */
+	memcpy(&bx, &px, sizeof bx);
+	memcpy(&by, &py, sizeof by);
+	__atomic_store_n(&cached_scalex_bits, bx, __ATOMIC_RELEASE);
+	__atomic_store_n(&cached_scaley_bits, by, __ATOMIC_RELEASE);
 }
 
 void
 sdl3_clientscale(double *sx, double *sy)
 {
-	uvlong nx, ny;
+	uvlong bx, by;
+	double d;
 
 	if(sx != nil)
 		*sx = 1.0;
 	if(sy != nil)
 		*sy = 1.0;
-	/* Atomic 64-bit loads; the doubles are re-fused locally. */
-	nx = __atomic_load_n(&cachescalEnum, __ATOMIC_ACQUIRE);
-	ny = __atomic_load_n(&cachescalYnum, __ATOMIC_ACQUIRE);
-	if(nx > 0 && sx != nil){
-		double d;
-
-		__builtin_memcpy(&d, &nx, sizeof d);
+	bx = __atomic_load_n(&cached_scalex_bits, __ATOMIC_ACQUIRE);
+	by = __atomic_load_n(&cached_scaley_bits, __ATOMIC_ACQUIRE);
+	if(bx != 0 && sx != nil){
+		memcpy(&d, &bx, sizeof d);
 		if(d > 0)
 			*sx = 1.0 / d;
 	}
-	if(ny > 0 && sy != nil){
-		double d;
-
-		__builtin_memcpy(&d, &ny, sizeof d);
+	if(by != 0 && sy != nil){
+		memcpy(&d, &by, sizeof d);
 		if(d > 0)
 			*sy = 1.0 / d;
 	}
