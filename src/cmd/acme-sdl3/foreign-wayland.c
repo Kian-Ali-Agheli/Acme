@@ -82,6 +82,10 @@ struct WlSurface
 	uint32_t		pop_anchor, pop_gravity;
 	int32_t			pop_off_x, pop_off_y;
 	int32_t			pop_w, pop_h;
+	int			is_popup;	/* xdg_popup role (vs toplevel base) */
+	int32_t			pop_cfg_x, pop_cfg_y;	/* configured popup pos,
+						 * PARENT-WINDOW-GEOMETRY-relative
+						 * (xdg-shell rule) */
 	/* last buffer-space origin of this surface's tree in its slot image
 	 * (kept in sync by slot_layer_origin; pointer path shares it) */
 	int32_t			stk_x, stk_y;
@@ -4256,37 +4260,118 @@ popup_place_logical(WlSurface *pop, int slot_lw, int slot_lh, int *plx, int *ply
 	if(ply != NULL) *ply = y;
 }
 
-/* Buffer-space origin of a stacked member's tree inside the slot image.
- * The base layer honours its window geometry (pane(0,0) ==
- * surface(geom_x, geom_y)); popup layers sit at their computed
- * placement.  This SINGLE helper serves both the compositor and
- * pointer hit-testing so the two can never disagree. */
+/*
+ * ============ popup_buffer_origin: THE one origin ============
+ *
+ * Returns the logical position of surf's BUFFER (0,0) in ROOT-TOPLEVEL
+ * window-geometry coordinates (i.e. pane coordinates: pane (0,0) is the
+ * toplevel's xdg_window_geometry origin).
+ *
+ * xdg-shell contract assembled link by link:
+ *   - xdg_popup.configure(cfg_x, cfg_y) positions the popup's window
+ *     geometry relative to the PARENT's window geometry;
+ *   - a surface's buffer (0,0) sits at its window-geometry origin
+ *     MINUS its own geom_x/geom_y (shadows pour out up-left).
+ *
+ *   origin(pop) = origin(parent) + parent.geom + cfg - pop.geom
+ *
+ * Single source of truth: composite_slot and handle_pointer_srv both
+ * call this, so a shadow margin added on one side can never be
+ * forgotten on the other (the "hits register up-left of the menu" bug
+ * family).  Submenus accumulate through every popup_parent link.
+ */
+static void
+popup_buffer_origin(WlSlot *sl, WlSurface *surf, int *ox, int *oy)
+{
+	int x = 0, y = 0;
+	WlSurface *s;
+
+	if(ox != NULL) *ox = 0;
+	if(oy != NULL) *oy = 0;
+	if(sl == NULL || surf == NULL || sl->nsurfaces <= 0)
+		return;
+
+	/* Base layer: buffer drawn with its (0,0) at -geom so the
+	 * window geometry lands on pane (0,0). */
+	if(surf == sl->surfaces[0]){
+		int gx = surf->geom_set ? surf->geom_x : 0;
+		int gy = surf->geom_set ? surf->geom_y : 0;
+
+		if(ox != NULL) *ox = -gx;
+		if(oy != NULL) *oy = -gy;
+		return;
+	}
+
+	for(s = surf; s != NULL && s->is_popup && s->popup_parent != NULL
+	&& s->popup_parent != s; s = s->popup_parent){
+		WlSurface *pp = s->popup_parent;
+		int pgx = pp->geom_set ? pp->geom_x : 0;
+		int pgy = pp->geom_set ? pp->geom_y : 0;
+		int sgx = s->geom_set ? s->geom_x : 0;
+		int sgy = s->geom_set ? s->geom_y : 0;
+		int cfgx = s->pop_cfg_x, cfgy = s->pop_cfg_y;
+
+		if(pp != sl->surfaces[0]){
+			/* Popup parent: its cfg was ALSO parent-relative;
+			 * translate this link's cfg into the parent's
+			 * parent space by recursion (kept iterative below
+			 * naturally since we walk upward and accumulate). */
+			cfgx = s->pop_cfg_x;	/* already PARENT-rel */
+		}
+		x += pgx + cfgx - sgx;
+		y += pgy + cfgy - sgy;
+		if(pp == sl->surfaces[0])
+			break;
+	}
+	/*surf may be a direct child of base (loop above handled 1 link).*/
+	if(ox != NULL) *ox = x;
+	if(oy != NULL) *oy = y;
+}
+
+/*
+ * Compute + CACHE the configured popup position (parent-geometry-
+ * relative) at get_popup/grab/map time: popup_place_logical already
+ * yields exactly that (anchor_rect is parent-geometry-relative per
+ * spec), clamped to the pane -- and xdg_popup.configure must send the
+ * SAME clamped values (clamp at configure, never in draw).
+ */
+static void
+popup_assign_place(WlSlot *sl, WlSurface *pop)
+{
+	int lw, lh, lx, ly;
+
+	if(sl == NULL || pop == NULL)
+		return;
+	lw = sl->w > 0 ? sl->w : 800;
+	lh = sl->h > 0 ? sl->h : 600;
+	popup_place_logical(pop, lw, lh, &lx, &ly);
+	pop->pop_cfg_x = lx;
+	pop->pop_cfg_y = ly;
+}
+
+/*
+ * Compatibility shim: buffer origin in BASE-PIXEL units (the unit
+ * composite_slot blends in).  Signature unchanged so existing call
+ * sites keep compiling; every caller still shares ONE origin.
+ */
 static void
 slot_layer_origin(WlSlot *sl, WlSurface *m, int *ox, int *oy)
 {
 	WlSurface *base;
-	int sc, gx, gy;
+	int sc;
 
-	gx = gy = 0;
 	if(ox != NULL) *ox = 0;
 	if(oy != NULL) *oy = 0;
 	if(sl == NULL || m == NULL || sl->nsurfaces <= 0)
 		return;
 	base = sl->surfaces[0];
 	sc = (base != NULL && base->scale > 0) ? base->scale : 1;
-	gx = m->geom_set ? m->geom_x : 0;
-	gy = m->geom_set ? m->geom_y : 0;
-	if(base == m){
-		if(ox != NULL) *ox = -gx * sc;
-		if(oy != NULL) *oy = -gy * sc;
-	}else{
-		int lw = sl->w > 0 ? sl->w : 800;
-		int lh = sl->h > 0 ? sl->h : 600;
-		int lx, ly;
+	{
+		int lgx, lgy;
 
-		popup_place_logical(m, lw, lh, &lx, &ly);
-		if(ox != NULL) *ox = (lx - gx) * sc;
-		if(oy != NULL) *oy = (ly - gy) * sc;
+		popup_buffer_origin(sl, m, &lgx, &lgy);
+		if(ox != NULL) *ox = lgx * sc;
+		if(oy != NULL) *oy = lgy * sc;
 	}
 	m->stk_x = (ox != NULL) ? *ox : m->stk_x;
 	m->stk_y = (oy != NULL) ? *oy : m->stk_y;
@@ -5295,11 +5380,13 @@ surface_commit(struct wl_client *c, struct wl_resource *r)
 			if(pslot->nsurfaces < 8){
 				pslot->surfaces[pslot->nsurfaces++] = surf;
 				surf->slot = pslot;
+				popup_assign_place(pslot, surf);
 				if(wl_debug)
 					fprintf(stderr,
 						"foreign-wl: popup map push surf=%p"
-						" buf=(%d,%d) n=%d\n",
+						" buf=(%d,%d) at=(%d,%d) n=%d\n",
 						(void*)surf, surf->pix_w, surf->pix_h,
+						surf->pop_cfg_x, surf->pop_cfg_y,
 						pslot->nsurfaces);
 				composite_slot(pslot, slot_top_surface(pslot));
 			}
@@ -5759,6 +5846,7 @@ xdgp_grab(struct wl_client *client, struct wl_resource *res,
 	if(wl_debug)
 		fprintf(stderr, "foreign-wl: popup grab accepted surf=%p parent=%p\n",
 			(void*)surf, (void*)surf->popup_parent);
+	popup_assign_place(slot, surf);
 	slot->grab_surf = surf;
 
 	{
@@ -5816,6 +5904,7 @@ xdgs_get_popup(struct wl_client *client, struct wl_resource *res,
 			? psurf->slot : match_slot_for_client(client);
 		surf->xdg_popup = pres;
 		surf->popup_parent = psurf;
+		surf->is_popup = 1;
 		if(pi != NULL){
 			if(pi != NULL){
 				surf->pop_w = pi->w;
@@ -5859,7 +5948,15 @@ xdgs_get_popup(struct wl_client *client, struct wl_resource *res,
 				pw = slot->w;
 			if(slot->h > 0 && ph > slot->h)
 				ph = slot->h;
-			xdg_popup_send_configure(pres, 0, 0, pw, ph);
+			/* Position ONCE, here, clamped to the pane; the very
+			 * same numbers are drawn and hit-tested (via
+			 * popup_buffer_origin) and re-sent verbatim to the
+			 * client.  xdg_popup.configure coordinates are
+			 * PARENT-GEOMETRY-relative; positioner inputs are
+			 * already logical -- no scale factor touches them. */
+			popup_assign_place(slot, surf);
+			xdg_popup_send_configure(pres,
+				surf->pop_cfg_x, surf->pop_cfg_y, pw, ph);
 			xdg_surface_send_configure(res, wl_display_next_serial(wl_dpy));
 		}
 	}
@@ -7154,17 +7251,18 @@ handle_pointer_srv(WlSlot *slot, int x, int y, int buttons, int wheel)
 						" local=(%d,%d)\n", (void*)m, lx, ly);
 				break;
 			}
-			if(m->geom_set && m->geom_w > 0){
-				lw = m->geom_w;
-				lh = m->geom_h;
-				tbx = m->geom_x;
-				tby = m->geom_y;
-			}else{
-				lw = m->pix_w / msc;
-				lh = m->pix_h / msc;
-				tbx = 0;
-				tby = 0;
-			}
+			/* Hit-test against the BUFFER rect (origin from the
+			 * shared helper, extents = mapped pixels/logical
+			 * scale).  The old [geom_x, geom_x+gw) window-
+			 * geometry intersection REJECTED buffer areas
+			 * left/above geom (shadow) even though the shadow
+			 * is visible & often interactive, and let the
+			 * up-left hit bias through when geom != 0.  Input
+			 * restrictions stay with surface_input_contains. */
+			lw = m->pix_w / msc;
+			lh = m->pix_h / msc;
+			tbx = 0;
+			tby = 0;
 			if(lw <= 0 || lh <= 0)
 				continue;
 			tx = x - mox / sc0;
