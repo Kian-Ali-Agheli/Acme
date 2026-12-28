@@ -478,6 +478,13 @@ threadmain(int argc, char *argv[])
 /*	threadcreate(shutdownthread, nil, STACK); */
 	threadnotify(shutdown, 1);
 	crashinit();
+	{
+		/* devdraw's WM-close routes through here instead of
+		 * threadexitsall, so unsaved files prompt (rowclean via
+		 * shutdown path) and embeds get killed orderly. */
+		extern void (*_devdraw_close_requested)(void);
+		_devdraw_close_requested = acme_close_hook;
+	}
 	recvul(cexit);
 	if(foreigndebug())
 		fprint(2, "[sd] exit requested\n");
@@ -652,6 +659,17 @@ crashinit(void)
 {
 }
 #endif
+
+/*
+ * devdraw WM-close hook: raise SIGTERM to OURSELF so libthread's note
+ * mechanism runs shutdown() on its own stack (row.lk-held, ok-notes
+ * filtering) rather than us calling into it from the graphics thread.
+ */
+void
+acme_close_hook(void)
+{
+	postnote(PNPROC, mainpid, "exit");
+}
 
 int
 shutdown(void *v, char *msg)

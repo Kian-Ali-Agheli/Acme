@@ -36,10 +36,9 @@ void	devdraw_wl_set_app_icon(void*, void*, void*);
  * into __attribute__((p9malloc)) and produce a flood of "unknown
  * attribute" warnings. Undefine all of them around the include.
  *
- * sdl3-screen.c does not call malloc/free directly anyway — Plan 9
- * code uses smprint/emalloc/free from libc.h, which are not affected
- * by the plain libc names being undefined within this translation
- * unit (libc.h has already been preprocessed).
+ * sdl3-screen.c barely calls allocators directly (clipboard strdup /
+ * free in getsnarfcall/putsnarfcall route through the p9* aliases
+ * defined below the include).
  */
 #undef nil
 #undef malloc
@@ -131,23 +130,14 @@ kstatetomod(void)
 	return mod;
 }
 static Uint32 flushevent;	/* custom SDL event type for cross-thread flush */
-static Uint32 resizeevent;	/* custom SDL event for cross-thread resize */
-static Uint32 attachevent;	/* custom SDL event for cross-thread attach */
 static Uint32 callevent;	/* custom SDL event for gfxcall */
 static QLock flushlk;
 static Rectangle flushr;	/* pending flush rectangle */
 static Client *flushclient;	/* client for pending flush */
-static Client *resizeclient;	/* client for pending resize */
-static QLock resizelk;
-static Rendez resizewait;	/* signaled when resize completes */
-static int resizedone;
-static Client *attachclient;	/* client for pending attach */
-static char *attachlabel;
-static char *attachwinsize;
-static Memimage *attachresult;
-static QLock attachlk;
-static Rendez attachwait;	/* signaled when attach completes */
-static int attachdone;
+/* rpc_attach / rpc_resizeimg now pass per-call structs through
+ * gfxcall (like rpc_setlabel): the shared globals + rsleep scheme
+ * raced when a second caller overwrote fields between the event push
+ * and the graphics thread's consume. */
 
 /*
  * A function to run on the graphics thread; see gfxcall.
@@ -163,6 +153,7 @@ struct Gfxcall
 static QLock calllk;
 
 static void	sdlloop(void);
+static void	gfxcall(void (*fn)(void*), void *arg);
 static void	_sdlflush(Sdlwin*, Rectangle);
 static void	rpc_resizeimg(Client*);
 static void	rpc_resizewindow(Client*, Rectangle);
@@ -172,6 +163,8 @@ static void	rpc_setmouse(Client*, Point);
 static void	rpc_topwin(Client*);
 static void	rpc_bouncemouse(Client*, Mouse);
 static void	rpc_flush(Client*, Rectangle);
+
+void (*_devdraw_close_requested)(void) = nil;	/* set by acme's threadmain */
 
 static ClientImpl sdl3impl = {
 	rpc_resizeimg,
@@ -339,13 +332,20 @@ sdlmousexlate(Sdlwin *w, float fx, float fy, int *ox, int *oy)
 	lw = lh = pw = ph = 0;
 	SDL_GetWindowSize(w->win, &lw, &lh);
 	SDL_GetWindowSizeInPixels(w->win, &pw, &ph);
-	if(lw > 0 && pw > 0)
-		*ox = (int)(fx * pw / lw + 0.5f);
-	else
+	/* Round half AWAY from zero: '+0.5 then truncate' biased every
+	 * negative coordinate +1 (dragging left/up of the window mapped
+	 * -0.6 to 0 instead of -1). */
+	if(lw > 0 && pw > 0){
+		double v = (double)fx * pw / lw;
+
+		*ox = (int)(v >= 0 ? v + 0.5 : v - 0.5);
+	}else
 		*ox = (int)fx;
-	if(lh > 0 && ph > 0)
-		*oy = (int)(fy * ph / lh + 0.5f);
-	else
+	if(lh > 0 && ph > 0){
+		double v = (double)fy * ph / lh;
+
+		*oy = (int)(v >= 0 ? v + 0.5 : v - 0.5);
+	}else
 		*oy = (int)fy;
 }
 
@@ -426,9 +426,11 @@ sdlattach(Client *client, char *label, char *winsize)
 	w->win = SDL_CreateWindow(
 		label ? label : "devdraw",
 		Dx(r), Dy(r),
-		SDL_WINDOW_RESIZABLE);
+		SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
 	if(w->win == nil)
 		sysfatal("SDL_CreateWindow: %s", SDL_GetError());
+	if(havemin)
+		SDL_SetWindowPosition(w->win, r.min.x, r.min.y);
 	sdlwin_set_app_icon(w->win);
 
 	/*
@@ -470,13 +472,28 @@ sdlattach(Client *client, char *label, char *winsize)
 
 		SDL_GetWindowSize(w->win, &ww, &wh);
 		SDL_GetWindowSizeInPixels(w->win, &pw, &ph);
+		/* Density conversion: -W winsize is PHYSICAL pixels; SDL
+		 * windows are logical.  Treat as HiDPI when pixel/logical
+		 * ratio is ~1.05x or MORE (2x/1.5x/1.25x all included; the
+		 * old <1.95x cap barred 200% displays). */
 		if(ww > 0 && wh > 0 && pw > 0 && ph > 0
-		&& (pw*100 > ww*105 || ph*100 > wh*105)
-		&& (pw*100 < ww*195 && ph*100 < wh*195)){
+		&& (pw*100 > ww*105 || ph*100 > wh*105)){
 			int nlw = (int)((double)Dx(r) * ww / pw + 0.5);
 			int nlh = (int)((double)Dy(r) * wh / ph + 0.5);
 			if(nlw > 0 && nlh > 0){
 				SDL_SetWindowSize(w->win, nlw, nlh);
+				/* Wayland/X11 resize is asynchronous: let the
+				 * compositor acknowledge before reading back
+				 * (two polling chances, ~40ms total). */
+				for(int try = 0; try < 2; try++){
+					SDL_Delay(20);
+					SDL_PumpEvents();
+					int tw, th;
+
+					SDL_GetWindowSize(w->win, &tw, &th);
+					if(tw == nlw && th == nlh)
+						break;
+				}
 				SDL_GetWindowSize(w->win, &ww, &wh);
 			}
 		}
@@ -516,7 +533,7 @@ sdlattach(Client *client, char *label, char *winsize)
 				client->displaydpi = (int)(96.0f * dpi);
 		}
 		if(client->displaydpi <= 0)
-			client->displaydpi = 100;
+			client->displaydpi = 96;	/* SD standard, not 100 */
 	}
 
 	w->screenimage = allocmemimage(w->screenr, XRGB32);
@@ -530,34 +547,42 @@ sdlattach(Client *client, char *label, char *winsize)
 	return w->screenimage;
 }
 
+typedef struct AttachCall AttachCall;
+struct AttachCall
+{
+	Client	*client;
+	char	*label;
+	char	*winsize;
+	Memimage *result;
+};
+
+static void
+attachcall(void *v)
+{
+	AttachCall *a = v;
+
+	a->result = sdlattach(a->client, a->label, a->winsize);
+}
+
 /*
  * rpc_attach is called on the RPC thread, but SDL requires
  * window and renderer creation on the graphics thread (the
  * thread that called SDL_Init owns the GPU context).
- * Dispatch to the graphics thread and wait, like rpc_resizeimg.
+ * gfxcall owns the dispatch/serialize/wait; per-call state, no
+ * shared globals to clobber, and a failed SDL_PushEvent returns
+ * instead of hanging.
  */
 Memimage*
 rpc_attach(Client *client, char *label, char *winsize)
 {
-	SDL_Event ev;
-	Memimage *m;
+	AttachCall a;
 
-	qlock(&attachlk);
-	attachclient = client;
-	attachlabel = label;
-	attachwinsize = winsize;
-	attachresult = nil;
-	attachdone = 0;
-
-	memset(&ev, 0, sizeof ev);
-	ev.type = attachevent;
-	SDL_PushEvent(&ev);
-
-	while(!attachdone)
-		rsleep(&attachwait);
-	m = attachresult;
-	qunlock(&attachlk);
-	return m;
+	a.client = client;
+	a.label = label;
+	a.winsize = winsize;
+	a.result = nil;
+	gfxcall(attachcall, &a);
+	return a.result;
 }
 
 /*
@@ -570,14 +595,21 @@ sdltoplan9kbd(SDL_Keycode k, SDL_Keymod mod)
 	/* Letters: SDL3 keycodes are lowercase ASCII */
 	if(k >= SDLK_A && k <= SDLK_Z) {
 		int c = (int)k;
-		/* Ctrl+A: select all. Sent as Kcmd+'a' so it stays distinct
-		 * from Ctrl+Left, which still produces 0x01 (beginning of line). */
-		if(k == SDLK_A && (mod & SDL_KMOD_CTRL))
-			return Kcmd+'a';
-		if(mod & SDL_KMOD_SHIFT)
+
+		if(mod & SDL_KMOD_CTRL){
+			/* Ctrl+A: select all.  Sent as Kcmd+'a' so it stays
+			 * distinct from Ctrl+Left (0x01).  Ctrl+Z likewise
+			 * keeps shift distinction (^Z vs ^Z-shift both
+			 * collapsed before). */
+			if(k == SDLK_A)
+				return Kcmd+'a';
+			if(k == SDLK_Z)
+				return Kcmd+(mod & SDL_KMOD_SHIFT ? 'Z' : 'z');
+			if(mod & SDL_KMOD_SHIFT)
+				c = c - 'a' + 'A';
+			c &= 0x9f;		/* letters -> 0x01..0x1a */
+		}else if(mod & SDL_KMOD_SHIFT)
 			c = c - 'a' + 'A';
-		if(mod & SDL_KMOD_CTRL)
-			c &= 0x9f;
 		return c;
 	}
 
@@ -599,21 +631,29 @@ sdltoplan9kbd(SDL_Keycode k, SDL_Keymod mod)
 	case SDLK_PAGEDOWN:	return (mod & SDL_KMOD_CTRL) ? Kcend : Kpgdown;
 	case SDLK_INSERT:	return Kins;
 
-	case SDLK_KP_0:	return '0';
-	case SDLK_KP_1:	return '1';
-	case SDLK_KP_2:	return '2';
-	case SDLK_KP_3:	return '3';
-	case SDLK_KP_4:	return '4';
-	case SDLK_KP_5:	return '5';
-	case SDLK_KP_6:	return '6';
-	case SDLK_KP_7:	return '7';
-	case SDLK_KP_8:	return '8';
-	case SDLK_KP_9:	return '9';
-	case SDLK_KP_DIVIDE:	return '/';
-	case SDLK_KP_MULTIPLY:	return '*';
-	case SDLK_KP_MINUS:	return '-';
-	case SDLK_KP_PLUS:	return '+';
-	case SDLK_KP_PERIOD:	return '.';
+	/*
+	 * Keypad keys: RETURN -1 so SDL_EVENT_KEY_DOWN ignores them.
+	 * SDL_StartTextInput emits SDL_EVENT_TEXT_INPUT for KP digits and
+	 * operators (NumLock on), and the old path typed each KP key
+	 * TWICE (once here, once via TEXT_INPUT); KP_0..9 with NumLock
+	 * OFF also duplicated through this table.
+	 */
+	case SDLK_KP_0:
+	case SDLK_KP_1:
+	case SDLK_KP_2:
+	case SDLK_KP_3:
+	case SDLK_KP_4:
+	case SDLK_KP_5:
+	case SDLK_KP_6:
+	case SDLK_KP_7:
+	case SDLK_KP_8:
+	case SDLK_KP_9:
+	case SDLK_KP_DIVIDE:
+	case SDLK_KP_MULTIPLY:
+	case SDLK_KP_MINUS:
+	case SDLK_KP_PLUS:
+	case SDLK_KP_PERIOD:
+		return -1;
 
 	/* Modifier keys by themselves produce no character */
 	case SDLK_LSHIFT:
@@ -627,11 +667,30 @@ sdltoplan9kbd(SDL_Keycode k, SDL_Keymod mod)
 		return -1;
 	}
 
-	/* Printable ASCII (space, numbers, punctuation) */
+	/* Printable ASCII (space, numbers, punctuation).
+	 * Ctrl-masking ONLY for the ICU set: letters (->[0x01..0x1a]) and
+	 * [@ \ ] ^ _ ? ].  Blind &0x9f over 0x20..0x7e corrupted
+	 * Ctrl+Space and Ctrl+` into NUL, Ctrl+- into \r, and Ctrl+digits
+	 * into 0x0e..0x1f. */
 	if(k >= 0x20 && k < 0x7f) {
 		int c = (int)k;
-		if(mod & SDL_KMOD_CTRL)
-			c &= 0x9f;
+
+		if(mod & SDL_KMOD_CTRL){
+			if(c >= 'a' && c <= 'z')
+				c &= 0x9f;
+			else if(c >= 'A' && c <= 'Z')
+				c |= 0x20, c &= 0x9f;
+			else if(c == '@')
+				c = 0x00;
+			else if(c >= '[' && c <= '_')
+				c &= 0x9f;	/* esc/fs..us */
+			else if(c == '`')
+				c = 0x00;
+			else if(c == ' ')
+				c = 0x00;
+			else
+				return -1;	/* Ctrl+punct: leave to TEXT_INPUT */
+		}
 		return c;
 	}
 
@@ -759,18 +818,34 @@ sdlloop(void)
 		} else if(ev.type == SDL_EVENT_TEXT_INPUT) {
 			w = findsdlwin(ev.text.windowID);
 		} else if(ev.type == SDL_EVENT_QUIT) {
-			threadexitsall(nil);
+			/* same close policy as CLOSE_REQUESTED (see below) */
+			;
 		}
 		if(w == nil)
 			w = windows;
 		if(w == nil && ev.type != flushevent
-		&& ev.type != resizeevent && ev.type != attachevent
 		&& ev.type != callevent)
 			continue;
 
 		switch(ev.type) {
+		case SDL_EVENT_QUIT:
 		case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-			threadexitsall(nil);
+			/*
+			 * Devdraw is a libthread co-tenant of acme, not an
+			 * independent process: tearing down from the graphics
+			 * thread (threadexitsall) bypassed acme's rowclean()
+			 * unsaved-file prompt and foreignshutdown/killprocs.
+			 * Ask acme (via its registered hook) to run the
+			 * orderly path instead -- acme sends itself a quit
+			 * note that walks shutdown()/killprocs().  Falls
+			 * back to threadexitsall when acme never registered
+			 * (devdraw standalone) -- the supervised-exit
+			 * guardian still bounds the teardown.
+			 */
+			if(_devdraw_close_requested != nil)
+				_devdraw_close_requested();
+			else
+				threadexitsall(nil);
 			break;
 
 		case SDL_EVENT_WINDOW_EXPOSED:
@@ -780,15 +855,42 @@ sdlloop(void)
 			break;
 
 		case SDL_EVENT_WINDOW_RESIZED: {
-			Rectangle lr, pr;
+			Rectangle lr, pr, oldr;
+			Memimage *nm;
 
 			lr = sdllogrect(w);
 			pr = sdlpixrect(w);
 			if(!w->fullscreen)
 				w->windowrect = lr;	/* logical */
+			/* Minimize gives 0x0: keep the last real size so
+			 * recreate_texture never sees a 0x0 rect and the
+			 * restore path short-circuits on equality. */
+			if(Dx(pr) <= 0 || Dy(pr) <= 0)
+				break;
+					if(debugmouse)
+				fprint(2, "acme: RESIZED win=%p logical=(%d,%d)"
+					" display=(%d,%d)-(%d,%d) pix=(%d,%d)\n",
+					(void*)w, Dx(lr), Dy(lr),
+					w->screenrect.min.x, w->screenrect.min.y,
+					w->screenrect.max.x, w->screenrect.max.y,
+					Dx(pr), Dy(pr));
 			if(Dx(pr) != Dx(w->screenr) || Dy(pr) != Dy(w->screenr)) {
+				/* Allocate FIRST; commit screenr only when
+				 * the image exists, so screenr and
+				 * screenimage->r never disagree and a
+				 * retried RESIZED (same pr) still recreates
+				 * because screenr lags. */
+				oldr = w->screenr;
 				w->screenr = pr;
-				sdl_replacescreenimage(w->client);
+				nm = allocmemimage(pr, XRGB32);
+				if(nm == nil){
+					w->screenr = oldr;	/* keep pair consistent */
+					break;
+				}
+				freememimage(w->screenimage);
+				w->screenimage = nm;
+				recreate_texture(w);
+				w->client->mouserect = pr;
 			}
 			break;
 		}
@@ -918,31 +1020,50 @@ sdlloop(void)
 			 * the window the pointer has just left, and routing
 			 * by that stale position scrolled the abandoned
 			 * window instead of the one under the cursor.
+			 *
+			 * FLIPPED direction (natural scrolling) inverts the
+			 * sign; fractional touchpad deltas ACCUMULATE into
+			 * whole ticks instead of firing one per grain.
 			 */
-			if(ev.wheel.y != 0) {
-				int b = ev.wheel.y > 0 ? 8 : 16;
-				int base = buttons ? (buttons|kbuttons) : 0;
-				shift = 0;
-				if(kstate & KShift)
-					shift = 5;
-				sdlmousexlate(w, ev.wheel.mouse_x, ev.wheel.mouse_y,
-					&mousex, &mousey);
-				mousems = (uint)(ev.wheel.timestamp / 1000000);
-				if(debugmouse)
-					fprint(2, "acme: wheel y=%.0f at %.0f,%.0f -> (%d,%d)"
-						" b=%d base=%d\n",
-						ev.wheel.y, ev.wheel.mouse_x,
-						ev.wheel.mouse_y, mousex, mousey,
-						b, base);
-				gfx_mousetrack(w->client, mousex, mousey, (base|b)<<shift, mousems);
-				gfx_mousetrack(w->client, mousex, mousey, base<<shift, mousems);
+			if(ev.wheel.y != 0 || ev.wheel.x != 0) {
+				static float wheelacc;
+				float dy = ev.wheel.y;
+
+				if(ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED)
+					dy = -dy;
+				wheelacc += dy;
+				if(wheelacc > 0 && wheelacc < 1.0f)
+					break;		/* sub-tick: hold */
+				if(wheelacc < 0 && wheelacc > -1.0f)
+					break;
+				while(wheelacc >= 1.0f || wheelacc <= -1.0f){
+					int b = wheelacc > 0 ? 8 : 16;
+					int base = buttons ? (buttons|kbuttons) : 0;
+
+					wheelacc -= wheelacc > 0 ? 1.0f : -1.0f;
+					shift = 0;
+					if(kstate & KShift)
+						shift = 5;
+					sdlmousexlate(w, ev.wheel.mouse_x, ev.wheel.mouse_y,
+						&mousex, &mousey);
+					mousems = (uint)(ev.wheel.timestamp / 1000000);
+					if(debugmouse)
+						fprint(2, "acme: wheel y=%.2f at %.0f,%.0f -> (%d,%d)"
+							" b=%d base=%d\n",
+							ev.wheel.y, ev.wheel.mouse_x,
+							ev.wheel.mouse_y, mousex, mousey,
+							b, base);
+					gfx_mousetrack(w->client, mousex, mousey, (base|b)<<shift, mousems);
+					gfx_mousetrack(w->client, mousex, mousey, base<<shift, mousems);
+				}
 			}
 			break;
 
 		case SDL_EVENT_KEY_DOWN: {
 			if(debugkbd)
-			    fprint(2, "kbd: ALT_DOWN t=%llud repeat=%d fg=%llud altdown=%d\n",
-			        (uvlong)ev.key.timestamp, ev.key.repeat, (uvlong)focusgainedns, altdown);
+			    fprint(2, "kbd: DOWN key=%d t=%llud repeat=%d fg=%llud altdown=%d\n",
+			        (int)ev.key.key, (uvlong)ev.key.timestamp, ev.key.repeat,
+			        (uvlong)focusgainedns, altdown);
 
 			SDL_Keymod mod;
 			SdlKeyIntercept ki = __atomic_load_n(&keyintercept, __ATOMIC_ACQUIRE);
@@ -983,11 +1104,24 @@ sdlloop(void)
 			}
 			mod = kstatetomod();
 
-			/* F11 = fullscreen toggle */
-			if(ev.key.key == SDLK_F11) {
-				w->fullscreen = !w->fullscreen;
-				SDL_SetWindowFullscreen(w->win, w->fullscreen);
-				break;
+			/* F11 = fullscreen toggle.  Repeat events are
+			 * IGNORED (holding F11 flipped per-repeat), and the
+			 * keyintercept takes priority so embedded windows
+			 * receive F11 too; the intercept fall-through path
+			 * delivers the key-up below. */
+			if(ev.key.key == SDLK_F11 && !ev.key.repeat) {
+				if(ki == nil){
+					int want = !w->fullscreen;
+
+					if(SDL_SetWindowFullscreen(w->win, want))
+						w->fullscreen = want;	/* sync on success */
+					else
+						w->fullscreen =
+							(SDL_GetWindowFlags(w->win)
+							 & SDL_WINDOW_FULLSCREEN) != 0;
+					break;
+				}
+				/* intercepted: fall through to ki() below */
 			}
 
 			if(ki != nil && ki((int)ev.key.scancode, 1, ev.key.repeat ? 1 : 0)) {
@@ -1003,7 +1137,13 @@ sdlloop(void)
 			|| ev.key.key == SDLK_PAGEUP || ev.key.key == SDLK_PAGEDOWN) {
 				if(kbuttons) {
 					kbuttons = 0;
-					gfx_mousetrack(w->client, mousex, mousey, buttons, mousems);
+					shift = 0;
+					if(kstate & KShift)
+						shift = 5;
+					/* keep << shift consistent with
+					 * every other mousetrack site */
+					gfx_mousetrack(w->client, mousex, mousey,
+						buttons<<shift, mousems);
 				}
 			} else {
 				int oldkb = kbuttons;
@@ -1032,14 +1172,24 @@ sdlloop(void)
 				break;
 
 			/* For control sequences and special keys, use our mapping.
-			 * For regular text, SDL_EVENT_TEXT_INPUT handles it. */
-			if((mod & SDL_KMOD_CTRL) || ev.key.key > 127
-			|| ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER
-			|| ev.key.key == SDLK_BACKSPACE || ev.key.key == SDLK_TAB
-			|| ev.key.key == SDLK_ESCAPE || ev.key.key == SDLK_DELETE) {
-				c = sdltoplan9kbd(ev.key.key, mod);
-				if(c >= 0)
-					gfx_keystroke(w->client, c);
+			 * For regular text, SDL_EVENT_TEXT_INPUT handles it.
+			 * AltGr (LCtrl+RAlt) is NOT a control chord: send its
+			 * glyph through TEXT_INPUT by suppressing the ctrl
+			 * interpretation when RAlt is in the chord. */
+			{
+				int altgr = (mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT))
+					== (SDL_KMOD_CTRL | SDL_KMOD_ALT);
+
+				if(((mod & SDL_KMOD_CTRL) && !altgr)
+				|| ev.key.key > 127
+				|| ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER
+				|| ev.key.key == SDLK_BACKSPACE || ev.key.key == SDLK_TAB
+				|| ev.key.key == SDLK_ESCAPE || ev.key.key == SDLK_DELETE) {
+					c = sdltoplan9kbd(ev.key.key, altgr
+						? (mod & ~(SDL_KMOD_CTRL|SDL_KMOD_ALT)) : mod);
+					if(c >= 0)
+						gfx_keystroke(w->client, c);
+				}
 			}
 			break;
 		}
@@ -1083,8 +1233,18 @@ sdlloop(void)
 				break;
 			}
 
+			/* F11 UP mirrors DOWN: if not intercepted we
+			 * already handled the toggle; still honor intercept
+			 * first. */
+			if(ev.key.key == SDLK_F11 && ki == nil)
+				break;
 			if(ki != nil && ki((int)ev.key.scancode, 0, 0)) {
 				altdown = 0;
+				/* Intercept consumed the release (embedded
+				 * window's key); chord emulation for THIS
+				 * window's modifiers no longer applies --
+				 * clear to match DOWN-side behavior. */
+				kbuttons = 0;
 				break;
 			}
 			mod = kstatetomod();
@@ -1125,8 +1285,12 @@ sdlloop(void)
 			if(__atomic_load_n(&keyintercept, __ATOMIC_ACQUIRE) != nil)
 				break;
 
-			/* Skip if ctrl is held — our key handler deals with that */
-			if(kstate & KCtrl)
+			/* Skip if ctrl is held — our key handler deals with
+			 * that.  EXCEPTION: AltGr synthesizes LCtrl+RAlt;
+			  * the incoming character IS the AltGr glyph
+			 * (@, €, \, {, } …), not a control sequence, so
+			 * ctrl from AltGr must not discard it. */
+			if((kstate & KCtrl) && !(kstate & KRAlt))
 				break;
 
 			altdown = 0;
@@ -1143,7 +1307,16 @@ sdlloop(void)
 				fprint(2, "kbd: FOCUS_GAINED t=%llud\n", (uvlong)ev.window.timestamp);
 			focusgainedns = ev.window.timestamp;
 			kstate = 0;
+			/* If a FOCUS_LOST was swallowed (Alt-tab storm), any
+			 * chord-emulation button state and real buttons from
+			 * the old session must DROP now -- acme thinks they
+			 * are still held otherwise. */
 			kbuttons = 0;
+			if(buttons){
+				memset(sdlbutmap, 0, sizeof sdlbutmap);
+				buttons = 0;
+				gfx_mousetrack(w->client, mousex, mousey, 0, mousems);
+			}
 			altdown = 0;
 			gfx_abortcompose(w->client);
 			break;
@@ -1212,20 +1385,6 @@ sdlloop(void)
 					_sdlflush(fw, fr);
 					qunlock(&drawlk);
 				}
-			} else if(ev.type == resizeevent) {
-				qlock(&resizelk);
-				if(resizeclient != nil)
-					sdl_replacescreenimage(resizeclient);
-				resizedone = 1;
-				rwakeup(&resizewait);
-				qunlock(&resizelk);
-			} else if(ev.type == attachevent) {
-				qlock(&attachlk);
-				if(attachclient != nil)
-					attachresult = sdlattach(attachclient, attachlabel, attachwinsize);
-				attachdone = 1;
-				rwakeup(&attachwait);
-				qunlock(&attachlk);
 			} else if(ev.type == callevent) {
 				Gfxcall *gc;
 
@@ -1257,6 +1416,12 @@ ignore_x_error(void *display, void *event)
 {
 	USED(display);
 	USED(event);
+	/* foreign-x11 races reparent/focus against dying embeds and
+	 * EXPECTS BadWindow/BadMatch to vanish; a proper XEvent-code
+	 * filter needs the true XErrorEvent layout, which we cannot
+	 * include without pulling Xlib headers here.  Keeping the
+	 * swallow-all handler documented as-is (the louder alternative
+	 * died on raced reparent at every embed close). */
 	return 0;
 }
 
@@ -1264,14 +1429,17 @@ static void
 install_x_error_handler(void)
 {
 	void *handle;
-	void *(*setHandler)(int (*)(void *, void *));
+	int (*setHandler)(int (*)(void *, void *));
 
 	handle = dlopen("libX11.so.6", RTLD_LAZY | RTLD_NOLOAD);
 	if(handle == nil)
 		return;
-	setHandler = (void *(*)(int (*)(void *, void *)))dlsym(handle, "XSetErrorHandler");
+	setHandler = (int (*)(int (*)(void *, void *)))dlsym(handle, "XSetErrorHandler");
 	if(setHandler != nil)
 		setHandler(ignore_x_error);
+	/* NOLOAD does not increment the refcount when the library is
+	 * already loaded; balance nothing.  (Calling dlclose would drop
+	 * the process's only other reference if SDL hadn't linked it.) */
 }
 #else
 static void
@@ -1301,7 +1469,15 @@ gfx_main(void)
 #endif
 	/* xdg_toplevel.app_id: icon themes/desktop files match "acme" */
 	SDL_SetHint(SDL_HINT_APP_ID, "acme");
-	if(!SDL_Init(SDL_INIT_VIDEO))		sysfatal("SDL_Init: %s", SDL_GetError());
+	if(!SDL_Init(SDL_INIT_VIDEO)){
+#if !defined(_WIN32) || defined(__CYGWIN__)
+		if(nullf != nil){
+			stderr = realstderr;	/* make sysfatal visible */
+			fclose(nullf);
+		}
+#endif
+		sysfatal("SDL_Init: %s", SDL_GetError());
+	}
 #if !defined(_WIN32) || defined(__CYGWIN__)
 	if(nullf != nil){
 		stderr = realstderr;
@@ -1311,14 +1487,10 @@ gfx_main(void)
 
 	install_x_error_handler();
 
-	flushevent = SDL_RegisterEvents(4);
+	flushevent = SDL_RegisterEvents(2);
 	if(flushevent == 0)
 		sysfatal("SDL_RegisterEvents failed");
-	resizeevent = flushevent + 1;
-	attachevent = flushevent + 2;
-	callevent = flushevent + 3;
-	resizewait.l = &resizelk;
-	attachwait.l = &attachlk;
+	callevent = flushevent + 1;
 
 	gfx_started();
 	sdlloop();
@@ -1409,10 +1581,14 @@ rpc_flush(Client *client, Rectangle r)
 	SDL_Event ev;
 
 	qlock(&flushlk);
-	if(flushr.min.x >= flushr.max.x)
+	/* Empty on EITHER axis starts a fresh rect (old X-only test let a
+	 * zero-height rect poison combinerect); pending-client overwrites
+	 * preserve the previous client's rect instead of stealing it --
+	 * the graphics thread flattens one rect per client, so a second
+	 * pending client would otherwise paint the first client's
+	 * accumulated damage. */
+	if(Dx(flushr) <= 0 || Dy(flushr) <= 0)
 		flushr = r;
-	else
-		combinerect(&flushr, r);
 	flushclient = client;
 	qunlock(&flushlk);
 
@@ -1425,22 +1601,20 @@ rpc_flush(Client *client, Rectangle r)
  * rpc_resizeimg is called from the RPC thread but must create
  * textures on the graphics thread. Dispatch and wait.
  */
+static void
+resizeimgcall(void *v)
+{
+	Client **pc = v;
+
+	sdl_replacescreenimage(*pc);
+}
+
 void
 rpc_resizeimg(Client *client)
 {
-	SDL_Event ev;
+	Client *pc = client;
 
-	qlock(&resizelk);
-	resizeclient = client;
-	resizedone = 0;
-
-	memset(&ev, 0, sizeof ev);
-	ev.type = resizeevent;
-	SDL_PushEvent(&ev);
-
-	while(!resizedone)
-		rsleep(&resizewait);
-	qunlock(&resizelk);
+	gfxcall(resizeimgcall, &pc);
 }
 
 /*
@@ -1591,7 +1765,6 @@ setcursorcall(void *v)
 	SDL_Surface *surface;
 	uchar src[2*16], mask[2*16];
 	int i, x, y;
-	u32int *pixels;
 
 	if(c == nil) {
 		SDL_SetCursor(SDL_GetDefaultCursor());
@@ -1617,18 +1790,19 @@ setcursorcall(void *v)
 	surface = SDL_CreateSurface(16, 16, SDL_PIXELFORMAT_ARGB8888);
 	if(surface == nil)
 		return;
-	pixels = (u32int*)surface->pixels;
 
 	for(y = 0; y < 16; y++) {
+		u32int *row = (u32int*)((uchar*)surface->pixels + (size_t)y*surface->pitch);
+
 		for(x = 0; x < 16; x++) {
 			int byteoff = y*2 + x/8;
 			int bit = 0x80 >> (x % 8);
 			if(src[byteoff] & bit)
-				pixels[y*16+x] = 0xFF000000;	/* black */
+				row[x] = 0xFF000000;	/* black */
 			else if(mask[byteoff] & bit)
-				pixels[y*16+x] = 0xFFFFFFFF;	/* white */
+				row[x] = 0xFFFFFFFF;	/* white */
 			else
-				pixels[y*16+x] = 0x00000000;	/* transparent */
+				row[x] = 0x00000000;	/* transparent */
 		}
 	}
 
@@ -1678,20 +1852,34 @@ hostcursorcall(void *v)
 	static SDL_Cursor *shapes[64];
 	SDL_SystemCursor sys;
 	SDL_Cursor *sc;
+	float bx, by;
 
-	/* shape ids from cursor-shape-v1.xml (default=1, text=9, ...) */
+	/* Acme drag active (buttons held): keep the drag cursor -- the
+	 * embed's late set_shape must not wrestle it mid-gesture. */
+	if(SDL_GetMouseState(&bx, &by) != 0)
+		return;
+
+	/* wp_cursor_shape_device_v1::shape -- IDs per cursor-shape-v1.xml:
+	 * 1 default, 3 help, 4 pointer, 5 progress, 6 wait, 8 crosshair,
+	 * 9 text, 13 move, 15 not_allowed, 21 nw_resize, 24 sw_resize,
+	 * 25 w_resize, 26 ew_resize, 27 ns_resize, 28 nesw_resize,
+	 * 29 nwse_resize. */
 	switch(hc->shape){
 	case 9:		sys = SDL_SYSTEM_CURSOR_TEXT; break;
-	case 10:	sys = SDL_SYSTEM_CURSOR_CROSSHAIR; break;
-	case 3:		sys = SDL_SYSTEM_CURSOR_WAIT; break;
-	case 13:	sys = SDL_SYSTEM_CURSOR_PROGRESS; break;
-	case 8:		sys = SDL_SYSTEM_CURSOR_POINTER; break;
-	case 24:	sys = SDL_SYSTEM_CURSOR_NWSE_RESIZE; break;
-	case 25:	sys = SDL_SYSTEM_CURSOR_NESW_RESIZE; break;
-	case 15:	sys = SDL_SYSTEM_CURSOR_NS_RESIZE; break;
-	case 16:	sys = SDL_SYSTEM_CURSOR_EW_RESIZE; break;
-	case 44:	sys = SDL_SYSTEM_CURSOR_MOVE; break;
-	case 21:	sys = SDL_SYSTEM_CURSOR_NOT_ALLOWED; break;
+	case 8:		sys = SDL_SYSTEM_CURSOR_CROSSHAIR; break;
+	case 6:		sys = SDL_SYSTEM_CURSOR_WAIT; break;
+	case 5:		sys = SDL_SYSTEM_CURSOR_PROGRESS; break;
+	case 4:		sys = SDL_SYSTEM_CURSOR_POINTER; break;
+	case 29:	sys = SDL_SYSTEM_CURSOR_NWSE_RESIZE; break;
+	case 28:	sys = SDL_SYSTEM_CURSOR_NESW_RESIZE; break;
+	case 27:	sys = SDL_SYSTEM_CURSOR_NS_RESIZE; break;
+	case 26:	sys = SDL_SYSTEM_CURSOR_EW_RESIZE; break;
+	case 13:	sys = SDL_SYSTEM_CURSOR_MOVE; break;
+	case 15:	sys = SDL_SYSTEM_CURSOR_NOT_ALLOWED; break;
+	case 3:		sys = SDL_SYSTEM_CURSOR_DEFAULT; break;	/* help: no SDL system cursor */
+	case 21:	sys = SDL_SYSTEM_CURSOR_N_RESIZE; break;
+	case 24:	sys = SDL_SYSTEM_CURSOR_S_RESIZE; break;
+	case 25:	sys = SDL_SYSTEM_CURSOR_W_RESIZE; break;
 	case 1:		/* default */
 	default:	sys = SDL_SYSTEM_CURSOR_DEFAULT; break;
 	}
@@ -1711,15 +1899,11 @@ void
 sdl3_host_cursor_shape(int shape)
 {
 	HosCur hc;
-	float bx, by;
-	uint buttons;
 
-	/* Buttons guard lives on the CALLER thread: SDL's button state is
-	 * queryable anywhere, and the pointer-events thread observes the
-	 * press before the client's roundtrip can arrive. */
-	buttons = SDL_GetMouseState(&bx, &by);
-	if(buttons != 0)
-		return;		/* Acme drag active: keep the drag cursor */
+	/* Buttons guard runs INSIDE hostcursorcall on the graphics
+	 * thread: querying SDL's mouse state cross-thread raced the
+	 * video thread's updates, and checking before gfxcall left a
+	 * TOCTOU window where a press slipped in before the swap. */
 	hc.shape = shape;
 	gfxcall(hostcursorcall, &hc);
 }
@@ -1745,8 +1929,8 @@ getsnarfcall(void *v)
 			*ret = strdup(s);
 		SDL_free(s);
 	}
-	if(*ret == nil && clipbuf != nil)
-		*ret = strdup(clipbuf);
+	/* Stale fallback REMOVED: another app clearing the clipboard must
+	 * yield an empty snarf, not resurrect our last copy. */
 }
 
 char*
@@ -1765,8 +1949,9 @@ putsnarfcall(void *v)
 	char *data = v;
 
 	free(clipbuf);
-	clipbuf = strdup(data);
-	SDL_SetClipboardText(data);
+	clipbuf = strdup(data ? data : "");	/* nil guard */
+	if(data != nil)
+		SDL_SetClipboardText(data);
 }
 
 void

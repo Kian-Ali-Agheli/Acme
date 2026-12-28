@@ -47,6 +47,7 @@ void	foreignpastetext(Window*, char*, long);
 void	foreignshutdown(void);
 int	foreigndebug(void);
 void	crashinit(void);
+void	acme_close_hook(void);
 void	foreign_supervised_exits(char*);
 void	foreignclose(Window*);
 void	foreignkill(Window*);
