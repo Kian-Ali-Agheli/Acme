@@ -369,8 +369,11 @@ recreate_texture(Sdlwin *w)
 /*
  * Replace the screen image after a resize.
  */
-static int
-sdl_replacescreenimage(Client *client)
+/* Core replacement WITHOUT sdllock: for callers already holding it
+ * (sdlloop).  Replaces devdraw's client screen image so acme's copy
+ * tracks the new size. */
+static void
+replacescreenimage_nolock(Client *client)
 {
 	Memimage *m;
 	Sdlwin *w;
@@ -378,14 +381,23 @@ sdl_replacescreenimage(Client *client)
 	w = (Sdlwin*)client->view;
 	m = allocmemimage(w->screenr, XRGB32);
 	if(m == nil)
-		return 0;
+		return;
 	w->screenimage = m;
 	recreate_texture(w);
 	client->mouserect = w->screenr;
-	sdlunlock();
 	gfx_replacescreenimage(client, m);
+}
+
+static int
+sdl_replacescreenimage(Client *client)
+{
+	int ok;
+
+	sdlunlock();
+	replacescreenimage_nolock(client);
 	sdllock();
-	return 1;
+	ok = 1;
+	return ok;
 }
 
 static Memimage*
@@ -969,8 +981,7 @@ sdlloop(void)
 			break;
 
 		case SDL_EVENT_WINDOW_RESIZED: {
-			Rectangle lr, pr, oldr;
-			Memimage *nm;
+			Rectangle lr, pr;
 
 			lr = sdllogrect(w);
 			pr = sdlpixrect(w);
@@ -989,22 +1000,17 @@ sdlloop(void)
 					w->screenrect.max.x, w->screenrect.max.y,
 					Dx(pr), Dy(pr));
 			if(Dx(pr) != Dx(w->screenr) || Dy(pr) != Dy(w->screenr)) {
-				/* Allocate FIRST; commit screenr only when
-				 * the image exists, so screenr and
-				 * screenimage->r never disagree and a
-				 * retried RESIZED (same pr) still recreates
-				 * because screenr lags. */
-				oldr = w->screenr;
+				/* Go through the sanctioned replacement: the
+				 * inline swap done in an earlier commit
+				 * leaked the old image AND never told acme
+				 * (gfx_replacescreenimage), leaving acme
+				 * painting into a stale screen -- Embed
+				 * panes showed solid black after any
+				 * resize, notably freshly-launched
+				 * konsole.  Must run with sdllock HELD (we
+				 * are inside sdlloop): use the nolock core. */
 				w->screenr = pr;
-				nm = allocmemimage(pr, XRGB32);
-				if(nm == nil){
-					w->screenr = oldr;	/* keep pair consistent */
-					break;
-				}
-				freememimage(w->screenimage);
-				w->screenimage = nm;
-				recreate_texture(w);
-				w->client->mouserect = pr;
+				 replacescreenimage_nolock(w->client);
 				cache_scales();
 			}
 			break;
