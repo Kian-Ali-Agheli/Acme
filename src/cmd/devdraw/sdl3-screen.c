@@ -154,6 +154,7 @@ static QLock calllk;
 
 static void	sdlloop(void);
 static void	gfxcall(void (*fn)(void*), void *arg);
+static void	cache_scales(void);
 static void	_sdlflush(Sdlwin*, Rectangle);
 static void	rpc_resizeimg(Client*);
 static void	rpc_resizewindow(Client*, Rectangle);
@@ -543,6 +544,7 @@ sdlattach(Client *client, char *label, char *winsize)
 
 	recreate_texture(w);
 	SDL_StartTextInput(w->win);
+	cache_scales();		/* publish density for libthread-side readers */
 
 	return w->screenimage;
 }
@@ -761,6 +763,116 @@ drainresetinput(void)
 	}
 }
 
+
+
+/*
+ * Host-side half of wp_cursor_shape_v1 (foreign-wayland.c forwards
+ * embedded clients' shape requests here): paint the matching SYSTEM
+ * cursor over the window.  Runs on the CALLER's thread, so route the
+ * actual SDL cursor swap through gfxcall like every other SDL touch.
+ *
+ * Buttons guard: while any mouse button is down, Acme owns a drag and
+ * the host cursor stays whatever setcursor chose -- an embed's late
+ * set_shape never wrestles the drag cursor mid-gesture.
+ */
+typedef struct HosCur HosCur;
+struct HosCur { int shape; };
+
+static int pendinghostcursor;	/* 0=none, 1..63 = cursor-shape-v1 id */
+static Uint32 hostcursorevent;	/* posted when a new shape is pending */
+
+/*
+ * Drain a pending cursor-shape request.  Runs on the GRAPHICS thread
+ * (buttons is ours here); raising the shapes needs no libthread
+ * primitives at all.
+ */
+static void hostcursorcall(void *v);
+
+static void
+drainhostcursor(void)
+{
+	int shape;
+	HosCur hc;
+
+	shape = __atomic_exchange_n(&pendinghostcursor, 0, __ATOMIC_ACQ_REL);
+	if(shape == 0)
+		return;
+	/* Acme drag active (buttons held): keep the drag cursor -- the
+	 * embed's late set_shape must not wrestle it mid-gesture. */
+	if(buttons != 0)
+		return;
+	hc.shape = shape;
+	hostcursorcall(&hc);
+}
+
+static void
+hostcursorcall(void *v)
+{
+	HosCur *hc = v;
+	static SDL_Cursor *shapes[64];
+	SDL_SystemCursor sys;
+	SDL_Cursor *sc;
+
+	/* wp_cursor_shape_device_v1::shape -- IDs per cursor-shape-v1.xml:
+	 * 1 default, 3 help, 4 pointer, 5 progress, 6 wait, 8 crosshair,
+	 * 9 text, 13 move, 15 not_allowed, 21 nw_resize, 24 sw_resize,
+	 * 25 w_resize, 26 ew_resize, 27 ns_resize, 28 nesw_resize,
+	 * 29 nwse_resize. */
+	switch(hc->shape){
+	case 9:		sys = SDL_SYSTEM_CURSOR_TEXT; break;
+	case 8:		sys = SDL_SYSTEM_CURSOR_CROSSHAIR; break;
+	case 6:		sys = SDL_SYSTEM_CURSOR_WAIT; break;
+	case 5:		sys = SDL_SYSTEM_CURSOR_PROGRESS; break;
+	case 4:		sys = SDL_SYSTEM_CURSOR_POINTER; break;
+	case 29:	sys = SDL_SYSTEM_CURSOR_NWSE_RESIZE; break;
+	case 28:	sys = SDL_SYSTEM_CURSOR_NESW_RESIZE; break;
+	case 27:	sys = SDL_SYSTEM_CURSOR_NS_RESIZE; break;
+	case 26:	sys = SDL_SYSTEM_CURSOR_EW_RESIZE; break;
+	case 13:	sys = SDL_SYSTEM_CURSOR_MOVE; break;
+	case 15:	sys = SDL_SYSTEM_CURSOR_NOT_ALLOWED; break;
+	case 3:		sys = SDL_SYSTEM_CURSOR_DEFAULT; break;	/* help: no SDL system cursor */
+	case 21:	sys = SDL_SYSTEM_CURSOR_N_RESIZE; break;
+	case 24:	sys = SDL_SYSTEM_CURSOR_S_RESIZE; break;
+	case 25:	sys = SDL_SYSTEM_CURSOR_W_RESIZE; break;
+	case 1:		/* default */
+	default:	sys = SDL_SYSTEM_CURSOR_DEFAULT; break;
+	}
+	if(hc->shape < 1 || hc->shape >= 64)
+		return;
+	sc = shapes[hc->shape];
+	if(sc == nil){
+		sc = SDL_CreateSystemCursor(sys);
+		if(sc == nil)
+			return;
+		shapes[hc->shape] = sc;
+	}
+	SDL_SetCursor(sc);
+}
+
+/*
+ * Libthread-FREE: callable from wlloop or any raw pthread.  Stashes
+ * the requested shape atomically and wakes sdlloop with a custom SDL
+ * event (same pattern as sdl3_reset_input_state/resetinputpending).
+ * The actual cursor swap happens on the graphics thread in
+ * drainhostcursor(), where `buttons` is owned and no qlock/rsleep is
+ * ever taken (a gfxcall from wlloop deadlocked acme: libthread locks
+ * are not pthread-safe).
+ */
+void
+sdl3_host_cursor_shape(int shape)
+{
+	SDL_Event ev;
+
+	if(shape < 1 || shape >= 64)
+		return;
+	__atomic_store_n(&pendinghostcursor, shape, __ATOMIC_RELEASE);
+	if(hostcursorevent != 0){
+		memset(&ev, 0, sizeof ev);
+		ev.type = hostcursorevent;
+		SDL_PushEvent(&ev);
+	}
+}
+
 /*
  * Main SDL event loop. Runs on the graphics thread.
  */
@@ -794,10 +906,12 @@ sdlloop(void)
 		if(!SDL_WaitEventTimeout(&ev, 10)) {
 			sdllock();
 			drainresetinput();
+			drainhostcursor();
 			continue;
 		}
 		sdllock();
 		drainresetinput();
+		drainhostcursor();
 
 		w = nil;
 		if(ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED
@@ -891,6 +1005,7 @@ sdlloop(void)
 				w->screenimage = nm;
 				recreate_texture(w);
 				w->client->mouserect = pr;
+				cache_scales();
 			}
 			break;
 		}
@@ -1385,6 +1500,8 @@ sdlloop(void)
 					_sdlflush(fw, fr);
 					qunlock(&drawlk);
 				}
+			} else if(ev.type == hostcursorevent) {
+				drainhostcursor();
 			} else if(ev.type == callevent) {
 				Gfxcall *gc;
 
@@ -1487,10 +1604,11 @@ gfx_main(void)
 
 	install_x_error_handler();
 
-	flushevent = SDL_RegisterEvents(2);
+	flushevent = SDL_RegisterEvents(3);
 	if(flushevent == 0)
 		sysfatal("SDL_RegisterEvents failed");
 	callevent = flushevent + 1;
+	hostcursorevent = flushevent + 2;
 
 	gfx_started();
 	sdlloop();
@@ -1833,83 +1951,6 @@ rpc_bouncemouse(Client *client, Mouse m)
 }
 
 /*
- * Host-side half of wp_cursor_shape_v1 (foreign-wayland.c forwards
- * embedded clients' shape requests here): paint the matching SYSTEM
- * cursor over the window.  Runs on the CALLER's thread, so route the
- * actual SDL cursor swap through gfxcall like every other SDL touch.
- *
- * Buttons guard: while any mouse button is down, Acme owns a drag and
- * the host cursor stays whatever setcursor chose -- an embed's late
- * set_shape never wrestles the drag cursor mid-gesture.
- */
-typedef struct HosCur HosCur;
-struct HosCur { int shape; };
-
-static void
-hostcursorcall(void *v)
-{
-	HosCur *hc = v;
-	static SDL_Cursor *shapes[64];
-	SDL_SystemCursor sys;
-	SDL_Cursor *sc;
-	float bx, by;
-
-	/* Acme drag active (buttons held): keep the drag cursor -- the
-	 * embed's late set_shape must not wrestle it mid-gesture. */
-	if(SDL_GetMouseState(&bx, &by) != 0)
-		return;
-
-	/* wp_cursor_shape_device_v1::shape -- IDs per cursor-shape-v1.xml:
-	 * 1 default, 3 help, 4 pointer, 5 progress, 6 wait, 8 crosshair,
-	 * 9 text, 13 move, 15 not_allowed, 21 nw_resize, 24 sw_resize,
-	 * 25 w_resize, 26 ew_resize, 27 ns_resize, 28 nesw_resize,
-	 * 29 nwse_resize. */
-	switch(hc->shape){
-	case 9:		sys = SDL_SYSTEM_CURSOR_TEXT; break;
-	case 8:		sys = SDL_SYSTEM_CURSOR_CROSSHAIR; break;
-	case 6:		sys = SDL_SYSTEM_CURSOR_WAIT; break;
-	case 5:		sys = SDL_SYSTEM_CURSOR_PROGRESS; break;
-	case 4:		sys = SDL_SYSTEM_CURSOR_POINTER; break;
-	case 29:	sys = SDL_SYSTEM_CURSOR_NWSE_RESIZE; break;
-	case 28:	sys = SDL_SYSTEM_CURSOR_NESW_RESIZE; break;
-	case 27:	sys = SDL_SYSTEM_CURSOR_NS_RESIZE; break;
-	case 26:	sys = SDL_SYSTEM_CURSOR_EW_RESIZE; break;
-	case 13:	sys = SDL_SYSTEM_CURSOR_MOVE; break;
-	case 15:	sys = SDL_SYSTEM_CURSOR_NOT_ALLOWED; break;
-	case 3:		sys = SDL_SYSTEM_CURSOR_DEFAULT; break;	/* help: no SDL system cursor */
-	case 21:	sys = SDL_SYSTEM_CURSOR_N_RESIZE; break;
-	case 24:	sys = SDL_SYSTEM_CURSOR_S_RESIZE; break;
-	case 25:	sys = SDL_SYSTEM_CURSOR_W_RESIZE; break;
-	case 1:		/* default */
-	default:	sys = SDL_SYSTEM_CURSOR_DEFAULT; break;
-	}
-	if(hc->shape < 1 || hc->shape >= 64)
-		return;
-	sc = shapes[hc->shape];
-	if(sc == nil){
-		sc = SDL_CreateSystemCursor(sys);
-		if(sc == nil)
-			return;
-		shapes[hc->shape] = sc;
-	}
-	SDL_SetCursor(sc);
-}
-
-void
-sdl3_host_cursor_shape(int shape)
-{
-	HosCur hc;
-
-	/* Buttons guard runs INSIDE hostcursorcall on the graphics
-	 * thread: querying SDL's mouse state cross-thread raced the
-	 * video thread's updates, and checking before gfxcall left a
-	 * TOCTOU window where a press slipped in before the swap. */
-	hc.shape = shape;
-	gfxcall(hostcursorcall, &hc);
-}
-
-
-/*
  * Clipboard support.
  * SDL3 provides simple text clipboard which covers the CLIPBOARD selection.
  * PRIMARY selection (middle-click paste) is not supported by SDL3.
@@ -2072,20 +2113,57 @@ sdl3_get_native_window(char *driver, int drvsz, unsigned long long *x11win,
  * from window body frames must be scaled by these factors before
  * use.
  */
+/*
+ * Cached logical->pixel scales, MAINTAINED ON THE GRAPHICS THREAD
+ * (sdlattach and WINDOW_RESIZED) so this accessor needs no gfxcall:
+ * it is called from Acme's libthread contexts today and from wlloop
+ * in principle -- both would deadlock/hazard inside gfxcall's
+ * qlock/rsleep.  Doubles are read torn-free enough for a UI scale via
+ * the 64-bit atomic bit-copy below.
+ */
+static volatile uvlong cachescalEnum, cachescalEden;	/* num/den per axis */
+static volatile uvlong cachescalYnum, cachescalYden;
+
+static void
+cache_scales(void)
+{
+	NativeWinInfo info;
+	double px, py;
+
+	memset(&info, 0, sizeof info);
+	info.scalex = info.scaley = 1.0;
+	getnativeinfocall(&info);
+	px = info.scalex > 0 ? info.scalex : 1.0;
+	py = info.scaley > 0 ? info.scaley : 1.0;
+	__atomic_store_n(&cachescalEnum, (uvlong)px, __ATOMIC_RELEASE);
+	__atomic_store_n(&cachescalEden, (uvlong)py, __ATOMIC_RELEASE);
+	/* NOTE: bit patterns of doubles; read back by clientscale. */
+}
+
 void
 sdl3_clientscale(double *sx, double *sy)
 {
-	NativeWinInfo info;
+	uvlong nx, ny;
 
 	if(sx != nil)
 		*sx = 1.0;
 	if(sy != nil)
 		*sy = 1.0;
-	gfxcall(getnativeinfocall, &info);
-	if(!info.ok)
-		return;
-	if(info.scalex > 0 && sx != nil)
-		*sx = 1.0 / info.scalex;
-	if(info.scaley > 0 && sy != nil)
-		*sy = 1.0 / info.scaley;
+	/* Atomic 64-bit loads; the doubles are re-fused locally. */
+	nx = __atomic_load_n(&cachescalEnum, __ATOMIC_ACQUIRE);
+	ny = __atomic_load_n(&cachescalYnum, __ATOMIC_ACQUIRE);
+	if(nx > 0 && sx != nil){
+		double d;
+
+		__builtin_memcpy(&d, &nx, sizeof d);
+		if(d > 0)
+			*sx = 1.0 / d;
+	}
+	if(ny > 0 && sy != nil){
+		double d;
+
+		__builtin_memcpy(&d, &ny, sizeof d);
+		if(d > 0)
+			*sy = 1.0 / d;
+	}
 }
