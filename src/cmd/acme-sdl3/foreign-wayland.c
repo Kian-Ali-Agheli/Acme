@@ -3023,6 +3023,19 @@ init_xkb(char *err, int errsz)
 
 /* ---------- Seat resource helpers ---------- */
 
+static WlSeatRes*
+find_seat_res(WlSeatRes *list, struct wl_resource *res)
+{
+	WlSeatRes *n;
+
+	if(res == NULL)
+		return NULL;
+	for(n = list; n != NULL; n = n->next)
+		if(n->res == res)
+			return n;
+	return NULL;
+}
+
 static void
 seat_res_destroy(struct wl_resource *res)
 {
@@ -3253,7 +3266,10 @@ shape_mgr_get_pointer(struct wl_client *client, struct wl_resource *res,
 		return;
 	}
 	d->res = dres;
-	d->ptr = (WlSeatRes*)wl_resource_get_user_data(pointer_res);
+	/* pointer_res user_data is &wl_pointers (the list head for
+	 * seat_res_destroy), NOT the WlSeatRes node itself -- look up the
+	 * real node in wl_pointers. */
+	d->ptr = find_seat_res(wl_pointers, pointer_res);
 	/* device heads the flat list; pointer death sweeps it (inert) */
 	d->res_next = wl_shape_devs;
 	wl_shape_devs = d;
@@ -4741,6 +4757,10 @@ surface_destroy_cb(struct wl_resource *res)
 	for(pr = wl_pointers; pr != NULL; pr = pr->next){
 		if(pr->entered_surf == res)
 			pr->entered_surf = NULL;
+		if(pr->focus_res == res){
+			pr->focus_res = NULL;
+			pr->enter_serial = 0;
+		}
 	}
 	for(pp = &wl_surfaces; *pp != NULL; pp = &(*pp)->next){
 		if(*pp == surf){
@@ -6841,10 +6861,12 @@ prim_dev_set_selection(struct wl_client *client, struct wl_resource *res,
 	}else{
 		WlPrimSource *ps = (WlPrimSource*)wl_resource_get_user_data(source);
 		if(ps != NULL && ps->mime_rank > 0){
-			if(ps->slot != NULL && ps->slot != s)
-				slot_unref(ps->slot);
-			ps->slot = s;
-			slot_ref(s);
+			if(ps->slot != s){
+				if(ps->slot != NULL)
+					slot_unref(ps->slot);
+				ps->slot = s;
+				slot_ref(s);
+			}
 			s->prim_source = source;
 			snprintf(s->prim_mime, sizeof s->prim_mime, "%s", ps->mime);
 		}
@@ -6934,13 +6956,22 @@ static void
 ptr_set_cursor(struct wl_client *c, struct wl_resource *r,
 	uint32_t ser, struct wl_resource *s, int32_t hx, int32_t hy)
 {
-	WlSurface *surf = (WlSurface*)wl_resource_get_user_data(s);
+	WlSeatRes *pr;
 
 	/* Clients MAY mix set_cursor and set_shape.  A set_cursor(NULL)
-	 * is a HIDE and must not be stomped by our shape override. */
-	if(surf != NULL && surf->slot != NULL)
-		surf->slot->cursor_is_shape = 0;
-	(void)c; (void)r; (void)ser;
+	 * is a HIDE (e.g. Konsole hiding the mouse cursor on every
+	 * keystroke!) so s is legitimately NULL and must never be passed
+	 * to wl_resource_get_user_data().  Also, even when s != NULL, s
+	 * is the cursor surface (no slot) -- clear cursor_is_shape on the
+	 * pointer's focused pane surface via pr->focus_res. */
+	pr = find_seat_res(wl_pointers, r);
+	if(pr != NULL && pr->focus_res != NULL){
+		WlSurface *focus = (WlSurface*)wl_resource_get_user_data(pr->focus_res);
+
+		if(focus != NULL && focus->slot != NULL)
+			focus->slot->cursor_is_shape = 0;
+	}
+	(void)c; (void)ser;
 	/* Rate-limit: surface changes plus every 64th sample.  GTK emits
 	 * set_cursor as a REACTION to enter/motion -- it is the cheapest
 	 * proof that the client's input stack is consuming our events. */
