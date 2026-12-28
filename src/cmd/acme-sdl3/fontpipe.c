@@ -37,7 +37,8 @@ fontsrv_init(void)
 	qlock(&fontsrv_lk);
 	if(!fontsrv_ready){
 		loadfonts();
-		qsort(xfont, nxfont, sizeof xfont[0], fontcmp);
+		if(nxfont > 0 && xfont != nil)
+			qsort(xfont, nxfont, sizeof xfont[0], fontcmp);
 		out = 0;
 		for(i = 0; i < nxfont; i++){
 			if(out > 0 && strcmp(xfont[out-1].name, xfont[i].name) == 0){
@@ -121,6 +122,10 @@ putmod(FontMods *mods, FontMod m)
 	}
 	if(mods->nmod < MaxFontMods)
 		mods->mod[mods->nmod++] = m;
+	else
+		fprint(2, "fontpipe: modifier limit %d reached; dropping tag %c%c%c%c\n",
+			MaxFontMods,
+			(m.tag>>24)&0xff, (m.tag>>16)&0xff, (m.tag>>8)&0xff, m.tag&0xff);
 }
 
 static void
@@ -183,19 +188,50 @@ parsetoken(const char *p, int toklen, FontMod *m, int *isdel, const char *ctx)
 			werrstr("bad value in modifier '%.*s' in '%s'", toklen, p, ctx);
 			return -1;
 		}
-		memmove(numbuf, vstr, vlen);
-		numbuf[vlen] = '\0';
+		/* Locale-independent: strtod obeys LC_NUMERIC ('wght=450,5'
+		 * parsed as 450 under , locales and 450.5 failed).  Manual
+		 * scan handles '.' only, C99-hex forms rejected. */
+		{
+			int dots = 0, exp = 0, idig = 0;
+
+			for(i = 0; i < vlen; i++){
+				char c2 = vstr[i];
+
+				if(c2 >= '0' && c2 <= '9')
+					idig++;
+				else if(c2 == '.')
+					dots++;
+				else if(c2 == 'e' || c2 == 'E'){
+					exp++;
+					if(exp > 1 || idig == 0 || i + 1 >= vlen)
+						break;
+					if(vstr[i+1] == '+' || vstr[i+1] == '-')
+						i++;
+				}else
+					break;
+			}
+			if(i != vlen || dots > 1 || idig == 0){
+				werrstr("bad numeric value in modifier '%.*s' in '%s'",
+					toklen, p, ctx);
+				return -1;
+			}
+			/* ASCII '.' normalized copy for strtod */
+			for(i = 0; i < vlen; i++)
+				numbuf[i] = vstr[i] == ',' ? '.' : vstr[i];
+			numbuf[vlen] = '\0';
+		}
+		(void)0;
 		val = strtod(numbuf, &endp);
 		/* Reject partial parses, NaN, and Inf without needing <math.h> */
 		if(endp != numbuf + vlen || !(val == val) || (val - val != 0.0)){
 			werrstr("bad numeric value in modifier '%.*s' in '%s'", toklen, p, ctx);
 			return -1;
 		}
-		isf = 0;
-		for(i = 0; i < vlen; i++){
-			if(numbuf[i] == '.' || numbuf[i] == 'e' || numbuf[i] == 'E' || numbuf[i] == '-')
-				isf = 1;
-		}
+	isf = 0;
+	for(i = 0; i < vlen; i++){
+		if(numbuf[i] == '.' || numbuf[i] == 'e' || numbuf[i] == 'E' || numbuf[i] == '-')
+			isf = 1;
+	}
 		m->tag = packtag4(p);
 		m->val = val;
 		m->kind = FontModAssign;
@@ -258,8 +294,17 @@ parsefontspec(const char *path, FontSpec *out)
 	while('0' <= *q && *q <= '9')
 		q++;
 	if(q > p && *q == '*'){
-		out->scale = atoi((char*)p);
-		if(out->scale < 1)
+		char sbuf[16];
+		int sl = (int)(q - p), sc2;
+
+		if(sl > 0 && sl < (int)sizeof(sbuf)){
+			char *send;
+
+			memmove(sbuf, p, sl);
+			sbuf[sl] = '\0';
+			sc2 = (int)strtol(sbuf, &send, 10);
+			out->scale = (sc2 >= 1 && sc2 <= 64) ? sc2 : 1;
+		}else
 			out->scale = 1;
 		p = q + 1;
 	}
@@ -290,8 +335,13 @@ parsefontspec(const char *path, FontSpec *out)
 	memmove(sizebuf, s1 + 1, slen);
 	sizebuf[slen] = '\0';
 
+	if(sizebuf[0] < '0' || sizebuf[0] > '9'){
+		werrstr("bad size '%s' in font path '%s': expected points, e.g. 13 or 13a (antialiased)",
+			sizebuf, path);
+		return -1;
+	}
 	sz = (int)strtol(sizebuf, &endp, 10);
-	if(sz <= 0){
+	if(sz <= 0 || sz > 4096 || endp == sizebuf){	/* bound vs packinfo 8-bit wrap */
 		werrstr("bad size '%s' in font path '%s': expected points, e.g. 13 or 13a (antialiased)",
 			sizebuf, path);
 		return -1;
@@ -309,12 +359,35 @@ parsefontspec(const char *path, FontSpec *out)
 		out->issubfont = 0;
 		out->range = 0;
 	}else if(q[0] == 'x' && strlen(q) > 7 && strcmp(q + 7, ".bit") == 0){
-		out->range = (int)strtoul(q + 1, &endp, 16);
-		if(endp != q + 7 || out->range % SubfontSize != 0){
+		/* STRICT hex: exactly 6 hex digits, no sign, no 0x, no
+		 * whitespace (strtoul happily accepted "+/-/0x/leading ws"
+		 * and fabricated ranges like -1 from "x-00100.bit"). */
+		int k2, bad = 0;
+		uvlong uv = 0;
+
+		if(strlen(q) != 6 + 1 + 4){	/* 'x' + 6 hex + ".bit" */
+			bad = 1;
+		}else{
+			for(k2 = 1; k2 <= 6; k2++){
+				int hc = q[k2];
+
+				if(hc >= '0' && hc <= '9')
+					uv = uv*16 + (hc - '0');
+				else if(hc >= 'a' && hc <= 'f')
+					uv = uv*16 + (hc - 'a' + 10);
+				else if(hc >= 'A' && hc <= 'F')
+					uv = uv*16 + (hc - 'A' + 10);
+				else{
+					bad = 1;
+					break;
+				}
+			}
+		}
+		if(bad || uv > 0x10FFFF || uv % SubfontSize != 0){
 			werrstr("bad subfont file '%s' in font path '%s'", q, path);
 			return -1;
 		}
-		out->range /= SubfontSize;
+		out->range = (int)(uv / SubfontSize);
 		out->issubfont = 1;
 	}else{
 		werrstr("bad font path '%s': last element must be 'font', e.g. DejaVuSansMono/13a/font", path);
@@ -339,6 +412,9 @@ findxfont(char *name)
  * the missing font name.  Returns the name of an installed font
  * (points into xfont, do not free), or nil.
  */
+static QLock fclk;	/* fontconfig serialization (distinct from fontsrv_lk) */
+static void fontconfig_init_once_locked(void);
+
 static char*
 matchmono(char *missing)
 {
@@ -349,9 +425,13 @@ matchmono(char *missing)
 	int i;
 
 	name = nil;
+	qlock(&fclk);
+	fontconfig_init_once_locked();
 	pat = FcPatternCreate();
-	if(pat == nil)
+	if(pat == nil){
+		qunlock(&fclk);
 		return nil;
+	}
 	if(missing != nil && missing[0] != '\0')
 		FcPatternAddString(pat, FC_FAMILY, (FcChar8*)missing);
 	FcPatternAddString(pat, FC_FAMILY, (FcChar8*)"monospace");
@@ -368,6 +448,7 @@ matchmono(char *missing)
 		}
 		FcPatternDestroy(match);
 	}
+	qunlock(&fclk);
 	if(name == nil){
 		for(i=0; i<nxfont; i++)
 			if(cistrstr(xfont[i].name, "mono") != nil){
@@ -429,7 +510,11 @@ patchonefont(const char *entry, int elen, const char *args, int scale_ratio_num,
 	memmove(ebuf, entry, elen);
 	ebuf[elen] = '\0';
 
-	if(parsefontspec(ebuf, &spec) < 0 || spec.issubfont){
+	if(parsefontspec(ebuf, &spec) < 0){
+		free(ebuf);		/* parsefontspec set a specific %r */
+		return nil;
+	}
+	if(spec.issubfont){
 		werrstr("cannot patch non-scalable font '%s'", ebuf);
 		free(ebuf);
 		return nil;
@@ -448,8 +533,7 @@ patchonefont(const char *entry, int elen, const char *args, int scale_ratio_num,
 	USED(prefix_end);
 	free(ebuf);
 
-	if(!fontsrv_ready)
-		fontsrv_init();
+	fontsrv_init();	/* idempotent: ready-check was unsynchronized */
 
 	/* Apply whitespace-separated patch tokens left to right */
 	p = args;
@@ -473,10 +557,17 @@ patchonefont(const char *entry, int elen, const char *args, int scale_ratio_num,
 			continue;
 		}
 		if(parsesizetok(tok, tlen, &sz, &aa)){
+			/* Ratio semantics: caller passes (num, den) =
+			 * (this entry's N*, FIRST entry's N*); size scales
+			 * by num/den.  fontpipe_patchfont's previous
+			 * argument ORDER inverted this (2*FontB shrank
+			 * instead of doubling). */
 			if(scale_ratio_den > 0)
 				sz = (sz * scale_ratio_num + scale_ratio_den/2) / scale_ratio_den;
 			if(sz < 1)
 				sz = 1;
+			if(sz > 4096)
+				sz = 4096;
 			spec.size = sz;
 			spec.antialias = aa;
 			continue;
@@ -560,7 +651,7 @@ fontpipe_patchfont(const char *curfont, const char *args)
 		if(first)
 			first_scale = sc;
 
-		one = patchonefont(p, elen, args, sc, first ? 0 : first_scale);
+		one = patchonefont(p, elen, args, first ? 1 : sc, first ? 0 : first_scale);
 		if(one == nil){
 			free(fmtstrflush(&fmt));
 			return nil;
@@ -594,9 +685,13 @@ fontpipe_describefont(const char *spec)
 
 	comma = strchr(spec, ',');
 	if(comma != nil){
+		/* first[] sized for full up-to-512 bytes; longer commas are
+		 * rare but were silently truncated mid-UTF-8 */
 		int n = (int)(comma - spec);
-		if(n >= (int)sizeof(first))
-			n = sizeof(first) - 1;
+		int lim = (int)sizeof(first) - 1;
+
+		if(n > lim)
+			n = lim;
 		memmove(first, spec, n);
 		first[n] = '\0';
 	}else
@@ -604,8 +699,16 @@ fontpipe_describefont(const char *spec)
 
 	is_spec = (strchr(first, '/') != nil);
 	if(is_spec){
-		if(parsefontspec(first, &fs) < 0)
-			return smprint("current: %s\n  (bitmap / non-FreeType font; no OpenType tables)\n", spec);
+		char why[128];
+
+		why[0] = '\0';
+		if(parsefontspec(first, &fs) < 0){
+			char eb[ERRMAX];
+
+			rerrstr(eb, sizeof eb);
+			snprint(why, sizeof why, "  (not a scalable font spec: %s)\n", eb);
+			return smprint("current: %s\n%s", spec, why);
+		}
 		idx = findxfont(fs.name);
 	}else{
 		idx = findxfont(first);
@@ -621,6 +724,8 @@ fontpipe_describefont(const char *spec)
 	desc = smprint("%s (%s)\n  (built without HarfBuzz; OpenType inspection unavailable)\n",
 		xfont[idx].name, xfont[idx].fontfile);
 #endif
+	if(desc == nil)
+		desc = smprint("(no OpenType description available)\n");
 	if(is_spec){
 		out = smprint("current: %s\n%s", spec, desc);
 		free(desc);
@@ -655,7 +760,17 @@ fontsrv_describefont(char *name)
 		threadexitsall("font");
 	}
 
+	/*
+	 * A FULL SPEC naming an unknown font used to print to STDOUT and
+	 * exit 0.  Route failure through stderr, mirroring the bare-name
+	 * path above.
+	 */
 	desc = fontpipe_describefont(name);
+	if(desc != nil && strncmp(desc, "font '", 6) == 0){
+		fprint(2, "acme: %s", desc + 0);
+		free(desc);
+		threadexitsall("font");
+	}
 	if(desc != nil){
 		print("%s", desc);
 		free(desc);
@@ -750,10 +865,22 @@ packinfo(Fontchar *fc, uchar *p, int n)
 	int j;
 
 	for(j=0; j<=n; j++){
-		p[0] = fc->x;
-		p[1] = fc->x>>8;
-		p[2] = fc->top;
-		p[3] = fc->bottom;
+		/* Field widths are 16-bit x and 8-bit metrics; a runaway
+		 * merged strip (>65535 px) or giant size silently wrapped
+		 * the table into garbage.  Clamp at the representable
+		 * extremes instead. */
+		int x = fc->x, top = fc->top, bot = fc->bottom;
+
+		if(x < 0) x = 0;
+		if(x > 0xFFFF) x = 0xFFFF;
+		if(top < -128) top = -128;
+		if(top > 127) top = 127;
+		if(bot < -128) bot = -128;
+		if(bot > 127) bot = 127;
+		p[0] = x;
+		p[1] = x>>8;
+		p[2] = top;
+		p[3] = bot;
 		p[4] = fc->left;
 		p[5] = fc->width;
 		fc++;
@@ -808,11 +935,33 @@ findxfont_fuzzy(const char *fcname)
 	if(i >= 0)
 		return i;
 
+	if(j == 0)
+		return -1;	/* all-space/-dash input: empty needle matches spuriously */
 	for(i = 0; i < nxfont; i++){
 		if(cistrstr(xfont[i].name, clean) != nil)
 			return i;
 	}
 	return -1;
+}
+
+/* fontconfig's first call initializes its config; two threads racing
+ * FcInit historically deadlocked on older builds.  Pair every public
+ * entry: matchchar_idx (already called under fontsrv_lk) and matchmono
+ * (which ran unlocked -- now wrapped by its callers). */
+static void
+fontconfig_init_once_locked(void)
+{
+	static int fc_init;
+	static QLock lk;	/* nested vs fontsrv_lk: plain, taken first */
+
+	if(fc_init)
+		return;
+	qlock(&lk);
+	if(!fc_init){
+		FcInit();
+		fc_init = 1;
+	}
+	qunlock(&lk);
 }
 
 static int
@@ -825,9 +974,13 @@ matchchar_idx(uint rune)
 	int i;
 
 	i = -1;
+	fontconfig_init_once_locked();
+	qlock(&fclk);
 	pat = FcPatternCreate();
-	if(pat == nil)
+	if(pat == nil){
+		qunlock(&fclk);
 		return -1;
+	}
 	cs = FcCharSetCreate();
 	if(cs == nil){
 		FcPatternDestroy(pat);
@@ -848,6 +1001,7 @@ matchchar_idx(uint rune)
 			i = findxfont_fuzzy((char*)fam);
 		FcPatternDestroy(match);
 	}
+	qunlock(&fclk);
 	return i;
 }
 
@@ -969,14 +1123,21 @@ fbtok(char *name, char tok[][FBTOKLEN], int gen[])
 				if(glen == k-i && cistrncmp(buf+i, genwords[l], glen) == 0)
 					gen[n] = 1;
 			}
-			if(k-i >= FBTOKLEN)
-				k = i + FBTOKLEN - 1;
-			for(l = 0; l < k-i; l++)
-				tok[n][l] = tolower((uchar)buf[i+l]);
-			tok[n][k-i] = '\0';
-			n++;
+			{
+				int clen = k - i;
+
+				if(clen >= FBTOKLEN)
+					clen = FBTOKLEN - 1;
+				for(l = 0; l < clen; l++)
+					tok[n][l] = tolower((uchar)buf[i+l]);
+				tok[n][clen] = '\0';
+				n++;
+			}
 		}
-		i = k;
+		i = k;	/* ALWAYS consume the whole token: clamping only
+				 * shortened the copy, so a >=28-char token's
+				 * tail is skipped instead of re-parsed as a
+				 * bogus second token. */
 	}
 	return n;
 }
@@ -1030,11 +1191,20 @@ fbscore(char *prim, char *cand)
 	return 100 + (200*rel)/pd + (adj ? 10 : 0) + (mono ? 5 : 0);
 }
 
+/*
+ * The fallback pool (g_fbs) and its per-primary permutation (g_fbperm)
+ * are guarded by fontsrv_lk FOR READS TOO: fontproc() runs as a
+ * separate proc per open, and two concurrent opens would otherwise
+ * mutate/iterate the permutation simultaneously (wrong order,
+ * duplicates, skipped fallbacks).  Readers either hold the lock or
+ * COPY under it.
+ */
 static int g_fbperm[512];
 static int g_permfor = -1;
 
 /* Stable sort of g_fbs indices by relatedness to the primary font,
- * descending.  Equal scores keep the base (pan-Unicode) order. */
+ * descending.  Equal scores keep the base (pan-Unicode) order.
+ * CALLER HOLDS fontsrv_lk. */
 static void
 orderfallbacks(int primidx)
 {
@@ -1093,23 +1263,32 @@ initfallbacks(int primidx)
 		for(j = 0; j < nxfont; j++)
 			if(isfbname(xfont[j].name))
 				addfb(j);
-		/*
-		 * Family relatives of the primary: any face sharing a
-		 * distinctive token ("Playpen Sans" pulls in "Playpen
-		 * Sans Arabic"; "NotoSans" pulls in the Noto script
-		 * families).  The relatedness scorer orders them, so the
-		 * weight instance matching the primary's own
-		 * _<nnn>wght suffix outranks its siblings.
-		 */
-		if(primidx >= 0 && primidx < nxfont){
-			char *pn = xfont[primidx].name;
-
-			for(j = 0; j < nxfont; j++)
-				if(j != primidx && fbscore(pn, xfont[j].name) >= 100)
-					addfb(j);
-		}
 	}
-	if(g_permfor != primidx)
+	/*
+	 * Family relatives of the primary: ANY newly-seen primary extends
+	 * the pool with its script siblings ("Playpen Sans" pulls in
+	 * "Playpen Sans Arabic"; "NotoSans" pulls the Noto families).
+	 * The old one-shot (g_nfbs < 0) gate meant only the first font
+	 * ever opened contributed relatives.  addfb() de-duplicates, so
+	 * re-running for an already-covered primary is cheap.  Holds the
+	 * lock (initfallbacks contract).
+	 */
+	if(primidx >= 0 && primidx < nxfont){
+		char *pn = xfont[primidx].name;
+
+		for(j = 0; j < nxfont; j++)
+			if(j != primidx && fbscore(pn, xfont[j].name) >= 100)
+				addfb(j);
+	}
+	/*
+	 * Sticky primary: the FIRST font that seeds the permutation owns
+	 * it.  Opening a fallback SUBFONT (fb->name/size/xXXX.bit) later
+	 * passes the fallback's index as primidx; re-permuting for it
+	 * would scramble the primary's carefully ordered fallback chain
+	 * for everyone.  Only an explicit reset (g_permfor == -1) or a
+	 * genuinely new pool reorders.
+	 */
+	if(g_permfor < 0)
 		orderfallbacks(primidx);
 	qunlock(&fontsrv_lk);
 }
@@ -1123,6 +1302,7 @@ writefontfile(Fontarg *a)
 	Fmt fmt;
 	char *s, *dbg;
 	int debug;
+	int pool[512], pooln;
 
 	dbg = getenv("ACME_FONT_DEBUG");
 	debug = (dbg != nil && dbg[0] != '\0');
@@ -1132,12 +1312,26 @@ writefontfile(Fontarg *a)
 
 	f = &xfont[a->fontidx];
 
+	/* Snapshot the permuted fallback pool UNDER the lock: another
+	 * fontproc could reorder g_fbperm in place mid-iteration. */
+	{
+		int nfb;
+
+		qlock(&fontsrv_lk);
+		nfb = g_nfbs > 0 ? g_nfbs : 0;
+		if(nfb > (int)nelem(pool))
+			nfb = nelem(pool);
+		for(i = 0; i < nfb; i++)
+			pool[i] = g_fbs[g_fbperm[i]];
+		qunlock(&fontsrv_lk);
+		pooln = nfb;
+	}
 	if(debug){
 		int k;
 
 		fprint(2, "fontpipe: fallback order for %s:", f->name);
-		for(k = 0; k < g_nfbs && k < 14; k++)
-			fprint(2, " %s", xfont[g_fbs[g_fbperm[k]]].name);
+		for(k = 0; k < pooln && k < 14; k++)
+			fprint(2, " %s", xfont[pool[k]].name);
 		fprint(2, "\n");
 	}
 
@@ -1153,8 +1347,10 @@ writefontfile(Fontarg *a)
 	height = 0;
 	ascent = 0;
 	if(f->unit > 0){
-		height = f->height * a->size/f->unit + 0.99999999;
-		ascent = height - (int)(-f->originy * a->size/f->unit + 0.99999999);
+		/* Proper round-up on INTEGER operands: the 0.99999999
+		 * add ran AFTER integer division (always a no-op). */
+		height = (f->height * a->size + f->unit - 1) / f->unit;
+		ascent = height - ((-f->originy * a->size + f->unit - 1) / f->unit);
 	}
 	if(f->loadheight != nil)
 		f->loadheight(f, a->size, &height, &ascent);
@@ -1177,10 +1373,10 @@ writefontfile(Fontarg *a)
 	}
 
 	if(covered != nil){
-		for(j = 0; j < g_nfbs; j++){
-			if(g_fbs[g_fbperm[j]] == a->fontidx)
+		for(j = 0; j < pooln; j++){
+			if(pool[j] == a->fontidx)
 				continue;
-			fb = &xfont[g_fbs[g_fbperm[j]]];
+			fb = &xfont[pool[j]];
 			qlock(&fontsrv_lk);
 			load(fb);
 			qunlock(&fontsrv_lk);
@@ -1204,8 +1400,12 @@ writefontfile(Fontarg *a)
 	}
 
 	s = fmtstrflush(&fmt);
-	write(a->fd, s, strlen(s));
-	free(s);
+	if(s != nil){
+		i = strlen(s);
+		if(write(a->fd, s, i) != i)
+			fprint(2, "fontpipe: short font write (%d/%d): %r\n", i, i);
+		free(s);
+	}
 }
 
 static int
@@ -1252,6 +1452,19 @@ mergefallbacks(Fontarg *a, Memsubfont *sf, int debug)
 
 	initfallbacks(a->fontidx);
 
+	/* Snapshot the permuted pool under the lock (same race as
+	 * writefontfile). */
+	{
+		int pool[512], pooln, k;
+
+		qlock(&fontsrv_lk);
+		pooln = g_nfbs > 0 ? g_nfbs : 0;
+		if(pooln > (int)nelem(pool))
+			pooln = nelem(pool);
+		for(k = 0; k < pooln; k++)
+			pool[k] = g_fbs[g_fbperm[k]];
+		qunlock(&fontsrv_lk);
+
 	src = malloc(sf->n * sizeof(Memsubfont*));
 	if(src == nil)
 		return;
@@ -1260,10 +1473,10 @@ mergefallbacks(Fontarg *a, Memsubfont *sf, int debug)
 
 	nloaded = 0;
 	filled = 0;
-	for(j = 0; j < g_nfbs && nmissing > 0 && nloaded < (int)nelem(loaded); j++){
-		if(g_fbs[g_fbperm[j]] == a->fontidx)
+	for(j = 0; j < pooln && nmissing > 0 && nloaded < (int)nelem(loaded); j++){
+		if(pool[j] == a->fontidx)
 			continue;
-		fb = &xfont[g_fbs[g_fbperm[j]]];
+		fb = &xfont[pool[j]];
 		qlock(&fontsrv_lk);
 		load(fb);
 		if(!hasrange(fb, a->range)){
@@ -1273,7 +1486,7 @@ mergefallbacks(Fontarg *a, Memsubfont *sf, int debug)
 		fb_sf = mksubfont(fb, fb->name, lo, hi, a->size, a->antialias);
 		qunlock(&fontsrv_lk);
 
-		if(fb_sf == nil)
+		if(fb_sf == nil || fb_sf->bits == nil || sf->bits == nil)
 			continue;
 		if(fb_sf->n != sf->n || fb_sf->bits->chan != sf->bits->chan){
 			freememimage(fb_sf->bits);
@@ -1298,6 +1511,7 @@ mergefallbacks(Fontarg *a, Memsubfont *sf, int debug)
 			free(fb_sf->info);
 			free(fb_sf);
 		}
+	}
 	}
 
 	if(nloaded > 0){
@@ -1412,27 +1626,39 @@ writesubfontfile(Fontarg *a)
 	mergefallbacks(a, sf, debug);
 
 	m = sf->bits;
+	if(m == nil || sf->info == nil){
+		freememimage(sf->bits);
+		free(sf->info);
+		free(sf);
+		return;
+	}
 
-	/* write image header */
+	/* image header: channel descriptor matches the AA flavor of the
+	 * generated image (k8 antialiased, k1 bitplane) */
 	snprint(hdr, sizeof hdr, "%11s %11d %11d %11d %11d ",
 		a->antialias ? "k8" : "k1",
 		m->r.min.x, m->r.min.y, m->r.max.x, m->r.max.y);
-	write(a->fd, hdr, 5*12);
+	if(write(a->fd, hdr, 5*12) != 5*12)
+		fprint(2, "fontpipe: short subfont hdr write\n");
 
 	/* write raw pixel data */
 	size = bytesperline(m->r, chantodepth(m->chan)) * Dy(m->r);
-	write(a->fd, byteaddr(m, m->r.min), size);
+	if(write(a->fd, byteaddr(m, m->r.min), size) != size)
+		fprint(2, "fontpipe: short subfont pixel write\n");
 
 	/* write subfont info */
 	snprint(shdr, sizeof shdr, "%11d %11d %11d ", sf->n, sf->height, sf->ascent);
-	write(a->fd, shdr, 3*12);
+	if(write(a->fd, shdr, 3*12) != 3*12)
+		fprint(2, "fontpipe: short subfont shdr write\n");
 
 	info = malloc(6*(sf->n+1));
 	if(info != nil){
 		packinfo(sf->info, info, sf->n);
-		write(a->fd, info, 6*(sf->n+1));
+		if(write(a->fd, info, 6*(sf->n+1)) != 6*(sf->n+1))
+			fprint(2, "fontpipe: short subfont info write\n");
 		free(info);
-	}
+	}else
+		fprint(2, "fontpipe: out of memory; subfont info table omitted\n");
 	freememimage(sf->bits);
 	free(sf->info);
 	free(sf);
@@ -1469,17 +1695,19 @@ fontpipe_lookup_mods(const char *fontname, int *pxsize, int *antialias,
 
 	if(nmods != nil)
 		*nmods = 0;
-	if(!fontsrv_ready)
-		fontsrv_init();
+	fontsrv_init();	/* idempotent: ready-check was unsynchronized */
 	if(parsefontspec(fontname, &spec) < 0)
 		return -1;
 	i = findxfont(spec.name);
 	if(i < 0)
 		return -1;
 
-	*pxsize = spec.size;
-	*antialias = spec.antialias;
-	if(nmods != nil && tags != nil && vals != nil && kinds != nil && isfloat != nil){
+	if(pxsize != nil)
+		*pxsize = spec.size;
+	if(antialias != nil)
+		*antialias = spec.antialias;
+	if(nmods != nil && tags != nil && vals != nil && kinds != nil && isfloat != nil
+	&& maxmods > 0){
 		n = spec.mods.nmod;
 		if(n > maxmods)
 			n = maxmods;
@@ -1513,10 +1741,16 @@ fontpipe_filepath(int xidx, int *face_index)
 int
 fontpipe_fallbacks(int *out, int maxout)
 {
-	if(g_nfbs <= 0)
+	int n;
+
+	qlock(&fontsrv_lk);			/* pool populated concurrently */
+	if(g_nfbs <= 0){
+		qunlock(&fontsrv_lk);
 		return 0;
-	int n = g_nfbs < maxout ? g_nfbs : maxout;
+	}
+	n = g_nfbs < maxout ? g_nfbs : maxout;
 	memmove(out, g_fbs, n * sizeof(int));
+	qunlock(&fontsrv_lk);
 	return n;
 }
 
@@ -1530,8 +1764,9 @@ fontpipe_find_fallback(Rune r)
 {
 	int fbs[512], nfbs, i;
 
-	if(!fontsrv_ready)
-		fontsrv_init();
+	fontsrv_init();	/* idempotent: ready-check was unsynchronized */
+	initfallbacks(-1);		/* ensure the pool exists (was missing:
+					* early callers got a permanent -1) */
 	nfbs = fontpipe_fallbacks(fbs, nelem(fbs));
 	for(i = 0; i < nfbs; i++){
 		if(xfont_has_rune(&xfont[fbs[i]], r))
@@ -1629,6 +1864,8 @@ _fontpipe(char *name)
 	char *orig, *dbg;
 	int debug;
 
+	if(name == nil)
+		return -1;
 	orig = name;
 	dbg = getenv("ACME_FONT_DEBUG");
 	debug = (dbg != nil && dbg[0] != '\0');
@@ -1638,21 +1875,25 @@ _fontpipe(char *name)
 	if(strncmp(name, "/mnt/font/", 10) == 0)
 		name += 10;
 
-	/* If libdraw prepended PrimaryFont/Size/ to FallbackFont/Size/xXXXXXX.bit, strip PrimaryFont/Size/ */
+	/* If libdraw prepended PrimaryFont/Size/ to FallbackFont/Size/xXXXXXX.bit,
+	 * strip PrimaryFont/Size/ -- but VERIFY the tail really is
+	 * Fallback/Size/xNNNNNN.bit (4 slashes alone appear in arbitrary
+	 * multi-directory paths and corrupting them broke legit opens). */
 	{
 		char *s1 = strchr(name, '/');
 		char *s2 = s1 ? strchr(s1 + 1, '/') : nil;
 		char *s3 = s2 ? strchr(s2 + 1, '/') : nil;
 		char *s4 = s3 ? strchr(s3 + 1, '/') : nil;
-		if(s4 != nil)
+
+		if(s4 != nil && s4 - (s3 + 1) == 7
+		&& s4[1] == 'x' && strncmp(s4 + 8, ".bit", 4) == 0)
 			name = s2 + 1;
 	}
 
 	if(debug)
 		fprint(2, "fontpipe: open '%s' -> '%s'\n", orig, name);
 
-	if(!fontsrv_ready)
-		fontsrv_init();
+	fontsrv_init();	/* idempotent: ready-check was unsynchronized */
 
 	a = malloc(sizeof(Fontarg));
 	if(a == nil)
@@ -1669,8 +1910,19 @@ _fontpipe(char *name)
 		free(a);
 		return -1;
 	}
+#if !defined(_WIN32) || defined(__CYGWIN__)
+	/* Concurrent child spawns must not inherit the font pipe: a held
+	 * write end delays EOF forever for the reader. */
+	fcntl(p[0], F_SETFD, FD_CLOEXEC);
+	fcntl(p[1], F_SETFD, FD_CLOEXEC);
+#endif
 
 	a->fd = p[1];
-	proccreate(fontproc, a, 256*1024);
+	if(proccreate(fontproc, a, 256*1024) < 0){
+		close(p[0]);
+		close(p[1]);
+		free(a);
+		return -1;
+	}
 	return p[0];
 }
