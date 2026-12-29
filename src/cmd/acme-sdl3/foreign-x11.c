@@ -2959,10 +2959,6 @@ x11_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 		return -1;
 	}
 	x11_host = (Window)x11win;
-	/* Do NOT select ButtonPressMask on x11_host: SDL already owns it,
-	 * and X11 allows only one client per window (BadAccess drops the
-	 * entire mask including FocusChangeMask/StructureNotifyMask).
-	 * Drag pointer grabs live on SDL's Display* (sdl3-icon-x11.c). */
 	add_event_mask_locked(x11_host, FocusChangeMask | StructureNotifyMask);
 	x11_sx = scalex > 0 ? scalex : 1.0;
 	x11_sy = scaley > 0 ? scaley : 1.0;
@@ -3147,9 +3143,6 @@ create_slot_locked(int x, int y, int w, int h)
 	s->visible = 1;
 	s->next = x11_slots;
 	x11_slots = s;
-	/* EnterWindowMask drives focus-follows-mouse into embeds; ButtonPressMask
-	 * backs the synchronous XGrabButton click-to-focus path. */
-	add_event_mask_locked(s->container, ButtonPressMask | EnterWindowMask);
 	x11_sync_shield_locked();
 	XSync(x11_dpy, False);
 	return s;
@@ -3689,9 +3682,6 @@ x11_shutdown(void)
 	}
 	pthread_mutex_unlock(&x11_mu);
 
-	/* 4. Tear the shield down and flush (an unmap/destroy without flush
-	 *    sat queued behind everything). */
-	pthread_mutex_lock(&x11_mu);
 	if(x11_shield != None){
 		XDestroyWindow(x11_dpy, x11_shield);
 		x11_shield = None;
