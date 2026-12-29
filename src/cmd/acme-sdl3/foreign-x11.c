@@ -78,6 +78,7 @@ struct X11Slot
 	int		exit_state;	/* 0=running, 1=closed cleanly, -1=failed */
 	int		fullscreen;	/* pane-local _NET_WM_STATE_FULLSCREEN */
 	int		hover_focus;	/* focus handed to this child via pointer entry */
+	struct timespec	resize_suppress_until;	/* suppress synthetic EnterNotify after resize */
 	int		exit_code;	/* monitor exit code when reaped */
 	char		errbuf[256];
 	char		*title;		/* initial name for auto-adopted Acme tag */
@@ -959,7 +960,7 @@ x11_send_take_focus(Display *dpy, Window w, Time ts)
 }
 
 static void
-focus_slot_locked(X11Slot *s)
+focus_slot_locked(X11Slot *s, const char *why)
 {
 	Atom *protos = NULL;
 	int n = 0, i, wants_take = 0;
@@ -969,6 +970,9 @@ focus_slot_locked(X11Slot *s)
 	if(x11_focus_child == s->child)
 		return;
 
+	if(x11_debug)
+		fprintf(stderr, "foreign-x11: focus_slot why=%s child=0x%lx held=%d\n",
+			why != NULL ? why : "-", (unsigned long)s->child, sdl3_buttons_held());
 	XSetInputFocus(x11_dpy, s->child, RevertToParent, CurrentTime);
 	/* Optimistic: the FocusIn on s->child confirms it. */
 	x11_focus_child = s->child;
@@ -1665,7 +1669,7 @@ x11_prim_start_copy_locked(const struct timespec *now)
 	x11_clip_len = 0;
 	XSetSelectionOwner(x11_dpy, atom_clipboard, x11_sel_win, CurrentTime);
 	x11_clip_owns = (XGetSelectionOwner(x11_dpy, atom_clipboard) == x11_sel_win);
-	focus_slot_locked(x11_prim_slot);
+	focus_slot_locked(x11_prim_slot, "copy");
 	XSync(x11_dpy, False);
 	x11_prim_copy_state = 2;
 	x11_prim_copy_at = *now;
@@ -1903,7 +1907,7 @@ x11_commit_staged_paste_locked(const struct timespec *now)
 
 	XSetSelectionOwner(x11_dpy, atom_clipboard, x11_sel_win, CurrentTime);
 	x11_clip_owns = (XGetSelectionOwner(x11_dpy, atom_clipboard) == x11_sel_win);
-	focus_slot_locked(x11_paste_slot);
+	focus_slot_locked(x11_paste_slot, "paste-staged");
 	XSync(x11_dpy, False);
 
 	x11_paste_pending = 2;
@@ -2328,9 +2332,26 @@ x11_watcher_thread(void *arg)
 				|| ev.xcrossing.detail == NotifyInferior
 				|| (ev.xcrossing.state & (Button1Mask | Button2Mask | Button3Mask)))
 					break;
+				if(sdl3_buttons_held()){
+					if(x11_debug)
+						fprintf(stderr, "foreign-x11: suppress EnterNotify win=0x%lx state=0x%x (buttons held)\n",
+							(unsigned long)ev.xcrossing.window, ev.xcrossing.state);
+					break;
+				}
 				for(s = x11_slots; s != NULL; s = s->next){
 					if(s->container != ev.xcrossing.window)
 						continue;
+					{
+						struct timespec enow;
+						clock_gettime(CLOCK_MONOTONIC, &enow);
+						if((s->resize_suppress_until.tv_sec != 0 || s->resize_suppress_until.tv_nsec != 0)
+						&& !timespec_reached(&enow, &s->resize_suppress_until)){
+							if(x11_debug)
+								fprintf(stderr, "foreign-x11: suppress EnterNotify child=0x%lx state=0x%x (post-resize)\n",
+									(unsigned long)s->child, ev.xcrossing.state);
+							break;
+						}
+					}
 					{
 						Window cur = None;
 						int rev;
@@ -2346,8 +2367,12 @@ x11_watcher_thread(void *arg)
 						 * desktop app. */
 						if(cur == x11_host || cur == PointerRoot
 						|| (x11_focus_child != None && cur == x11_focus_child)
-						|| cur == s->child)
-							focus_slot_locked(s);
+						|| cur == s->child){
+							if(x11_debug)
+								fprintf(stderr, "foreign-x11: enter child=0x%lx state=0x%x held=%d cur=0x%lx\n",
+									(unsigned long)s->child, ev.xcrossing.state, sdl3_buttons_held(), (unsigned long)cur);
+							focus_slot_locked(s, "enter");
+						}
 					}
 					break;
 				}
@@ -2362,7 +2387,7 @@ x11_watcher_thread(void *arg)
 				XFlush(x11_dpy);
 				for(s = x11_slots; s != NULL; s = s->next){
 					if(s->container == ev.xbutton.window){
-						focus_slot_locked(s);
+						focus_slot_locked(s, "button");
 						break;
 					}
 				}
@@ -2466,9 +2491,10 @@ x11_watcher_thread(void *arg)
 			case FocusIn:
 			case FocusOut:
 				if(ev.type == FocusOut && ev.xfocus.window == x11_host){
-					sdl3_reset_input_state();
-					if(ev.xfocus.detail != NotifyInferior)
+					if(ev.xfocus.detail != NotifyInferior){
+						sdl3_reset_input_state();
 						x11_focus_child = None;
+					}
 				}else if(ev.type == FocusIn
 				&& ev.xfocus.window == x11_host
 				&& ev.xfocus.mode == NotifyNormal
@@ -2483,7 +2509,8 @@ x11_watcher_thread(void *arg)
 					unsigned int msk;
 					X11Slot *hit = NULL;
 
-					if(XQueryPointer(x11_dpy, x11_host,
+					if(!sdl3_buttons_held()
+					&& XQueryPointer(x11_dpy, x11_host,
 						&rr, &cc, &rx, &ry, &wx, &wy, &msk)
 					&& !(msk & (Button1Mask | Button2Mask | Button3Mask))){
 						for(s = x11_slots; s != NULL; s = s->next)
@@ -2493,7 +2520,7 @@ x11_watcher_thread(void *arg)
 							}
 					}
 					if(hit != NULL)
-						focus_slot_locked(hit);
+						focus_slot_locked(hit, "focusin-query");
 				}
 				for(s = x11_slots; s != NULL; s = s->next){
 					if(s->child == ev.xfocus.window){
@@ -2689,7 +2716,7 @@ x11_watcher_thread(void *arg)
 			if(x11_clip_restore_pending)
 				x11_clip_restore_now_locked();
 			if(x11_paste_slot != NULL && x11_paste_slot->child != None){
-				focus_slot_locked(x11_paste_slot);
+				focus_slot_locked(x11_paste_slot, "paste");
 				XSync(x11_dpy, False);
 				x11_paste_pending = 2;
 				x11_paste_at = now;
@@ -3536,6 +3563,8 @@ x11_resize(void *handle, int x, int y, int w, int h, int visible)
 		if(!was_vis)
 			send_configure_and_expose_locked(s->child, sw, sh);
 	}
+	clock_gettime(CLOCK_MONOTONIC, &s->resize_suppress_until);
+	timespec_add_ms(&s->resize_suppress_until, 80);
 	x11_sync_shield_locked();
 	XFlush(x11_dpy);
 	pthread_mutex_unlock(&x11_mu);
@@ -3567,7 +3596,7 @@ x11_focus(void *handle)
 	if(s == NULL)
 		return;
 	pthread_mutex_lock(&x11_mu);
-	focus_slot_locked(s);
+	focus_slot_locked(s, "explicit");
 	pthread_mutex_unlock(&x11_mu);
 }
 

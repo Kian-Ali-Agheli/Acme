@@ -83,11 +83,18 @@ typedef int (*SdlKeyIntercept)(int scancode, int pressed, int repeat);
 static SdlKeyIntercept keyintercept;
 
 static int resetinputpending;
+static int buttonsheld;
 
 void
 sdl3_reset_input_state(void)
 {
 	__atomic_store_n(&resetinputpending, 1, __ATOMIC_RELEASE);
+}
+
+int
+sdl3_buttons_held(void)
+{
+	return __atomic_load_n(&buttonsheld, __ATOMIC_ACQUIRE);
 }
 
 void
@@ -837,6 +844,7 @@ drainresetinput(void)
 	if(buttons || kbuttons) {
 		memset(sdlbutmap, 0, sizeof sdlbutmap);
 		buttons = 0;
+		__atomic_store_n(&buttonsheld, 0, __ATOMIC_RELEASE);
 		kbuttons = 0;
 		if(windows != nil)
 			gfx_mousetrack(windows->client, mousex, mousey, 0, mousems);
@@ -1114,6 +1122,7 @@ sdlloop(void)
 				}
 				sdlbutmap[sb] = 0;
 				buttons = recalcbuttons();
+				__atomic_store_n(&buttonsheld, buttons != 0, __ATOMIC_RELEASE);
 				if(buttons == 0)
 					kbuttons = 0;
 			}
@@ -1154,6 +1163,7 @@ sdlloop(void)
 			sdlbutdown[sb] = ev.button.timestamp;
 			lastbutdown = ev.button.timestamp;
 			buttons = recalcbuttons();
+			__atomic_store_n(&buttonsheld, buttons != 0, __ATOMIC_RELEASE);
 			if(buttons != 0)
 				sdlwin_x11_grab(w);
 			sdlmousexlate(w, ev.button.x, ev.button.y, &mousex, &mousey);
@@ -1177,6 +1187,7 @@ sdlloop(void)
 			sdlbutup[sb] = ev.button.timestamp;
 			altdown = 0;
 			buttons = recalcbuttons();
+			__atomic_store_n(&buttonsheld, buttons != 0, __ATOMIC_RELEASE);
 			/* End chord emulation as soon as all real buttons are released */
 			if(buttons == 0){
 				kbuttons = 0;
@@ -1199,6 +1210,7 @@ sdlloop(void)
 			&& ev.motion.timestamp >= lastbutdown + Debouncedownns) {
 				memset(sdlbutmap, 0, sizeof sdlbutmap);
 				buttons = 0;
+				__atomic_store_n(&buttonsheld, 0, __ATOMIC_RELEASE);
 				kbuttons = 0;
 				sdlwin_x11_ungrab(w);
 			}
@@ -1512,6 +1524,7 @@ sdlloop(void)
 			if(buttons){
 				memset(sdlbutmap, 0, sizeof sdlbutmap);
 				buttons = 0;
+				__atomic_store_n(&buttonsheld, 0, __ATOMIC_RELEASE);
 				gfx_mousetrack(w->client, mousex, mousey, 0, mousems);
 			}
 			sdlwin_x11_ungrab(w);
@@ -1545,6 +1558,7 @@ sdlloop(void)
 			if(buttons){
 				memset(sdlbutmap, 0, sizeof sdlbutmap);
 				buttons = 0;
+				__atomic_store_n(&buttonsheld, 0, __ATOMIC_RELEASE);
 				gfx_mousetrack(w->client, mousex, mousey, 0, mousems);
 			}
 			sdlwin_x11_ungrab(w);
