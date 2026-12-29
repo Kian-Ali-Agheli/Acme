@@ -279,6 +279,9 @@ devdraw_x11_grab_pointer(void *vxdpy, unsigned long xwin)
 	if(rc == GrabSuccess){
 		x11_grab_active = 1;
 		XFlush(dpy);
+		if(getenv("ACME_DEBUG_MOUSE") != NULL)
+			fprintf(stderr, "devdraw-x11: XGrabPointer ok rc=%d xwin=0x%lx req=%lu\n",
+				rc, xwin, NextRequest(dpy));
 	}else if(getenv("ACME_DEBUG_MOUSE") != NULL){
 		fprintf(stderr, "devdraw-x11: XGrabPointer failed rc=%d xwin=0x%lx req=%lu\n",
 			rc, xwin, NextRequest(dpy));

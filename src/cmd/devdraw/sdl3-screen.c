@@ -84,6 +84,8 @@ static SdlKeyIntercept keyintercept;
 
 static int resetinputpending;
 static int buttonsheld;
+static Uint64 lastrelease_ns;
+static const Uint64 Postreleasegrace = 80000000ULL;	/* 80ms */
 
 void
 sdl3_reset_input_state(void)
@@ -95,6 +97,18 @@ int
 sdl3_buttons_held(void)
 {
 	return __atomic_load_n(&buttonsheld, __ATOMIC_ACQUIRE);
+}
+
+int
+sdl3_post_release_active(void)
+{
+	Uint64 rel, now;
+
+	rel = __atomic_load_n(&lastrelease_ns, __ATOMIC_ACQUIRE);
+	if(rel == 0)
+		return 0;
+	now = SDL_GetTicksNS();
+	return now >= rel && now - rel < Postreleasegrace;
 }
 
 void
@@ -1187,6 +1201,8 @@ sdlloop(void)
 			sdlbutup[sb] = ev.button.timestamp;
 			altdown = 0;
 			buttons = recalcbuttons();
+			if(buttons == 0)
+				__atomic_store_n(&lastrelease_ns, SDL_GetTicksNS(), __ATOMIC_RELEASE);
 			__atomic_store_n(&buttonsheld, buttons != 0, __ATOMIC_RELEASE);
 			/* End chord emulation as soon as all real buttons are released */
 			if(buttons == 0){
@@ -1684,6 +1700,8 @@ gfx_main(void)
 #endif
 	/* xdg_toplevel.app_id: icon themes/desktop files match "acme" */
 	SDL_SetHint(SDL_HINT_APP_ID, "acme");
+	/* Disable XI2 so implicit XI2 button grabs do not break core XGrabPointer. */
+	SDL_SetHint("SDL_VIDEO_X11_XINPUT2", "0");
 	if(!SDL_Init(SDL_INIT_VIDEO)){
 #if !defined(_WIN32) || defined(__CYGWIN__)
 		if(nullf != nil){

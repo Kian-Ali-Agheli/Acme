@@ -163,6 +163,7 @@ static int		x11_norphan_pids;
 
 static volatile sig_atomic_t x11_mon_got_term;
 static Window		x11_shield = None;
+static struct timespec	x11_layout_suppress_until;
 static int		x11_wake_pipe[2] = { -1, -1 };
 #ifdef HAVE_XTST
 static int		xtst_have;
@@ -960,6 +961,37 @@ x11_send_take_focus(Display *dpy, Window w, Time ts)
 }
 
 static void
+x11_arm_layout_suppress_locked(X11Slot *s, int ms)
+{
+	struct timespec until;
+
+	clock_gettime(CLOCK_MONOTONIC, &until);
+	timespec_add_ms(&until, ms);
+	x11_layout_suppress_until = until;
+	if(s != NULL)
+		s->resize_suppress_until = until;
+}
+
+static int
+x11_suppress_active_locked(X11Slot *s)
+{
+	struct timespec enow;
+	int check_slot, check_layout;
+
+	check_slot = (s != NULL
+		&& (s->resize_suppress_until.tv_sec != 0 || s->resize_suppress_until.tv_nsec != 0));
+	check_layout = (x11_layout_suppress_until.tv_sec != 0 || x11_layout_suppress_until.tv_nsec != 0);
+	if(!check_slot && !check_layout)
+		return 0;
+	clock_gettime(CLOCK_MONOTONIC, &enow);
+	if(check_slot && !timespec_reached(&enow, &s->resize_suppress_until))
+		return 1;
+	if(check_layout && !timespec_reached(&enow, &x11_layout_suppress_until))
+		return 1;
+	return 0;
+}
+
+static void
 focus_slot_locked(X11Slot *s, const char *why)
 {
 	Atom *protos = NULL;
@@ -984,7 +1016,8 @@ focus_slot_locked(X11Slot *s, const char *why)
 	s->hover_focus = 1;
 	/* The embedded child just took input: drop any phantom modifier
 	 * or button state SDL3 tracked while Acme owned the keyboard. */
-	sdl3_reset_input_state();
+	if(!sdl3_buttons_held())
+		sdl3_reset_input_state();
 	if(atom_wm_take_focus != None
 	&& XGetWMProtocols(x11_dpy, s->child, &protos, &n) && protos != NULL){
 		for(i = 0; i < n; i++){
@@ -2332,25 +2365,20 @@ x11_watcher_thread(void *arg)
 				|| ev.xcrossing.detail == NotifyInferior
 				|| (ev.xcrossing.state & (Button1Mask | Button2Mask | Button3Mask)))
 					break;
-				if(sdl3_buttons_held()){
+				if(sdl3_buttons_held() || sdl3_post_release_active()){
 					if(x11_debug)
-						fprintf(stderr, "foreign-x11: suppress EnterNotify win=0x%lx state=0x%x (buttons held)\n",
+						fprintf(stderr, "foreign-x11: suppress EnterNotify win=0x%lx state=0x%x (buttons held/post-release)\n",
 							(unsigned long)ev.xcrossing.window, ev.xcrossing.state);
 					break;
 				}
 				for(s = x11_slots; s != NULL; s = s->next){
 					if(s->container != ev.xcrossing.window)
 						continue;
-					{
-						struct timespec enow;
-						clock_gettime(CLOCK_MONOTONIC, &enow);
-						if((s->resize_suppress_until.tv_sec != 0 || s->resize_suppress_until.tv_nsec != 0)
-						&& !timespec_reached(&enow, &s->resize_suppress_until)){
-							if(x11_debug)
-								fprintf(stderr, "foreign-x11: suppress EnterNotify child=0x%lx state=0x%x (post-resize)\n",
-									(unsigned long)s->child, ev.xcrossing.state);
-							break;
-						}
+					if(x11_suppress_active_locked(s)){
+						if(x11_debug)
+							fprintf(stderr, "foreign-x11: suppress EnterNotify child=0x%lx state=0x%x (post-resize)\n",
+								(unsigned long)s->child, ev.xcrossing.state);
+						break;
 					}
 					{
 						Window cur = None;
@@ -2491,7 +2519,9 @@ x11_watcher_thread(void *arg)
 			case FocusIn:
 			case FocusOut:
 				if(ev.type == FocusOut && ev.xfocus.window == x11_host){
-					if(ev.xfocus.detail != NotifyInferior){
+					if(ev.xfocus.mode != NotifyGrab
+					&& ev.xfocus.mode != NotifyUngrab
+					&& ev.xfocus.detail != NotifyInferior){
 						sdl3_reset_input_state();
 						x11_focus_child = None;
 					}
@@ -2510,23 +2540,32 @@ x11_watcher_thread(void *arg)
 					X11Slot *hit = NULL;
 
 					if(!sdl3_buttons_held()
+					&& !sdl3_post_release_active()
 					&& XQueryPointer(x11_dpy, x11_host,
 						&rr, &cc, &rx, &ry, &wx, &wy, &msk)
 					&& !(msk & (Button1Mask | Button2Mask | Button3Mask))){
 						for(s = x11_slots; s != NULL; s = s->next)
-							if(s->container == cc || s->child == cc){
+							if(s->visible && (s->container == cc || s->child == cc)){
 								hit = s;
 								break;
 							}
 					}
-					if(hit != NULL)
-						focus_slot_locked(hit, "focusin-query");
+					if(hit != NULL){
+						if(x11_suppress_active_locked(hit)){
+							if(x11_debug)
+								fprintf(stderr, "foreign-x11: suppress focusin-query child=0x%lx (post-resize)\n",
+									(unsigned long)hit->child);
+						}else
+							focus_slot_locked(hit, "focusin-query");
+					}
 				}
 				for(s = x11_slots; s != NULL; s = s->next){
 					if(s->child == ev.xfocus.window){
 						if(ev.type == FocusIn)
 							x11_focus_child = s->child;
-						else if(ev.xfocus.detail != NotifyInferior)
+						else if(ev.xfocus.mode != NotifyGrab
+						&& ev.xfocus.mode != NotifyUngrab
+						&& ev.xfocus.detail != NotifyInferior)
 							x11_focus_child = None;
 						break;
 					}
@@ -3549,6 +3588,7 @@ x11_resize(void *handle, int x, int y, int w, int h, int visible)
 		/* Re-evaluate the InputOnly shield here too: hiding the last
 		 * visible slot must unmap it, or an unmapped slot keeps a
 		 * ghost shield swallowing pointer events. */
+		x11_arm_layout_suppress_locked(s, 80);
 		x11_sync_shield_locked();
 		XFlush(x11_dpy);
 		pthread_mutex_unlock(&x11_mu);
@@ -3558,13 +3598,13 @@ x11_resize(void *handle, int x, int y, int w, int h, int visible)
 	XMoveResizeWindow(x11_dpy, s->container, sx, sy, (unsigned int)sw, (unsigned int)sh);
 	if(s->child != None){
 		XMoveResizeWindow(x11_dpy, s->child, 0, 0, (unsigned int)sw, (unsigned int)sh);
-		XMapRaised(x11_dpy, s->container);
+		if(!was_vis)
+			XMapRaised(x11_dpy, s->container);
 		XMapWindow(x11_dpy, s->child);
 		if(!was_vis)
 			send_configure_and_expose_locked(s->child, sw, sh);
 	}
-	clock_gettime(CLOCK_MONOTONIC, &s->resize_suppress_until);
-	timespec_add_ms(&s->resize_suppress_until, 80);
+	x11_arm_layout_suppress_locked(s, 80);
 	x11_sync_shield_locked();
 	XFlush(x11_dpy);
 	pthread_mutex_unlock(&x11_mu);
@@ -3583,6 +3623,7 @@ x11_setvisible(void *handle, int visible)
 		XMapWindow(x11_dpy, s->container);
 	else
 		XUnmapWindow(x11_dpy, s->container);
+	x11_arm_layout_suppress_locked(s, 80);
 	x11_sync_shield_locked();
 	XFlush(x11_dpy);
 	pthread_mutex_unlock(&x11_mu);

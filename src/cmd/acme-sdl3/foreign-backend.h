@@ -51,6 +51,7 @@ void	sdl3_clientscale(double *sx, double *sy);
 void	sdl3_set_key_intercept(SdlKeyIntercept fn);
 void	sdl3_reset_input_state(void);
 int	sdl3_buttons_held(void);
+int	sdl3_post_release_active(void);
 void	sdl3_host_cursor_shape(int shape);	/* wp_cursor_shape_v1 host side */
 
 /* Wayland clipboard <-> Acme snarf bridges (foreign-wayland.c) */
