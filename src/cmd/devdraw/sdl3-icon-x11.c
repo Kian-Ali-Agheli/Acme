@@ -18,6 +18,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>	/* XClassHint */
+#include <X11/cursorfont.h>	/* XC_left_ptr */
 
 #include "appicon.h"
 
@@ -149,6 +150,148 @@ devdraw_x11_set_app_icon(void *vxdpy, unsigned long xwin)
 		XSetClassHint(dpy, (Window)xwin, &ch);
 	}
 	XFlush(dpy);
+}
+
+/*
+ * Active drag-pointer grab on SDL's own Display*.
+ *
+ * Runs exclusively on the SDL graphics thread (same thread that owns
+ * xdpy).  Because SDL already selects ButtonPressMask on the host X11
+ * window (and X11 allows only one client to select it per window), the
+ * drag grab must live here rather than on foreign-x11's Display*.
+ * Using Acme's actual 16x16 Plan 9 cursor prevents embedded child
+ * windows from flashing their own cursor shape mid-drag.
+ */
+static const unsigned int x11_grab_mask =
+	ButtonPressMask | ButtonReleaseMask |
+	PointerMotionMask | ButtonMotionMask;
+static Display	*x11_cur_dpy;
+static Cursor	x11_cur_xcur;	/* None = default arrow fallback */
+static Cursor	x11_arrow_cur;	/* cached XC_left_ptr fallback */
+static int	x11_grab_active;
+
+static void
+x11_sync_dpy(Display *dpy)
+{
+	if(x11_cur_dpy != dpy){
+		x11_cur_dpy = dpy;
+		x11_cur_xcur = None;
+		x11_arrow_cur = None;
+		x11_grab_active = 0;
+	}
+}
+
+static unsigned char
+x11_bitrev(unsigned char b)
+{
+	b = (unsigned char)(((b & 0xF0) >> 4) | ((b & 0x0F) << 4));
+	b = (unsigned char)(((b & 0xCC) >> 2) | ((b & 0x33) << 2));
+	b = (unsigned char)(((b & 0xAA) >> 1) | ((b & 0x55) << 1));
+	return b;
+}
+
+static Cursor
+x11_active_cursor(Display *dpy)
+{
+	if(x11_cur_xcur != None)
+		return x11_cur_xcur;
+	if(x11_arrow_cur == None)
+		x11_arrow_cur = XCreateFontCursor(dpy, XC_left_ptr);
+	return x11_arrow_cur;
+}
+
+void
+devdraw_x11_set_cursor(void *vxdpy, unsigned long xwin,
+	const unsigned char *set, const unsigned char *clr,
+	int hotx, int hoty)
+{
+	Display *dpy = (Display*)vxdpy;
+	unsigned char sbits[32], mbits[32];
+	Pixmap spix, mpix;
+	XColor fg, bg;
+	Cursor nc, old;
+	int i;
+
+	if(dpy == NULL || xwin == 0)
+		return;
+	x11_sync_dpy(dpy);
+	if(set == NULL || clr == NULL){
+		old = x11_cur_xcur;
+		x11_cur_xcur = None;
+		if(x11_grab_active){
+			XChangeActivePointerGrab(dpy, x11_grab_mask,
+				x11_active_cursor(dpy), CurrentTime);
+			XFlush(dpy);
+		}
+		if(old != None)
+			XFreeCursor(dpy, old);
+		return;
+	}
+	for(i = 0; i < 32; i++){
+		sbits[i] = x11_bitrev(set[i]);
+		mbits[i] = x11_bitrev((unsigned char)(set[i] | clr[i]));
+	}
+	if(hotx < 0) hotx = 0; else if(hotx > 15) hotx = 15;
+	if(hoty < 0) hoty = 0; else if(hoty > 15) hoty = 15;
+	spix = XCreateBitmapFromData(dpy, (Window)xwin, (char*)sbits, 16, 16);
+	mpix = XCreateBitmapFromData(dpy, (Window)xwin, (char*)mbits, 16, 16);
+	if(spix == None || mpix == None){
+		if(spix != None) XFreePixmap(dpy, spix);
+		if(mpix != None) XFreePixmap(dpy, mpix);
+		return;
+	}
+	memset(&fg, 0, sizeof fg);
+	memset(&bg, 0, sizeof bg);
+	fg.flags = DoRed | DoGreen | DoBlue;
+	bg.red = bg.green = bg.blue = 65535;
+	bg.flags = DoRed | DoGreen | DoBlue;
+	nc = XCreatePixmapCursor(dpy, spix, mpix, &fg, &bg,
+		(unsigned int)hotx, (unsigned int)hoty);
+	XFreePixmap(dpy, spix);
+	XFreePixmap(dpy, mpix);
+	if(nc == None)
+		return;
+	old = x11_cur_xcur;
+	x11_cur_xcur = nc;
+	if(x11_grab_active){
+		XChangeActivePointerGrab(dpy, x11_grab_mask, nc, CurrentTime);
+		XFlush(dpy);
+	}
+	if(old != None)
+		XFreeCursor(dpy, old);
+}
+
+void
+devdraw_x11_grab_pointer(void *vxdpy, unsigned long xwin)
+{
+	Display *dpy = (Display*)vxdpy;
+	Cursor c;
+	int rc;
+
+	if(dpy == NULL || xwin == 0)
+		return;
+	x11_sync_dpy(dpy);
+	if(x11_grab_active)
+		return;
+	c = x11_active_cursor(dpy);
+	rc = XGrabPointer(dpy, (Window)xwin, True, x11_grab_mask,
+		GrabModeAsync, GrabModeAsync, None, c, CurrentTime);
+	if(rc == GrabSuccess){
+		x11_grab_active = 1;
+		XFlush(dpy);
+	}
+}
+
+void
+devdraw_x11_ungrab_pointer(void *vxdpy)
+{
+	Display *dpy = (Display*)vxdpy;
+
+	if(dpy == NULL || !x11_grab_active || x11_cur_dpy != dpy)
+		return;
+	XUngrabPointer(dpy, CurrentTime);
+	XFlush(dpy);
+	x11_grab_active = 0;
 }
 
 #else /* !HAVE_X11 */

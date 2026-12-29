@@ -24,6 +24,9 @@
 #include "appicon.h"
 
 void	devdraw_x11_set_app_icon(void*, unsigned long);
+void	devdraw_x11_set_cursor(void*, unsigned long, const unsigned char*, const unsigned char*, int, int);
+void	devdraw_x11_grab_pointer(void*, unsigned long);
+void	devdraw_x11_ungrab_pointer(void*);
 void	devdraw_wl_set_app_icon(void*, void*, void*);
 #if !defined(_WIN32) || defined(__CYGWIN__)
 #include <dlfcn.h>
@@ -252,6 +255,80 @@ sdlwin_set_app_icon(SDL_Window *win)
 			SDL_DestroySurface(s);
 		}
 	}
+}
+
+static int
+sdlwin_x11_ids(Sdlwin *w, void **xdpy, unsigned long *xwin)
+{
+#ifdef HAVE_X11
+	SDL_PropertiesID props;
+	Uint64 xid;
+
+	if(w == nil || w->win == nil)
+		return 0;
+	props = SDL_GetWindowProperties(w->win);
+	if(props == 0)
+		return 0;
+	*xdpy = SDL_GetPointerProperty(props,
+		SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nil);
+	xid = (Uint64)SDL_GetNumberProperty(props,
+		SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+	if(*xdpy != nil && xid != 0){
+		*xwin = (unsigned long)xid;
+		return 1;
+	}
+#else
+	USED(w);
+	USED(xdpy);
+	USED(xwin);
+#endif
+	return 0;
+}
+
+static void
+sdlwin_x11_set_cursor(Sdlwin *w, const uchar *set, const uchar *clr, int hotx, int hoty)
+{
+#ifdef HAVE_X11
+	void *xdpy;
+	unsigned long xwin;
+
+	if(sdlwin_x11_ids(w, &xdpy, &xwin))
+		devdraw_x11_set_cursor(xdpy, xwin, set, clr, hotx, hoty);
+#else
+	USED(w);
+	USED(set);
+	USED(clr);
+	USED(hotx);
+	USED(hoty);
+#endif
+}
+
+static void
+sdlwin_x11_grab(Sdlwin *w)
+{
+#ifdef HAVE_X11
+	void *xdpy;
+	unsigned long xwin;
+
+	if(sdlwin_x11_ids(w, &xdpy, &xwin))
+		devdraw_x11_grab_pointer(xdpy, xwin);
+#else
+	USED(w);
+#endif
+}
+
+static void
+sdlwin_x11_ungrab(Sdlwin *w)
+{
+#ifdef HAVE_X11
+	void *xdpy;
+	unsigned long xwin;
+
+	if(sdlwin_x11_ids(w, &xdpy, &xwin))
+		devdraw_x11_ungrab_pointer(xdpy);
+#else
+	USED(w);
+#endif
 }
 
 static Sdlwin*
@@ -764,6 +841,7 @@ drainresetinput(void)
 		if(windows != nil)
 			gfx_mousetrack(windows->client, mousex, mousey, 0, mousems);
 	}
+	sdlwin_x11_ungrab(windows);
 }
 
 
@@ -1076,6 +1154,8 @@ sdlloop(void)
 			sdlbutdown[sb] = ev.button.timestamp;
 			lastbutdown = ev.button.timestamp;
 			buttons = recalcbuttons();
+			if(buttons != 0)
+				sdlwin_x11_grab(w);
 			sdlmousexlate(w, ev.button.x, ev.button.y, &mousex, &mousey);
 			mousems = (uint)(ev.button.timestamp / 1000000);
 			shift = 0;
@@ -1098,8 +1178,10 @@ sdlloop(void)
 			altdown = 0;
 			buttons = recalcbuttons();
 			/* End chord emulation as soon as all real buttons are released */
-			if(buttons == 0)
+			if(buttons == 0){
 				kbuttons = 0;
+				sdlwin_x11_ungrab(w);
+			}
 			sdlmousexlate(w, ev.button.x, ev.button.y, &mousex, &mousey);
 			mousems = (uint)(ev.button.timestamp / 1000000);
 			shift = 0;
@@ -1118,6 +1200,7 @@ sdlloop(void)
 				memset(sdlbutmap, 0, sizeof sdlbutmap);
 				buttons = 0;
 				kbuttons = 0;
+				sdlwin_x11_ungrab(w);
 			}
 			shift = 0;
 			if(kstate & KShift)
@@ -1431,6 +1514,7 @@ sdlloop(void)
 				buttons = 0;
 				gfx_mousetrack(w->client, mousex, mousey, 0, mousems);
 			}
+			sdlwin_x11_ungrab(w);
 			altdown = 0;
 			gfx_abortcompose(w->client);
 			break;
@@ -1463,6 +1547,7 @@ sdlloop(void)
 				buttons = 0;
 				gfx_mousetrack(w->client, mousex, mousey, 0, mousems);
 			}
+			sdlwin_x11_ungrab(w);
 			break;
 
 		default:
@@ -1886,6 +1971,7 @@ setcursorcall(void *v)
 			SDL_DestroyCursor(lastcur);
 			lastcur = nil;
 		}
+		sdlwin_x11_set_cursor(windows, nil, nil, 0, 0);
 		return;
 	}
 
@@ -1928,6 +2014,7 @@ setcursorcall(void *v)
 			SDL_DestroyCursor(lastcur);
 		lastcur = sc;
 	}
+	sdlwin_x11_set_cursor(windows, c->set, c->clr, -c->offset.x, -c->offset.y);
 }
 
 void

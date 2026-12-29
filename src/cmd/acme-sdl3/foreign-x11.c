@@ -12,7 +12,6 @@
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 #include <X11/XKBlib.h>
-#include <X11/cursorfont.h>
 #ifdef HAVE_XRES
 #include <X11/extensions/XRes.h>
 #endif
@@ -151,95 +150,6 @@ static X11Launch	*x11_launches;
  * Xlib state so no event handling races the shutdown sequence). */
 static volatile int	x11_watch_stop;
 static pthread_t	x11_watch_tid;
-
-/*
- * ============ Explicit drag-pointer grab (Option A) ============
- *
- * An implicit grab born on Acme's own window carries cursor = None, so
- * dragging a window/column across a reparented embed flashed the
- * EMBED's cursor.  We counter with an explicit active grab for the
- * duration of any button sequence that STARTS on the host window:
- *
- *   - x11_buttons_held tracks pressed buttons across host AND embed
- *     containers (chord-safe: ungrab only at zero).
- *   - x11_explicit_grab arms XGrabPointer(owner_events=True) on the
- *     first host press; the grab CURSOR paints over every child, while
- *     owner_events=True keeps SDL's event stream -- Acme's only input
- *     source -- fully intact (deviation from the stock X11 devdraw
- *     recipe's False, mandated by our SDL architecture).
- *   - Grab drops when the last button releases, on host FocusOut with
- *     detail NotifyUngrab, or in x11_shutdown.
- */
-static unsigned int	x11_buttons_held;	/* bit0=Button1 .. bit2=Button3 */
-static int		x11_explicit_grab;
-static Cursor		x11_cur_xcursor;	/* active grab cursor, None=default */
-static Cursor		x11_arrow_cur;		/* cached font cursors */
-static Cursor		x11_fleur_cur;
-
-static Cursor
-x11_drag_cursor(void)
-{
-	/* Xlib offers no portable getter for a window's current cursor
-	 * (XWindowAttributes has no such member), so during an Acme
-	 * window/column drag we paint the movement cursor over every
-	 * child: deterministic, and it buries the embed-cursor flash the
-	 * implicit grab caused. */
-	if(x11_fleur_cur == None)
-		x11_fleur_cur = XCreateFontCursor(x11_dpy, XC_fleur);
-	return x11_fleur_cur;
-}
-
-static void
-x11_end_drag_grab_locked(void)
-{
-	if(x11_explicit_grab){
-		XUngrabPointer(x11_dpy, CurrentTime);
-		x11_explicit_grab = 0;
-	}
-	x11_cur_xcursor = None;
-}
-
-/* Armed from the watcher's ButtonPress when the press originated on
- * the host window. */
-static void
-x11_begin_drag_grab_locked(void)
-{
-	unsigned int mask = ButtonPressMask | ButtonReleaseMask |
-		PointerMotionMask | ButtonMotionMask;
-	Cursor c;
-	int rc;
-
-	if(x11_explicit_grab)
-		return;
-	c = x11_drag_cursor();
-	rc = XGrabPointer(x11_dpy, x11_host,
-		True,		/* owner_events: SDL keeps seeing everything */
-		mask,
-		GrabModeAsync, GrabModeAsync,
-		None,		/* no confine */
-		c,
-		CurrentTime);
-	if(rc == GrabSuccess){
-		x11_explicit_grab = 1;
-		x11_cur_xcursor = c;
-	}
-}
-
-static void
-x11_on_button_locked(unsigned int button, int pressed)
-{
-	unsigned int bit;
-
-	if(button < Button1 || button > Button3)
-		return;
-	bit = 1u << (button - Button1);
-	if(pressed)
-		x11_buttons_held |= bit;
-	else
-		x11_buttons_held &= ~bit;
-	if(x11_buttons_held == 0 && x11_explicit_grab)
-		x11_end_drag_grab_locked();
-}
 
 static Window		*x11_ignored;
 static int		x11_nignored;
@@ -2444,13 +2354,6 @@ x11_watcher_thread(void *arg)
 				break;
 
 			case ButtonPress:
-				if(ev.xbutton.window == x11_host){
-					/* Drag born on Acme itself: lock the
-					 * drag cursor over every child for the
-					 * whole button sequence. */
-					x11_begin_drag_grab_locked();
-				}
-				x11_on_button_locked(ev.xbutton.button, 1);
 				/* Release the synchronous pointer grab before any
 				 * focus work: focus_slot_locked's Xlib round-trips
 				 * (XGetWMProtocols, XGetWindowProperty, XFlush)
@@ -2463,11 +2366,6 @@ x11_watcher_thread(void *arg)
 						break;
 					}
 				}
-				break;
-
-			case ButtonRelease:
-				x11_on_button_locked(ev.xbutton.button, 0);
-				XFlush(x11_dpy);
 				break;
 
 			case CreateNotify:
@@ -2571,10 +2469,6 @@ x11_watcher_thread(void *arg)
 					sdl3_reset_input_state();
 					if(ev.xfocus.detail != NotifyInferior)
 						x11_focus_child = None;
-					/* Aborted drag (alt-tab, WM takeover):
-					 * never leave the pointer grabbed. */
-					if(ev.xfocus.mode == NotifyUngrab)
-						x11_end_drag_grab_locked();
 				}else if(ev.type == FocusIn
 				&& ev.xfocus.window == x11_host
 				&& ev.xfocus.mode == NotifyNormal
@@ -3065,8 +2959,11 @@ x11_init(unsigned long long x11win, void *wldpy, void *wlsurf,
 		return -1;
 	}
 	x11_host = (Window)x11win;
-	add_event_mask_locked(x11_host, FocusChangeMask | StructureNotifyMask
-		| ButtonPressMask | ButtonReleaseMask);
+	/* Do NOT select ButtonPressMask on x11_host: SDL already owns it,
+	 * and X11 allows only one client per window (BadAccess drops the
+	 * entire mask including FocusChangeMask/StructureNotifyMask).
+	 * Drag pointer grabs live on SDL's Display* (sdl3-icon-x11.c). */
+	add_event_mask_locked(x11_host, FocusChangeMask | StructureNotifyMask);
 	x11_sx = scalex > 0 ? scalex : 1.0;
 	x11_sy = scaley > 0 ? scaley : 1.0;
 
@@ -3250,11 +3147,9 @@ create_slot_locked(int x, int y, int w, int h)
 	s->visible = 1;
 	s->next = x11_slots;
 	x11_slots = s;
-	/* Button masks give the watcher ButtonRelease copies for chords
-	 * that END over an embed; EnterWindowMask drives the
-	 * focus-follows-mouse handler in the watcher. */
-	add_event_mask_locked(s->container,
-		ButtonPressMask | ButtonReleaseMask | EnterWindowMask);
+	/* EnterWindowMask drives focus-follows-mouse into embeds; ButtonPressMask
+	 * backs the synchronous XGrabButton click-to-focus path. */
+	add_event_mask_locked(s->container, ButtonPressMask | EnterWindowMask);
 	x11_sync_shield_locked();
 	XSync(x11_dpy, False);
 	return s;
@@ -3794,10 +3689,9 @@ x11_shutdown(void)
 	}
 	pthread_mutex_unlock(&x11_mu);
 
-	/* 4. Disarm any drag grab and tear the shield down; actually PUSH
-	 *    both (an unmap without flush sat queued behind everything). */
+	/* 4. Tear the shield down and flush (an unmap/destroy without flush
+	 *    sat queued behind everything). */
 	pthread_mutex_lock(&x11_mu);
-	x11_end_drag_grab_locked();
 	if(x11_shield != None){
 		XDestroyWindow(x11_dpy, x11_shield);
 		x11_shield = None;
