@@ -3143,6 +3143,8 @@ create_slot_locked(int x, int y, int w, int h)
 	s->visible = 1;
 	s->next = x11_slots;
 	x11_slots = s;
+	/* EnterWindowMask drives the focus-follows-mouse handler in the watcher. */
+	add_event_mask_locked(s->container, EnterWindowMask);
 	x11_sync_shield_locked();
 	XSync(x11_dpy, False);
 	return s;
@@ -3682,6 +3684,8 @@ x11_shutdown(void)
 	}
 	pthread_mutex_unlock(&x11_mu);
 
+	/* 4. Tear the shield down and flush immediately. */
+	pthread_mutex_lock(&x11_mu);
 	if(x11_shield != None){
 		XDestroyWindow(x11_dpy, x11_shield);
 		x11_shield = None;
