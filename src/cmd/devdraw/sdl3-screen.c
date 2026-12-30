@@ -1222,13 +1222,20 @@ sdlloop(void)
 			sdlmousexlate(w, ev.motion.x, ev.motion.y, &mousex, &mousey);
 			mousems = (uint)(ev.motion.timestamp / 1000000);
 			/* Self-heal if a button-up was lost while the OS reports no buttons held */
-			if((buttons || kbuttons) && ev.motion.state == 0
-			&& ev.motion.timestamp >= lastbutdown + Debouncedownns) {
-				memset(sdlbutmap, 0, sizeof sdlbutmap);
-				buttons = 0;
-				__atomic_store_n(&buttonsheld, 0, __ATOMIC_RELEASE);
-				kbuttons = 0;
-				sdlwin_x11_ungrab(w);
+			if((buttons || kbuttons) && ev.motion.state == 0){
+				if(ev.motion.timestamp >= lastbutdown + Debouncedownns) {
+					if(debugmouse)
+						fprint(2, "acme: motion self-heal buttons=%d kbuttons=%d x=%d y=%d t=%llud\n",
+							buttons, kbuttons, (int)ev.motion.x, (int)ev.motion.y, (uvlong)ev.motion.timestamp);
+					memset(sdlbutmap, 0, sizeof sdlbutmap);
+					buttons = 0;
+					__atomic_store_n(&buttonsheld, 0, __ATOMIC_RELEASE);
+					kbuttons = 0;
+					sdlwin_x11_ungrab(w);
+				}else if(debugmouse){
+					fprint(2, "acme: motion state=0 (debounce) buttons=%d kbuttons=%d x=%d y=%d t=%llud\n",
+						buttons, kbuttons, (int)ev.motion.x, (int)ev.motion.y, (uvlong)ev.motion.timestamp);
+				}
 			}
 			shift = 0;
 			if(kstate & KShift)

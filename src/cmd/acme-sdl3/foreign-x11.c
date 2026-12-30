@@ -2365,11 +2365,18 @@ x11_watcher_thread(void *arg)
 				|| ev.xcrossing.detail == NotifyInferior
 				|| (ev.xcrossing.state & (Button1Mask | Button2Mask | Button3Mask)))
 					break;
-				if(sdl3_buttons_held() || sdl3_post_release_active()){
-					if(x11_debug)
-						fprintf(stderr, "foreign-x11: suppress EnterNotify win=0x%lx state=0x%x (buttons held/post-release)\n",
-							(unsigned long)ev.xcrossing.window, ev.xcrossing.state);
-					break;
+				{
+					int en_held = sdl3_buttons_held();
+					int en_post = sdl3_post_release_active();
+					if(en_held || en_post){
+						if(x11_debug)
+							fprintf(stderr, "foreign-x11: suppress EnterNotify win=0x%lx state=0x%x held=%d post=%d send=%d t=%lu root=(%d,%d)\n",
+								(unsigned long)ev.xcrossing.window, ev.xcrossing.state,
+								en_held, en_post, ev.xcrossing.send_event,
+								(unsigned long)ev.xcrossing.time,
+								ev.xcrossing.x_root, ev.xcrossing.y_root);
+						break;
+					}
 				}
 				for(s = x11_slots; s != NULL; s = s->next){
 					if(s->container != ev.xcrossing.window)
@@ -2406,20 +2413,40 @@ x11_watcher_thread(void *arg)
 				}
 				break;
 
-			case ButtonPress:
+			case ButtonPress: {
+				int bp_held = sdl3_buttons_held();
+				int bp_post = sdl3_post_release_active();
 				/* Release the synchronous pointer grab before any
 				 * focus work: focus_slot_locked's Xlib round-trips
 				 * (XGetWMProtocols, XGetWindowProperty, XFlush)
 				 * must not extend the pointer freeze. */
 				XAllowEvents(x11_dpy, ReplayPointer, ev.xbutton.time);
 				XFlush(x11_dpy);
+				if(x11_debug)
+					fprintf(stderr, "foreign-x11: ButtonPress win=0x%lx sub=0x%lx btn=%u state=0x%x send=%d t=%lu root=(%d,%d) held=%d post=%d\n",
+						(unsigned long)ev.xbutton.window,
+						(unsigned long)ev.xbutton.subwindow,
+						ev.xbutton.button, ev.xbutton.state,
+						ev.xbutton.send_event,
+						(unsigned long)ev.xbutton.time,
+						ev.xbutton.x_root, ev.xbutton.y_root,
+						bp_held, bp_post);
+				if(bp_held || bp_post)
+					break;
 				for(s = x11_slots; s != NULL; s = s->next){
 					if(s->container == ev.xbutton.window){
+						if(x11_suppress_active_locked(s)){
+							if(x11_debug)
+								fprintf(stderr, "foreign-x11: suppress ButtonPress child=0x%lx state=0x%x (post-resize)\n",
+									(unsigned long)s->child, ev.xbutton.state);
+							break;
+						}
 						focus_slot_locked(s, "button");
 						break;
 					}
 				}
 				break;
+			}
 
 			case CreateNotify:
 				for(s = x11_slots; s != NULL; s = s->next){

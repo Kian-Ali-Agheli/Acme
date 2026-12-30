@@ -222,6 +222,8 @@ devdraw_x11_set_cursor(void *vxdpy, unsigned long xwin,
 			XChangeActivePointerGrab(dpy, x11_grab_mask,
 				x11_active_cursor(dpy), CurrentTime);
 			XFlush(dpy);
+			if(getenv("ACME_DEBUG_MOUSE") != NULL)
+				fprintf(stderr, "devdraw-x11: XChangeActivePointerGrab(default) req=%lu\n", NextRequest(dpy));
 		}
 		if(old != None)
 			XFreeCursor(dpy, old);
@@ -256,6 +258,8 @@ devdraw_x11_set_cursor(void *vxdpy, unsigned long xwin,
 	if(x11_grab_active){
 		XChangeActivePointerGrab(dpy, x11_grab_mask, nc, CurrentTime);
 		XFlush(dpy);
+		if(getenv("ACME_DEBUG_MOUSE") != NULL)
+			fprintf(stderr, "devdraw-x11: XChangeActivePointerGrab(custom) req=%lu\n", NextRequest(dpy));
 	}
 	if(old != None)
 		XFreeCursor(dpy, old);
@@ -271,8 +275,11 @@ devdraw_x11_grab_pointer(void *vxdpy, unsigned long xwin)
 	if(dpy == NULL || xwin == 0)
 		return;
 	x11_sync_dpy(dpy);
-	if(x11_grab_active)
+	if(x11_grab_active){
+		if(getenv("ACME_DEBUG_MOUSE") != NULL)
+			fprintf(stderr, "devdraw-x11: XGrabPointer skipped (already active)\n");
 		return;
+	}
 	c = x11_active_cursor(dpy);
 	rc = XGrabPointer(dpy, (Window)xwin, True, x11_grab_mask,
 		GrabModeAsync, GrabModeAsync, None, c, CurrentTime);
@@ -298,6 +305,8 @@ devdraw_x11_ungrab_pointer(void *vxdpy)
 	XUngrabPointer(dpy, CurrentTime);
 	XFlush(dpy);
 	x11_grab_active = 0;
+	if(getenv("ACME_DEBUG_MOUSE") != NULL)
+		fprintf(stderr, "devdraw-x11: XUngrabPointer req=%lu\n", NextRequest(dpy));
 }
 
 #else /* !HAVE_X11 */
