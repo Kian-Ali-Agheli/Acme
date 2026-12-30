@@ -147,6 +147,13 @@ ifeq ($(shell $(PKG_CONFIG) --exists xtst && echo 1 || echo 0),1)
 X11_CFLAGS += -DHAVE_XTST $(shell $(PKG_CONFIG) --cflags xtst 2>/dev/null)
 X11_LDFLAGS += $(shell $(PKG_CONFIG) --libs xtst 2>/dev/null || echo "-lXtst")
 endif
+# XInput2 extension (optional): lets devdraw grab the pointer via XIGrabDevice
+# when SDL3 uses XI2, keeping embedded child windows from stealing pointer
+# events mid-drag.  Falls back to core XGrabPointer when unavailable.
+ifeq ($(shell $(PKG_CONFIG) --exists xi && echo 1 || echo 0),1)
+X11_CFLAGS += -DHAVE_XI2 $(shell $(PKG_CONFIG) --cflags xi 2>/dev/null)
+X11_LDFLAGS += $(shell $(PKG_CONFIG) --libs xi 2>/dev/null || echo "-lXi")
+endif
 endif
 ifeq ($(USE_WAYLAND),1)
 WAYLAND_PROTOCOLS_DIR := $(shell $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols)

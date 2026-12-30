@@ -27,6 +27,7 @@ void	devdraw_x11_set_app_icon(void*, unsigned long);
 void	devdraw_x11_set_cursor(void*, unsigned long, const unsigned char*, const unsigned char*, int, int);
 void	devdraw_x11_grab_pointer(void*, unsigned long);
 void	devdraw_x11_ungrab_pointer(void*);
+int	devdraw_x11_filter_event(void*, void*);
 void	devdraw_wl_set_app_icon(void*, void*, void*);
 #if !defined(_WIN32) || defined(__CYGWIN__)
 #include <dlfcn.h>
@@ -337,6 +338,15 @@ sdlwin_x11_grab(Sdlwin *w)
 	USED(w);
 #endif
 }
+
+#ifdef HAVE_X11
+static bool SDLCALL
+sdl3_x11_event_hook(void *userdata, XEvent *xevent)
+{
+	USED(userdata);
+	return devdraw_x11_filter_event(nil, xevent) != 0;
+}
+#endif
 
 static void
 sdlwin_x11_ungrab(Sdlwin *w)
@@ -1707,8 +1717,6 @@ gfx_main(void)
 #endif
 	/* xdg_toplevel.app_id: icon themes/desktop files match "acme" */
 	SDL_SetHint(SDL_HINT_APP_ID, "acme");
-	/* Disable XI2 so implicit XI2 button grabs do not break core XGrabPointer. */
-	SDL_SetHint("SDL_VIDEO_X11_XINPUT2", "0");
 	if(!SDL_Init(SDL_INIT_VIDEO)){
 #if !defined(_WIN32) || defined(__CYGWIN__)
 		if(nullf != nil){
@@ -1726,6 +1734,19 @@ gfx_main(void)
 #endif
 
 	install_x_error_handler();
+#ifdef HAVE_X11
+	{
+		const char *drv = SDL_GetCurrentVideoDriver();
+
+		if(drv != nil && strcmp(drv, "x11") == 0){
+			/* Drive pointer drag grabs explicitly via XIGrabDevice /
+			 * XGrabPointer instead of SDL3's automatic button capture. */
+			if(SDL_GetHint(SDL_HINT_MOUSE_AUTO_CAPTURE) == nil)
+				SDL_SetHint(SDL_HINT_MOUSE_AUTO_CAPTURE, "0");
+			SDL_SetX11EventHook(sdl3_x11_event_hook, nil);
+		}
+	}
+#endif
 
 	flushevent = SDL_RegisterEvents(3);
 	if(flushevent == 0)

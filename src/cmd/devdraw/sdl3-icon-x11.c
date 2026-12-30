@@ -19,6 +19,9 @@
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>	/* XClassHint */
 #include <X11/cursorfont.h>	/* XC_left_ptr */
+#ifdef HAVE_XI2
+#include <X11/extensions/XInput2.h>
+#endif
 
 #include "appicon.h"
 
@@ -166,20 +169,112 @@ static const unsigned int x11_grab_mask =
 	ButtonPressMask | ButtonReleaseMask |
 	PointerMotionMask | ButtonMotionMask;
 static Display	*x11_cur_dpy;
+static Window	x11_grab_win;
 static Cursor	x11_cur_xcur;	/* None = default arrow fallback */
 static Cursor	x11_arrow_cur;	/* cached XC_left_ptr fallback */
 static int	x11_grab_active;
+#ifdef HAVE_XI2
+static Window	x11_xi_win;
+static int	x11_xi_probed;
+static int	x11_xi_avail;	/* 1 if SDL3 selected XI2 pointer events on x11_xi_win */
+static int	x11_xi_dev;	/* client master pointer deviceid */
+static int	x11_grab_is_xi2;
+static int	x11_xi_opcode = -1;
+#endif
 
 static void
 x11_sync_dpy(Display *dpy)
 {
 	if(x11_cur_dpy != dpy){
 		x11_cur_dpy = dpy;
+		x11_grab_win = None;
 		x11_cur_xcur = None;
 		x11_arrow_cur = None;
 		x11_grab_active = 0;
+#ifdef HAVE_XI2
+		x11_xi_win = None;
+		x11_xi_probed = 0;
+		x11_xi_avail = 0;
+		x11_xi_dev = 0;
+		x11_grab_is_xi2 = 0;
+		x11_xi_opcode = -1;
+#endif
 	}
 }
+
+#ifdef HAVE_XI2
+static int
+x11_mask_has_ptr(const XIEventMask *m)
+{
+	static const int evs[] = { XI_ButtonPress, XI_ButtonRelease, XI_Motion };
+	int i;
+
+	if(m->mask == NULL || m->mask_len <= 0)
+		return 0;
+	for(i = 0; i < (int)(sizeof evs / sizeof evs[0]); i++){
+		if(m->mask_len * 8 > evs[i] && XIMaskIsSet(m->mask, evs[i]))
+			return 1;
+	}
+	return 0;
+}
+
+static void
+x11_probe_xi2(Display *dpy, Window xwin)
+{
+	int ev = 0, err = 0, n = 0, i, found = 0, dev = 0;
+	XIEventMask *ms;
+
+	if(x11_xi_probed && x11_xi_win == xwin)
+		return;
+	x11_xi_win = xwin;
+	x11_xi_probed = 1;
+	x11_xi_avail = 0;
+	x11_xi_dev = 0;
+	x11_xi_opcode = -1;
+	if(!XQueryExtension(dpy, "XInputExtension", &x11_xi_opcode, &ev, &err))
+		return;
+	/* Do not call XIQueryVersion here: SDL3 already negotiated the XI2
+	 * version on this Display* if enabled, and requesting a lower minor
+	 * version triggers BadValue.  Checking XIGetSelectedEvents detects
+	 * directly whether SDL3 selected XI2 pointer events on xwin. */
+	ms = XIGetSelectedEvents(dpy, xwin, &n);
+	if(ms != NULL){
+		for(i = 0; i < n; i++){
+			if(x11_mask_has_ptr(&ms[i])){
+				found = 1;
+				break;
+			}
+		}
+		XFree(ms);
+	}
+	if(!found)
+		return;
+	if(!XIGetClientPointer(dpy, xwin, &dev) || dev <= 0)
+		return;
+	x11_xi_dev = dev;
+	x11_xi_avail = 1;
+	if(getenv("ACME_DEBUG_MOUSE") != NULL)
+		fprintf(stderr, "devdraw-x11: XI2 active op=%d dev=%d xwin=0x%lx\n",
+			x11_xi_opcode, x11_xi_dev, (unsigned long)xwin);
+}
+
+static int
+x11_xi_grab(Display *dpy, Window win, Cursor cur)
+{
+	unsigned char mbytes[XIMaskLen(XI_LASTEVENT)];
+	XIEventMask em;
+
+	memset(mbytes, 0, sizeof mbytes);
+	XISetMask(mbytes, XI_ButtonPress);
+	XISetMask(mbytes, XI_ButtonRelease);
+	XISetMask(mbytes, XI_Motion);
+	em.deviceid = x11_xi_dev;
+	em.mask_len = (int)sizeof mbytes;
+	em.mask = mbytes;
+	return XIGrabDevice(dpy, x11_xi_dev, win, CurrentTime, cur,
+		GrabModeAsync, GrabModeAsync, True, &em);
+}
+#endif
 
 static unsigned char
 x11_bitrev(unsigned char b)
@@ -200,6 +295,75 @@ x11_active_cursor(Display *dpy)
 	return x11_arrow_cur;
 }
 
+static void
+x11_update_grab_cursor(Display *dpy, Cursor cur, const char *label)
+{
+	if(!x11_grab_active)
+		return;
+#ifdef HAVE_XI2
+	if(x11_grab_is_xi2){
+		int rc;
+
+		/* Re-grabbing with XIGrabDevice swaps the cursor while keeping
+		 * the active XI2 event mask intact. */
+		rc = x11_xi_grab(dpy, x11_grab_win, cur);
+		if(rc == GrabSuccess){
+			XFlush(dpy);
+			if(getenv("ACME_DEBUG_MOUSE") != NULL)
+				fprintf(stderr, "devdraw-x11: XIGrabDevice cursor(%s) ok req=%lu\n",
+					label, NextRequest(dpy));
+		}else{
+			x11_grab_active = 0;
+			x11_grab_is_xi2 = 0;
+			x11_grab_win = None;
+			if(getenv("ACME_DEBUG_MOUSE") != NULL)
+				fprintf(stderr, "devdraw-x11: XIGrabDevice cursor(%s) failed rc=%d req=%lu\n",
+					label, rc, NextRequest(dpy));
+		}
+		return;
+	}
+#endif
+	XChangeActivePointerGrab(dpy, x11_grab_mask, cur, CurrentTime);
+	XFlush(dpy);
+	if(getenv("ACME_DEBUG_MOUSE") != NULL)
+		fprintf(stderr, "devdraw-x11: XChangeActivePointerGrab(%s) req=%lu\n",
+			label, NextRequest(dpy));
+}
+
+int
+devdraw_x11_filter_event(void *vxdpy, void *vxevent)
+{
+	Display *dpy = (Display*)vxdpy;
+	XEvent *xev = (XEvent*)vxevent;
+
+	if(xev == NULL)
+		return 1;
+	if(dpy == NULL)
+		dpy = xev->xany.display;
+	if(dpy == NULL || dpy != x11_cur_dpy)
+		return 1;
+#ifdef HAVE_XI2
+	if(xev->type == EnterNotify
+	&& (x11_grab_is_xi2 || x11_xi_avail)
+	&& (xev->xcrossing.mode == NotifyGrab || x11_grab_active)){
+		/* SDL3 can issue a core XUngrabPointer in response to EnterNotify
+		 * while our XIGrabDevice grab is active, which drops the XI2 grab
+		 * mid-drag.  Filter NotifyGrab and any EnterNotify during a grab. */
+		if(getenv("ACME_DEBUG_MOUSE") != NULL)
+			fprintf(stderr, "devdraw-x11: drop EnterNotify win=0x%lx sub=0x%lx mode=%d detail=%d state=0x%x send=%d grab=%d\n",
+				(unsigned long)xev->xcrossing.window,
+				(unsigned long)xev->xcrossing.subwindow,
+				xev->xcrossing.mode,
+				xev->xcrossing.detail,
+				xev->xcrossing.state,
+				xev->xcrossing.send_event,
+				x11_grab_active);
+		return 0;
+	}
+#endif
+	return 1;
+}
+
 void
 devdraw_x11_set_cursor(void *vxdpy, unsigned long xwin,
 	const unsigned char *set, const unsigned char *clr,
@@ -218,13 +382,7 @@ devdraw_x11_set_cursor(void *vxdpy, unsigned long xwin,
 	if(set == NULL || clr == NULL){
 		old = x11_cur_xcur;
 		x11_cur_xcur = None;
-		if(x11_grab_active){
-			XChangeActivePointerGrab(dpy, x11_grab_mask,
-				x11_active_cursor(dpy), CurrentTime);
-			XFlush(dpy);
-			if(getenv("ACME_DEBUG_MOUSE") != NULL)
-				fprintf(stderr, "devdraw-x11: XChangeActivePointerGrab(default) req=%lu\n", NextRequest(dpy));
-		}
+		x11_update_grab_cursor(dpy, x11_active_cursor(dpy), "default");
 		if(old != None)
 			XFreeCursor(dpy, old);
 		return;
@@ -255,12 +413,7 @@ devdraw_x11_set_cursor(void *vxdpy, unsigned long xwin,
 		return;
 	old = x11_cur_xcur;
 	x11_cur_xcur = nc;
-	if(x11_grab_active){
-		XChangeActivePointerGrab(dpy, x11_grab_mask, nc, CurrentTime);
-		XFlush(dpy);
-		if(getenv("ACME_DEBUG_MOUSE") != NULL)
-			fprintf(stderr, "devdraw-x11: XChangeActivePointerGrab(custom) req=%lu\n", NextRequest(dpy));
-	}
+	x11_update_grab_cursor(dpy, nc, "custom");
 	if(old != None)
 		XFreeCursor(dpy, old);
 }
@@ -277,14 +430,43 @@ devdraw_x11_grab_pointer(void *vxdpy, unsigned long xwin)
 	x11_sync_dpy(dpy);
 	if(x11_grab_active){
 		if(getenv("ACME_DEBUG_MOUSE") != NULL)
-			fprintf(stderr, "devdraw-x11: XGrabPointer skipped (already active)\n");
+			fprintf(stderr, "devdraw-x11: grab skipped (already active xi2=%d)\n",
+#ifdef HAVE_XI2
+				x11_grab_is_xi2
+#else
+				0
+#endif
+			);
 		return;
 	}
 	c = x11_active_cursor(dpy);
+#ifdef HAVE_XI2
+	x11_probe_xi2(dpy, (Window)xwin);
+	if(x11_xi_avail){
+		rc = x11_xi_grab(dpy, (Window)xwin, c);
+		if(rc == GrabSuccess){
+			x11_grab_active = 1;
+			x11_grab_is_xi2 = 1;
+			x11_grab_win = (Window)xwin;
+			XFlush(dpy);
+			if(getenv("ACME_DEBUG_MOUSE") != NULL)
+				fprintf(stderr, "devdraw-x11: XIGrabDevice ok rc=%d dev=%d xwin=0x%lx req=%lu\n",
+					rc, x11_xi_dev, xwin, NextRequest(dpy));
+		}else{
+			/* Re-probe on next click in case device hierarchy changed. */
+			x11_xi_probed = 0;
+			if(getenv("ACME_DEBUG_MOUSE") != NULL)
+				fprintf(stderr, "devdraw-x11: XIGrabDevice failed rc=%d dev=%d xwin=0x%lx req=%lu\n",
+					rc, x11_xi_dev, xwin, NextRequest(dpy));
+		}
+		return;
+	}
+#endif
 	rc = XGrabPointer(dpy, (Window)xwin, True, x11_grab_mask,
 		GrabModeAsync, GrabModeAsync, None, c, CurrentTime);
 	if(rc == GrabSuccess){
 		x11_grab_active = 1;
+		x11_grab_win = (Window)xwin;
 		XFlush(dpy);
 		if(getenv("ACME_DEBUG_MOUSE") != NULL)
 			fprintf(stderr, "devdraw-x11: XGrabPointer ok rc=%d xwin=0x%lx req=%lu\n",
@@ -302,9 +484,22 @@ devdraw_x11_ungrab_pointer(void *vxdpy)
 
 	if(dpy == NULL || !x11_grab_active || x11_cur_dpy != dpy)
 		return;
+#ifdef HAVE_XI2
+	if(x11_grab_is_xi2){
+		XIUngrabDevice(dpy, x11_xi_dev, CurrentTime);
+		XFlush(dpy);
+		x11_grab_active = 0;
+		x11_grab_is_xi2 = 0;
+		x11_grab_win = None;
+		if(getenv("ACME_DEBUG_MOUSE") != NULL)
+			fprintf(stderr, "devdraw-x11: XIUngrabDevice req=%lu\n", NextRequest(dpy));
+		return;
+	}
+#endif
 	XUngrabPointer(dpy, CurrentTime);
 	XFlush(dpy);
 	x11_grab_active = 0;
+	x11_grab_win = None;
 	if(getenv("ACME_DEBUG_MOUSE") != NULL)
 		fprintf(stderr, "devdraw-x11: XUngrabPointer req=%lu\n", NextRequest(dpy));
 }
